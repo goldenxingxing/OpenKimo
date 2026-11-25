@@ -278,6 +278,62 @@ async def test_openai_legacy_reasoning_content():
         )
 
 
+async def test_openai_legacy_replay_reasoning_false_drops_reasoning_content():
+    with respx.mock(base_url="https://api.openai.com") as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=Response(200, json=make_chat_completion_response())
+        )
+        provider = OpenAILegacy(
+            model="sensenova-6.8-flash-lite",
+            api_key="test-key",
+            stream=False,
+            reasoning_key="reasoning_content",
+            replay_reasoning=False,
+        )
+        history = [
+            Message(role="user", content="What is 2+2?"),
+            Message(
+                role="assistant",
+                content=[ThinkPart(think="Thinking..."), TextPart(text="4.")],
+            ),
+            Message(role="user", content="Thanks!"),
+        ]
+        stream = await provider.generate("", [], history)
+        async for _ in stream:
+            pass
+        body = json.loads(mock.calls.last.request.content.decode())
+        assert body["messages"] == [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "4."},
+            {"role": "user", "content": "Thanks!"},
+        ]
+
+
+async def test_openai_legacy_replay_reasoning_defaults_to_true():
+    with respx.mock(base_url="https://api.openai.com") as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=Response(200, json=make_chat_completion_response())
+        )
+        provider = OpenAILegacy(
+            model="deepseek-reasoner",
+            api_key="test-key",
+            stream=False,
+            reasoning_key="reasoning_content",
+        )
+        history = [
+            Message(role="user", content="What is 2+2?"),
+            Message(
+                role="assistant",
+                content=[ThinkPart(think="Thinking..."), TextPart(text="4.")],
+            ),
+        ]
+        stream = await provider.generate("", [], history)
+        async for _ in stream:
+            pass
+        body = json.loads(mock.calls.last.request.content.decode())
+        assert body["messages"][1]["reasoning_content"] == "Thinking..."
+
+
 async def test_openai_legacy_empty_reasoning_content_is_round_tripped():
     with respx.mock(base_url="https://api.openai.com") as mock:
         mock.post("/v1/chat/completions").mock(

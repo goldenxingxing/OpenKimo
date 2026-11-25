@@ -80,6 +80,7 @@ class OpenAILegacy:
         base_url: str | None = None,
         stream: bool = True,
         reasoning_key: str | tuple[str, ...] | None = None,
+        replay_reasoning: bool | None = None,
         tool_message_conversion: ToolMessageConversion | None = None,
         **client_kwargs: Any,
     ):
@@ -92,6 +93,13 @@ class OpenAILegacy:
         unset, the provider tries ``("reasoning_content", "reasoning")`` by default, covering
         DeepSeek/Kimo/GLM/Doubao (``reasoning_content``) as well as SenseNova/MiMo and some
         vLLM/OpenRouter gateways (``reasoning``).
+
+        ``replay_reasoning`` controls whether accumulated assistant reasoning is re-sent
+        on subsequent turns. Providers such as SenseNova recommend that multi-turn
+        conversations return only ``content`` and not echo ``reasoning_content`` (it also
+        inflates every request by the full history of thinking). When ``None`` (default),
+        reasoning is replayed as before; pass ``False`` to drop ``reasoning_content`` from
+        outgoing assistant messages while still extracting reasoning from responses.
         """
         self.model = model
         self.stream = stream
@@ -113,6 +121,7 @@ class OpenAILegacy:
         else:
             self._reasoning_keys = tuple(k for k in reasoning_key if k) or None
         self._tool_message_conversion: ToolMessageConversion | None = tool_message_conversion
+        self._replay_reasoning: bool = replay_reasoning if replay_reasoning is not None else True
         self._generation_kwargs: OpenAILegacy.GenerationKwargs = {}
 
     @property
@@ -230,7 +239,7 @@ class OpenAILegacy:
             message.content = content
         dumped_message = message.model_dump(exclude_none=True)
         ensure_tool_call_arguments(dumped_message)
-        if has_reasoning and self._reasoning_keys:
+        if self._replay_reasoning and has_reasoning and self._reasoning_keys:
             # Round-trip back under the first configured key so the next request sees
             # the same reasoning shape the provider returned. When the default multi-key
             # tuple is in effect this is ``reasoning_content`` (the de-facto standard).

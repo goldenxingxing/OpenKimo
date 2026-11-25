@@ -291,6 +291,7 @@ def create_llm(
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
                 reasoning_key=provider.reasoning_key,
+                replay_reasoning=provider.replay_reasoning,
                 default_headers=dict(provider.custom_headers) if provider.custom_headers else None,
             )
         case "openai_responses":

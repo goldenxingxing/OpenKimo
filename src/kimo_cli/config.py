@@ -59,6 +59,11 @@ class LLMProvider(BaseModel):
     """Message field name carrying reasoning content for OpenAI-compatible APIs.
     Applies to provider type ``openai_legacy``. Defaults to ``reasoning_content``
     when unset. Use an empty string to disable reasoning round-tripping."""
+    replay_reasoning: bool | None = None
+    """Whether to re-send accumulated assistant reasoning on subsequent turns
+    (provider type ``openai_legacy``). ``None`` keeps the provider default
+    (replay enabled); ``False`` drops ``reasoning_content`` from outgoing
+    messages — recommended by e.g. SenseNova for multi-turn conversations."""
     oauth: OAuthRef | None = None
     """OAuth credential reference (do not store tokens here)."""
 
