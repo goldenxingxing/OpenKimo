@@ -147,7 +147,9 @@ async def test_list_sessions_includes_and_refreshes_active_empty_session(tmp_pat
 def _model_server() -> tuple[ACPServer, SimpleNamespace, SimpleNamespace]:
     server = ACPServer()
     old_model = LLMModel(provider="provider", model="old", max_context_size=1000)
-    new_model = LLMModel(provider="provider", model="new", max_context_size=1000)
+    new_model = LLMModel(
+        provider="provider", model="new", max_context_size=1000, capabilities=["thinking"]
+    )
     config = SimpleNamespace(
         models={"old": old_model, "new": new_model},
         providers={"provider": object()},
@@ -234,7 +236,7 @@ async def test_auth_required_payload_is_json_serializable() -> None:
         with pytest.raises(acp.RequestError) as from_authenticate:
             await server.authenticate("login")
         with pytest.raises(acp.RequestError) as from_check_auth:
-            server._check_auth()
+            await server._check_auth()
 
     for excinfo, key in ((from_authenticate, "authMethods"), (from_check_auth, "authMethods")):
         # Round-tripping through json is the actual contract the wire layer needs.

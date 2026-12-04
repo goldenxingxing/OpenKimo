@@ -61,7 +61,13 @@ async def _call[T](fn: Callable[[WikiManager], T]) -> T:
             status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"{exc} {exc.action}"
         ) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"No such page: {exc}") from exc
+        # WikiManager.read() deliberately raises FileNotFoundError(logical_path)
+        # without an OS filename. OS-level misses (for example the file vanishing
+        # between is_file and read_text) carry a filename and must not be
+        # rewritten as a page 404.
+        if getattr(exc, "filename", None) is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"No such page: {exc}") from exc
+        raise
     except ValidationError as exc:
         message = "; ".join(str(error.get("msg", "")) for error in exc.errors())
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=message) from exc

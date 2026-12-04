@@ -83,10 +83,13 @@ class _FakeResult:
 
 @pytest.mark.anyio
 async def test_startup_dir_prefers_last_selected_work_directory(
-    isolated_share_dir: Path, work_dir: KaosPath
+    isolated_share_dir: Path, work_dir: KaosPath, monkeypatch
 ) -> None:
     from kimo_cli.metadata import Metadata, save_metadata
+    from kimo_cli.web import user_auth
 
+    # Unauthenticated caller: the per-user last_work_dir filter is a no-op.
+    monkeypatch.setattr(user_auth, "get_current_user", lambda req: None)
     save_metadata(Metadata(last_work_dir=str(work_dir)))
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(startup_dir="/fallback")))
 
@@ -237,7 +240,9 @@ async def test_startup_dir_falls_back_when_last_dir_is_evolution(
 ) -> None:
     """A last_work_dir under <share>/evolution must not become the startup dir."""
     from kimo_cli.metadata import Metadata, save_metadata
+    from kimo_cli.web import user_auth
 
+    monkeypatch.setattr(user_auth, "get_current_user", lambda req: None)
     monkeypatch.setattr(sessions_api, "get_share_dir", lambda: isolated_share_dir)
     evo = isolated_share_dir / "evolution" / "verify_runs" / "p1" / "baseline"
     save_metadata(Metadata(last_work_dir=str(evo)))
@@ -252,7 +257,9 @@ async def test_startup_dir_falls_back_when_last_dir_is_im_bridge(
 ) -> None:
     """A last_work_dir under <share>/im_bridge must not become the startup dir."""
     from kimo_cli.metadata import Metadata, save_metadata
+    from kimo_cli.web import user_auth
 
+    monkeypatch.setattr(user_auth, "get_current_user", lambda req: None)
     monkeypatch.setattr(sessions_api, "get_share_dir", lambda: isolated_share_dir)
     im_ws = isolated_share_dir / "im_bridge" / "workspaces" / "ch1_ou_abc"
     save_metadata(Metadata(last_work_dir=str(im_ws)))

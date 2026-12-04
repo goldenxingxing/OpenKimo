@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -290,6 +291,42 @@ def test_switch_endpoint_persists(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert resp.json()["enabled"] is True
     config_text = (tmp_path / "share" / "config.toml").read_text()
     assert "default_self_evolve = true" in config_text
+
+
+def test_switch_endpoint_restarts_running_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: toggling the switch used to persist config.toml but never
+    reach already-running workers, so a worker started while the switch was on
+    kept its in-memory ``default_self_evolve = true`` and kept auto-evolving
+    after the toggle was turned off.  A present runner must be restarted (like
+    the general config update endpoint does) so the new value takes effect
+    without a full app restart."""
+    calls: list[dict[str, Any]] = []
+
+    class _Runner:
+        async def restart_running_workers(self, **kw: Any) -> Any:
+            calls.append(kw)
+            return SimpleNamespace(restarted_session_ids=["s1"], skipped_busy_session_ids=[])
+
+    monkeypatch.setenv("KIMO_SHARE_DIR", str(tmp_path / "share"))
+    config_path = tmp_path / "share" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text("default_self_evolve = true\n")
+    app = FastAPI()
+    app.include_router(router)
+    app.state.runner = _Runner()
+    app.dependency_overrides[require_admin] = lambda: {
+        "id": "admin",
+        "username": "root",
+        "role": "admin",
+    }
+    client = TestClient(app)
+
+    resp = client.post(BASE + "/switch", json={"enabled": False})
+    assert resp.status_code == 200
+    assert resp.json()["enabled"] is False
+    assert "default_self_evolve = false" in config_path.read_text()
+    # The worker restart must have been requested (config_update, non-forced).
+    assert calls == [{"reason": "config_update", "force": False}]
 
 
 def test_path_segment_ids_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

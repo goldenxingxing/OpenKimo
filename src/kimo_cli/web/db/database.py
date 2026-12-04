@@ -6,6 +6,7 @@ import contextlib
 import os
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -16,7 +17,6 @@ from typing import Any
 # In container deployments KIMO_SHARE_DIR should point to a mounted volume,
 # which keeps both session data and the user database persistent across restarts.
 from kimo_cli.share import get_share_dir as _get_share_dir
-from kimo_cli.utils.logging import logger
 
 # The one implementation, in crud, rather than a second copy of the
 # passlib-or-fallback dance. Two copies meant the fallback could be fixed in
@@ -116,13 +116,23 @@ def init_db() -> None:
             initial_password = os.environ.get("KIMO_INITIAL_ADMIN_PASSWORD")
             if not initial_password:
                 initial_password = secrets.token_urlsafe(16)
-                logger.warning(
-                    "KIMO_INITIAL_ADMIN_PASSWORD not set; generated a random password "
-                    "for the initial 'admin' account: {password} — store it now, it is "
-                    "not shown again.",
-                    password=initial_password,
+                # Supervisors capture stdout/stderr into durable logs, so never
+                # print the credential there. Store it once in a 0600 file and
+                # announce only the path.
+                credential_path = _get_share_dir() / "initial-admin-password.txt"
+                fd = os.open(
+                    credential_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
                 )
-                print(f"Initial admin password: {initial_password}")
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(f"{initial_password}\n")
+                print(
+                    "KIMO_INITIAL_ADMIN_PASSWORD not set; generated a random password "
+                    "for the initial 'admin' account and stored it with mode 0600 at "
+                    f"{credential_path}",
+                    file=sys.stderr,
+                )
             password_hash = _hash_password(initial_password)
             conn.execute(
                 """

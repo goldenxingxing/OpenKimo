@@ -65,6 +65,13 @@ class WireHookHandle:
             future.set_result(result)
 
 
+# How long a cancelled wire-hook callback gets to wrap up before the hook is
+# resolved without it. The callback may be mid-flight on the wire; cancelling
+# without awaiting leaves it running past the hook's resolution, but one that
+# ignores cancellation must not stall the caller forever either.
+_WIRE_HOOK_CANCEL_GRACE_S = 1.0
+
+
 def _resolve_on_callback_failure(
     task: asyncio.Task[None],
     handle: WireHookHandle,
@@ -90,6 +97,25 @@ def _resolve_on_callback_failure(
         error=exc,
     )
     handle.resolve("allow")
+
+
+async def _cancel_and_reap(task: asyncio.Task[None]) -> None:
+    """Cancel *task* and give it a bounded grace period to finish.
+
+    The task's own done-callback retrieves and logs any exception, so they are
+    suppressed here. A ``CancelledError`` from the awaited task itself is
+    expected; one aimed at *this* coroutine still propagates.
+    """
+    task.cancel()
+    if task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=_WIRE_HOOK_CANCEL_GRACE_S)
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+    except Exception:
+        pass
 
 
 class HookEngine:
@@ -414,10 +440,16 @@ class HookEngine:
         try:
             return await asyncio.wait_for(handle.wait(), timeout=timeout)
         except TimeoutError:
-            hook_task.cancel()
+            await _cancel_and_reap(hook_task)
             logger.warning("Wire hook timed out: {} {}", event, target)
             return HookResult(action="allow", timed_out=True)
-        except Exception as e:
+        except asyncio.CancelledError:
+            # Cancellation belongs to the caller, but the background request is
+            # ours: never leave it running (or its pending handle) behind.
             hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+            raise
+        except Exception as e:
+            await _cancel_and_reap(hook_task)
             logger.warning("Wire hook failed: {} {}: {}", event, target, e)
             return HookResult(action="allow")

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -44,7 +46,7 @@ def uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 async def _prompt(text: str) -> list[dict]:
     process = SessionProcess(uuid4())
-    message = JSONRPCPromptMessage(id="p1", params={"user_input": text})
+    message = JSONRPCPromptMessage(id="p1", params=JSONRPCPromptMessage.Params(user_input=text))
     forwarded = await process._handle_in_message(message)
     assert forwarded is not None
     return json.loads(forwarded)["params"]["user_input"]
@@ -93,3 +95,52 @@ async def test_a_message_without_markers_is_unchanged(uploads: Path) -> None:
     assert texts[0].startswith("<uploaded_files>")
     assert texts[-1] == "hello"
     assert not any('inline="1"' in text for text in texts)
+
+
+async def test_failed_concurrent_send_rolls_back_before_next_attachment_selection(
+    uploads: Path,
+) -> None:
+    process = SessionProcess(uuid4())
+    worker = MagicMock()
+    worker.returncode = None
+    worker.stdin = MagicMock()
+    worker.stdin.write = MagicMock()
+    process._process = worker
+    process.start = AsyncMock()  # type: ignore[method-assign]
+
+    first_drain = asyncio.Event()
+    release_first = asyncio.Event()
+    drain_count = 0
+
+    async def drain() -> None:
+        nonlocal drain_count
+        drain_count += 1
+        if drain_count == 1:
+            first_drain.set()
+            await release_first.wait()
+            raise BrokenPipeError("first send failed")
+
+    worker.stdin.drain = drain
+    first_message = json.dumps(
+        {"jsonrpc": "2.0", "method": "prompt", "id": "p1", "params": {"user_input": "first"}}
+    )
+    second_message = json.dumps(
+        {"jsonrpc": "2.0", "method": "prompt", "id": "p2", "params": {"user_input": "second"}}
+    )
+
+    first = asyncio.create_task(process.send_message(first_message))
+    await asyncio.wait_for(first_drain.wait(), timeout=1)
+    second = asyncio.create_task(process.send_message(second_message))
+    await asyncio.sleep(0)
+    assert not second.done(), "the next prompt waits for the first send's rollback"
+
+    release_first.set()
+    with pytest.raises(BrokenPipeError):
+        await first
+    await asyncio.wait_for(second, timeout=1)
+
+    assert worker.stdin.write.call_count == 2
+    second_wire = json.loads(worker.stdin.write.call_args.args[0].decode())
+    assert "notes_0a0b0c.md" in repr(second_wire["params"]["user_input"])
+    assert process._pending_sent is None
+    assert process._in_flight_prompt_ids == {"p2"}

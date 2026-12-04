@@ -853,42 +853,58 @@ class WireServer:
     ) -> JSONRPCSuccessResponse | JSONRPCErrorResponse:
         if self._is_streaming:
             if not self._waiting_on_background():
-                # TODO: support queueing multiple inputs
-                return JSONRPCErrorResponse(
-                    id=msg.id,
-                    error=JSONRPCErrorObject(
-                        code=ErrorCodes.INVALID_STATE,
-                        message="An agent turn is already in progress",
-                    ),
-                )
+                # The client may have sent this prompt off a stale
+                # waiting_on_background snapshot: the background wait ended
+                # between the client's StatusUpdate and the prompt's arrival.
+                # Give the turn a brief window to either finish or re-park on
+                # a blocking background wait before refusing. Bounded, so a
+                # turn that is genuinely doing substantive work still refuses
+                # promptly.
+                for _ in range(20):  # ~2s cap
+                    if not self._is_streaming or self._waiting_on_background():
+                        break
+                    await asyncio.sleep(0.1)
+                if self._is_streaming and not self._waiting_on_background():
+                    # TODO: support queueing multiple inputs
+                    return JSONRPCErrorResponse(
+                        id=msg.id,
+                        error=JSONRPCErrorObject(
+                            code=ErrorCodes.INVALID_STATE,
+                            message="An agent turn is already in progress",
+                        ),
+                    )
+                if not self._is_streaming:
+                    # The turn finished during the wait; run this prompt fresh.
+                    pass
             # The turn is parked in a blocking wait on background task(s) —
             # no substantive work is happening. Replace it with this prompt
             # instead of refusing: cancel the parked turn, wait for it to
             # unwind, then run the new prompt as its own turn. The background
             # tasks themselves are separate processes and keep running.
-            self._cancel_event.set()
-            for _ in range(1200):  # ~60s cap, generous for teardown
-                if self._cancel_event is None:
-                    break
-                await asyncio.sleep(0.05)
-            if self._cancel_event is not None:
-                return JSONRPCErrorResponse(
-                    id=msg.id,
-                    error=JSONRPCErrorObject(
-                        code=ErrorCodes.INVALID_STATE,
-                        message="The current turn could not be interrupted; try again",
-                    ),
-                )
-            # Re-check: another prompt may have slipped in during the unwind
-            # and started the replacement turn already.
             if self._is_streaming:
-                return JSONRPCErrorResponse(
-                    id=msg.id,
-                    error=JSONRPCErrorObject(
-                        code=ErrorCodes.INVALID_STATE,
-                        message="An agent turn is already in progress",
-                    ),
-                )
+                self._cancel_event.set()
+                for _ in range(1200):  # ~60s cap, generous for teardown
+                    if self._cancel_event is None:
+                        break
+                    await asyncio.sleep(0.05)
+                if self._cancel_event is not None:
+                    return JSONRPCErrorResponse(
+                        id=msg.id,
+                        error=JSONRPCErrorObject(
+                            code=ErrorCodes.INVALID_STATE,
+                            message="The current turn could not be interrupted; try again",
+                        ),
+                    )
+                # Re-check: another prompt may have slipped in during the unwind
+                # and started the replacement turn already.
+                if self._is_streaming:
+                    return JSONRPCErrorResponse(
+                        id=msg.id,
+                        error=JSONRPCErrorObject(
+                            code=ErrorCodes.INVALID_STATE,
+                            message="An agent turn is already in progress",
+                        ),
+                    )
 
         if not self._initialized:
             self._track_session_started(None)

@@ -56,13 +56,34 @@ router = APIRouter(prefix="/api/memory", tags=["memory"])
 #: endpoint below for why this is not optional.
 _background_archives: set[asyncio.Task[None]] = set()
 
+#: One archive per owner/session at a time. Without the guard two archives of
+#: the same session overlap, and the older snapshot — summarized from an
+#: earlier read of the context — can finish last and supersede the newer
+#: result on disk.
+_inflight_archives: dict[tuple[str, str], asyncio.Task[None]] = {}
+
+
+def _release_inflight_archive(key: tuple[str, str], task: asyncio.Task[None]) -> None:
+    """Drop the in-flight guard, but only while it still points at ``task``.
+
+    Done callbacks are scheduled, not run inline: a task that finished (or was
+    cancelled) can have its callback fire *after* a newer archive for the same
+    key has already replaced it in the map. Popping unconditionally would
+    remove the newer task's guard and let a third archive overlap it.
+    """
+    if _inflight_archives.get(key) is task:
+        _inflight_archives.pop(key, None)
+
 
 # ----------------------- helpers -----------------------
 
 
-def _check_session_owner(session_id: UUID, user: dict[str, Any]) -> None:
+def _check_session_owner(
+    session_id: UUID, user: dict[str, Any], session: Any | None = None
+) -> None:
     """Block KB access by users who don't own this session unless they are admin."""
-    session = load_session_by_id(session_id)
+    if session is None:
+        session = load_session_by_id(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
     if user.get("role") == "admin":
@@ -141,7 +162,8 @@ async def list_persistent(
     user: dict[str, Any] | None = Depends(get_current_user),  # noqa: B008
 ) -> list[PersistentEntry]:
     path = get_persistent_memory_file(_caller_owner_id(user))
-    return [PersistentEntry.from_entry(e) for e in read_entries(path)]
+    entries = await asyncio.to_thread(read_entries, path)
+    return [PersistentEntry.from_entry(e) for e in entries]
 
 
 @router.post("/persistent", summary="Add a persistent memory entry", status_code=201)
@@ -158,8 +180,10 @@ async def add_persistent(
     user may not be watching.
     """
     path = get_persistent_memory_file(_caller_owner_id(user))
-    result = upsert_entry(
-        path, MemoryEntry(kind=body.kind, scope="persistent", content=body.content)
+    result = await asyncio.to_thread(
+        upsert_entry,
+        path,
+        MemoryEntry(kind=body.kind, scope="persistent", content=body.content),
     )
     if result.merged:
         # Nothing was created, so do not keep claiming 201.
@@ -184,7 +208,7 @@ async def update_persistent(
     user: dict[str, Any] | None = Depends(get_current_user),  # noqa: B008
 ) -> PersistentEntry:
     path = get_persistent_memory_file(_caller_owner_id(user))
-    updated = update_entry(path, entry_id, body.content)
+    updated = await asyncio.to_thread(update_entry, path, entry_id, body.content)
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entry not found")
     return PersistentEntry.from_entry(updated)
@@ -200,7 +224,7 @@ async def delete_persistent(
     user: dict[str, Any] | None = Depends(get_current_user),  # noqa: B008
 ) -> None:
     path = get_persistent_memory_file(_caller_owner_id(user))
-    if not delete_entry(path, entry_id):
+    if not await asyncio.to_thread(delete_entry, path, entry_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entry not found")
 
 
@@ -231,7 +255,8 @@ def _candidate_file(user: dict[str, Any] | None) -> CandidateFile:
 async def list_candidates(
     user: dict[str, Any] | None = Depends(get_current_user),  # noqa: B008
 ) -> list[CandidateView]:
-    return [CandidateView(**c.model_dump()) for c in _candidate_file(user).read()]
+    candidates = await asyncio.to_thread(_candidate_file(user).read)
+    return [CandidateView(**c.model_dump()) for c in candidates]
 
 
 @router.post(
@@ -256,14 +281,16 @@ async def promote_candidate(
     """
     queue = _candidate_file(user)
     wanted = candidate_id.strip().lower()
-    candidate = next((c for c in queue.read() if c.id.lower() == wanted), None)
+    candidates = await asyncio.to_thread(queue.read)
+    candidate = next((c for c in candidates if c.id.lower() == wanted), None)
     if candidate is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No such suggestion. It may have been promoted, dismissed, or expired.",
         )
 
-    result = upsert_entry(
+    result = await asyncio.to_thread(
+        upsert_entry,
         get_persistent_memory_file(_caller_owner_id(user)),
         MemoryEntry(
             kind=candidate.kind,
@@ -272,7 +299,7 @@ async def promote_candidate(
             key=candidate.key,
         ),
     )
-    queue.take(candidate.id)
+    await asyncio.to_thread(queue.take, candidate.id)
     if result.merged:
         response.status_code = status.HTTP_200_OK
     return PersistentWriteResult(
@@ -299,8 +326,9 @@ async def dismiss_candidate(
     """Nothing was stored, so nothing is lost — the suggestion just stops being offered."""
     wanted = candidate_id.strip().lower()
     queue = _candidate_file(user)
-    match = next((c for c in queue.read() if c.id.lower() == wanted), None)
-    if match is None or queue.take(match.id) is None:
+    candidates = await asyncio.to_thread(queue.read)
+    match = next((c for c in candidates if c.id.lower() == wanted), None)
+    if match is None or await asyncio.to_thread(queue.take, match.id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such suggestion")
 
 
@@ -337,7 +365,7 @@ async def list_recent(
     if limit > 200:
         limit = 200
     path = get_user_memory_dir(_caller_owner_id(user)) / RECENT_FILENAME
-    summaries = read_recent_summaries(path, limit=limit)
+    summaries = await asyncio.to_thread(read_recent_summaries, path, limit=limit)
     return [RecentSummaryView.from_summary(s) for s in summaries]
 
 
@@ -404,7 +432,7 @@ async def _summarize_via_llm(history: list[Message]) -> str:
     from kimo_cli.llm import create_llm
     from kimo_cli.soul.compaction import SimpleCompaction
 
-    config = load_config()
+    config = await asyncio.to_thread(load_config)
     model_name = config.default_model
     if not model_name or model_name not in config.models:
         return ""
@@ -471,6 +499,22 @@ class MemoryEventBus:
 _BUS = MemoryEventBus()
 
 
+def _stored_summary_for(path: Path, session_id: str, summary_text: str) -> SessionSummary | None:
+    """The on-disk record to report when an append dropped its input as a repeat.
+
+    Prefers this session's own record; an exact repeat of *another* session's
+    text has none, and there the identical record is the only honest answer.
+    """
+    records = read_recent_summaries(path)
+    own = [s for s in records if s.session_id == session_id]
+    if own:
+        return own[-1]
+    for record in reversed(records):
+        if record.summary == summary_text:
+            return record
+    return None
+
+
 async def _run_archive_in_background(
     session_id: UUID,
     owner_id: str,
@@ -496,11 +540,21 @@ async def _run_archive_in_background(
             work_dir=work_dir,
         )
         recent_path = get_user_memory_dir(owner_id) / RECENT_FILENAME
-        append_result = append_summary(recent_path, summary)
+        # append_summary rewrites/trims recent.jsonl and _stored_summary_for
+        # reads the whole file back: blocking file I/O, off the event loop
+        # like every other store call in this module.
+        append_result = await asyncio.to_thread(append_summary, recent_path, summary)
         # The store may have folded this into the session's existing record, or
-        # dropped it as an exact repeat. Report what is actually there, so the
-        # UI does not add a row that no longer exists on the next refetch.
-        stored = append_result.stored or summary
+        # dropped it as an exact repeat. Report what is actually on disk, never
+        # the incoming object — on an exact repeat it was not written, and the
+        # UI must not add a row that no longer exists on the next refetch.
+        stored = append_result.stored
+        if stored is None:
+            stored = await asyncio.to_thread(
+                _stored_summary_for, recent_path, str(session_id), summary_text
+            )
+            if stored is None:
+                raise RuntimeError("Archive added nothing and no stored record was found")
         _BUS.publish(
             owner_id,
             {
@@ -538,12 +592,12 @@ async def archive_session(
     summarization runs in :func:`_run_archive_in_background`; completion or
     failure is pushed to the caller's SSE channel at ``GET /api/memory/events``.
     """
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session not found")
-    _check_session_owner(session_id, user)
+    await asyncio.to_thread(_check_session_owner, session_id, user, session)
 
-    history = _load_context_messages(session.kimo_cli_session.context_file)
+    history = await asyncio.to_thread(_load_context_messages, session.kimo_cli_session.context_file)
     if len(history) < _MIN_HISTORY_FOR_MANUAL_ARCHIVE:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -557,6 +611,13 @@ async def archive_session(
         work_dir_str = None
 
     owner_id = _caller_owner_id(user)
+    key = (owner_id, str(session_id))
+    running = _inflight_archives.get(key)
+    if running is not None and not running.done():
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="An archive is already running for this session; wait for it to finish.",
+        )
     # Hold the reference. asyncio keeps only a weak one, so a task nobody
     # awaits can be garbage-collected while it runs — the archive disappears
     # mid-flight and neither archive.completed nor archive.failed is ever
@@ -566,6 +627,8 @@ async def archive_session(
     )
     _background_archives.add(task)
     task.add_done_callback(_background_archives.discard)
+    _inflight_archives[key] = task
+    task.add_done_callback(lambda done: _release_inflight_archive(key, done))
     return ArchiveAccepted(session_id=str(session_id))
 
 

@@ -24,7 +24,7 @@ TEST_MODEL = "test-model-a"
 OTHER_MODEL = "test-model-b"
 
 
-def _anonymous_request() -> SimpleNamespace:
+def _anonymous_request() -> Request:
     """A stand-in for the caller's connection.
 
     The per-session routes now resolve who is asking, so they can refuse a
@@ -32,7 +32,7 @@ def _anonymous_request() -> SimpleNamespace:
     is the single-user case: the check returns before it looks at the
     connection at all.
     """
-    return SimpleNamespace()
+    return cast("Request", SimpleNamespace())
 
 
 @pytest.fixture
@@ -299,8 +299,9 @@ async def test_restart_running_workers_skips_model_override_sessions(
         def __init__(self, sid: UUID) -> None:
             self._sid = sid
 
-        async def restart_worker(self, *, reason: str | None = None) -> None:
+        async def restart_worker(self, *, reason: str | None = None) -> bool:
             restarted.append(f"{self._sid}:{reason}")
+            return True
 
     runner = KimoCLIRunner()
     runner._sessions[override_id] = cast(process_mod.SessionProcess, _Proc(override_id))

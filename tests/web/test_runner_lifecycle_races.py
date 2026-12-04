@@ -118,39 +118,21 @@ async def test_forget_invalidates_delayed_auto_restart(
 
 
 @pytest.mark.asyncio
-async def test_prompt_entering_restart_status_gap_defers_termination() -> None:
+async def test_prompt_registered_before_restart_check_defers_termination() -> None:
     sp = SessionProcess(uuid4())
     process = _ready_for_send(sp)
-    restarting = asyncio.Event()
-    release_restart = asyncio.Event()
-    original_emit_status = sp._emit_status
 
-    async def block_restarting_status(
-        state: SessionState,
-        *,
-        reason: str | None = None,
-        detail: str | None = None,
-    ) -> None:
-        await original_emit_status(state, reason=reason, detail=detail)
-        if state == "restarting":
-            restarting.set()
-            await release_restart.wait()
-
-    sp._emit_status = block_restarting_status  # type: ignore[method-assign]
-
+    # Hold the lock shared by prompt registration and the restart busy check
+    # to deterministically put the prompt first in line.
+    await sp._prompt_lock.acquire()
     restart_task = asyncio.create_task(sp.restart_worker(reason="config_update"))
-    await asyncio.wait_for(restarting.wait(), timeout=1)
-    # This is the former race window: idle was observed before the status
-    # await, but this prompt becomes busy before termination actually starts.
-    await sp.send_message(_prompt("new-prompt"))
-    assert sp.is_busy
+    await asyncio.sleep(0)
+    sp._in_flight_prompt_ids.add("new-prompt")
+    sp._prompt_lock.release()
 
-    release_restart.set()
-    await asyncio.wait_for(restart_task, timeout=1)
-
+    assert await asyncio.wait_for(restart_task, timeout=1) is False
     process.terminate.assert_not_called()
     process.kill.assert_not_called()
-    process.stdin.write.assert_called_once()
     assert sp._in_flight_prompt_ids == {"new-prompt"}
     assert sp._deferred_restart_reason == "config_update"
     assert sp.status.state == "busy"
@@ -190,3 +172,33 @@ async def test_stop_during_deferred_restart_status_gap_prevents_replacement() ->
     start_mock.assert_not_awaited()
     assert not sp.is_alive
     assert sp.status.state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_deferred_restart_preserves_live_turn_state_without_restarting_status() -> None:
+    sp = SessionProcess(uuid4())
+    sp._in_flight_prompt_ids.add("prompt-1")
+    sp._build_status("busy", "prompt", None)
+    sp._awaiting_requests["request-1"] = "response-1"
+    sp._retrying = True
+    emitted_states: list[SessionState] = []
+    original_emit_status = sp._emit_status
+
+    async def record_status(
+        state: SessionState,
+        *,
+        reason: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        emitted_states.append(state)
+        await original_emit_status(state, reason=reason, detail=detail)
+
+    sp._emit_status = record_status  # type: ignore[method-assign]
+
+    assert await sp.restart_worker(reason="config_update", force=False) is False
+
+    assert sp._deferred_restart_reason == "config_update"
+    assert "restarting" not in emitted_states
+    assert sp._awaiting_requests == {"request-1": "response-1"}
+    assert sp._retrying is True
+    assert sp.status.state == "busy"

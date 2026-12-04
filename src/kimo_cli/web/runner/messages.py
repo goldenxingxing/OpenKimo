@@ -49,7 +49,9 @@ async def send_history_complete(ws: WebSocket) -> bool:
         True if message was sent successfully, False if the send fails or the WebSocket is not
         connected.
     """
-    if ws.client_state != WebSocketState.CONNECTED:
+    # client_state tracks frames received from the client; application_state is
+    # the send-side state machine and is the one that matters for send_text.
+    if ws.application_state != WebSocketState.CONNECTED:
         return False
     try:
         await ws.send_text(new_history_complete_message().model_dump_json())

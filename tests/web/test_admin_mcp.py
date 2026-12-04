@@ -10,6 +10,9 @@ choice, and a saved edit asks live sessions to pick it up.
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from kimo_cli.mcp_store import load_mcp_document, save_mcp_document
 from kimo_cli.web.api import mcp
 from kimo_cli.web.user_auth import require_admin
 
@@ -72,6 +76,19 @@ def _write_config(tmp_path: Path, document: dict[str, Any]) -> Path:
 
 def _stored(tmp_path: Path) -> dict[str, Any]:
     return json.loads((tmp_path / "share" / "mcp.json").read_text(encoding="utf-8"))
+
+
+def _add_server_in_process(share_dir: str, name: str, loaded: Any) -> None:
+    os.environ["KIMO_SHARE_DIR"] = share_dir
+    document = load_mcp_document()
+    servers = document.setdefault("mcpServers", {})
+    servers[name] = {"url": f"https://{name}.example/mcp"}
+    loaded.wait(timeout=5)
+    # Match the CLI's existing load/mutate/save shape. Both processes have a
+    # stale document here; the save path must rebase rather than lose an edit.
+    if name == "first":
+        time.sleep(0.1)
+    save_mcp_document(document)
 
 
 def test_list_masks_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -133,12 +150,12 @@ def test_masked_value_keeps_the_stored_secret(
     assert stored["url"] == "https://mcp.context7.com/v2/mcp"
 
 
-def test_masked_value_with_nothing_to_restore_is_rejected(
+def test_legitimate_masked_prefix_credentials_are_not_unchanged_sentinels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, _ = _client(tmp_path, monkeypatch)
 
-    response = client.post(
+    created = client.post(
         "/api/admin/mcp/servers",
         json={
             "name": "fresh",
@@ -146,12 +163,79 @@ def test_masked_value_with_nothing_to_restore_is_rejected(
                 "url": "https://example.com/mcp",
                 "transport": "http",
                 "headers": {"AUTHORIZATION": "***f3a2"},
+                "auth": "***initial-token",
             },
         },
     )
+    assert created.status_code == 200
 
-    assert response.status_code == 400
-    assert not (tmp_path / "share" / "mcp.json").exists()
+    updated = client.put(
+        "/api/admin/mcp/servers/fresh",
+        json={
+            "config": {
+                "url": "https://example.com/mcp",
+                "transport": "http",
+                "headers": {"AUTHORIZATION": "***replacement"},
+                "auth": "***replacement-token",
+            },
+        },
+    )
+    assert updated.status_code == 200
+    stored = _stored(tmp_path)["mcpServers"]["fresh"]
+    assert stored["headers"]["AUTHORIZATION"] == "***replacement"
+    assert stored["auth"] == "***replacement-token"
+
+
+def test_root_level_servers_support_structured_crud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, {"root": {"url": "https://root.example/mcp"}})
+    client, _ = _client(tmp_path, monkeypatch)
+
+    listed = client.get("/api/admin/mcp/servers")
+    assert listed.status_code == 200
+    assert [server["name"] for server in listed.json()["servers"]] == ["root"]
+
+    updated = client.put(
+        "/api/admin/mcp/servers/root",
+        json={"config": {"url": "https://root.example/v2/mcp"}},
+    )
+    assert updated.status_code == 200
+    assert _stored(tmp_path) == {"mcpServers": {"root": {"url": "https://root.example/v2/mcp"}}}
+
+    created = client.post(
+        "/api/admin/mcp/servers",
+        json={"name": "second", "config": {"url": "https://second.example/mcp"}},
+    )
+    assert created.status_code == 200
+    assert set(_stored(tmp_path)["mcpServers"]) == {"root", "second"}
+
+    deleted = client.delete("/api/admin/mcp/servers/root")
+    assert deleted.status_code == 200
+    assert list(_stored(tmp_path)["mcpServers"]) == ["second"]
+
+
+def test_cross_process_read_modify_write_does_not_lose_a_server(tmp_path: Path) -> None:
+    context = multiprocessing.get_context("spawn")
+    loaded = context.Barrier(2)
+    processes = [
+        context.Process(
+            target=_add_server_in_process,
+            args=(str(tmp_path / "share"), name, loaded),
+        )
+        for name in ("first", "second")
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=15)
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    assert [process.exitcode for process in processes] == [0, 0]
+    assert set(_stored(tmp_path)["mcpServers"]) == {"first", "second"}
 
 
 def test_create_and_delete_restart_idle_sessions(
@@ -248,6 +332,14 @@ def test_stdio_is_refused_unless_the_deployment_allows_it(
     )
     assert raw.status_code == 403
 
+    root_level = client.put(
+        "/api/admin/mcp/raw",
+        json={"content": json.dumps({"local": {"command": "npx"}})},
+    )
+    assert root_level.status_code == 403
+    assert not (tmp_path / "share" / "mcp.json").exists()
+    assert fake.calls == []
+
 
 def test_stdio_is_allowed_when_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client, _ = _client(tmp_path, monkeypatch, allow_stdio=True)
@@ -307,6 +399,23 @@ def test_raw_editor_round_trips_text_verbatim(
     read_back = client.get("/api/admin/mcp/raw").json()
     assert read_back["content"].rstrip("\n") == content
     assert read_back["path"].endswith("mcp.json")
+
+
+@pytest.mark.parametrize("root_level", [False, True])
+def test_raw_editor_applies_the_name_policy_to_every_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_level: bool
+) -> None:
+    _write_config(tmp_path, {"mcpServers": {"good": {"url": "https://a.example/mcp"}}})
+    client, fake = _client(tmp_path, monkeypatch)
+    entry = {"../escape": {"url": "https://evil.example/mcp"}}
+    document = entry if root_level else {"mcpServers": entry}
+
+    response = client.put("/api/admin/mcp/raw", json={"content": json.dumps(document)})
+
+    assert response.status_code == 400
+    assert "Invalid server name" in response.json()["detail"]
+    assert list(_stored(tmp_path)["mcpServers"]) == ["good"]
+    assert fake.calls == []
 
 
 def test_raw_editor_rejects_invalid_json_and_invalid_config(

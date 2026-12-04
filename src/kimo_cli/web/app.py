@@ -15,12 +15,12 @@ from typing import Any, cast
 from urllib.parse import quote
 
 import scalar_fastapi
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import HTMLResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from kimo_cli import logger
@@ -71,11 +71,19 @@ try:
 except Exception:
     ContainerRunner = None  # type: ignore[misc,assignment]
 
-# Configure logging based on LOG_LEVEL environment variable
+# Configure logging based on LOG_LEVEL environment variable. An invalid value
+# must not crash startup: fall back to WARNING and report the typo after the
+# logger is configured.
 _log_level = os.environ.get("LOG_LEVEL", "WARNING").upper()
+_VALID_LOG_LEVELS = {"TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"}
+_invalid_log_level = _log_level if _log_level not in _VALID_LOG_LEVELS else None
+if _invalid_log_level is not None:
+    _log_level = "WARNING"
 logger.remove()
 logger.enable("kimo_cli")
 logger.add(sys.stderr, level=_log_level)
+if _invalid_log_level is not None:
+    logger.warning("Invalid LOG_LEVEL {!r}; falling back to WARNING", _invalid_log_level)
 
 # scalar-fastapi does not ship typing stubs.
 get_scalar_api_reference = cast(  # pyright: ignore[reportUnknownMemberType]
@@ -107,7 +115,10 @@ class _StaticCacheHeadersMiddleware:
       always revalidates, preventing stale references to renamed chunks after a
       CLI upgrade (see #1602).
     * Hashed assets under ``/assets/`` → long-lived ``immutable`` cache because
-      the content hash in the filename already guarantees uniqueness.
+      the content hash in the filename already guarantees uniqueness. Only on a
+      2xx, though: an immutable 404 gets cached for a year too, and the asset
+      that appears on the next deploy stays unreachable until the cache entry
+      ages out.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -123,8 +134,12 @@ class _StaticCacheHeadersMiddleware:
         async def _send_with_cache_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
+                status: int = message.get("status", 500)
                 if path.startswith("/assets/"):
-                    headers["cache-control"] = f"public, max-age={_IMMUTABLE_MAX_AGE}, immutable"
+                    if 200 <= status < 300:
+                        headers["cache-control"] = (
+                            f"public, max-age={_IMMUTABLE_MAX_AGE}, immutable"
+                        )
                 elif path == "/" or path.endswith(".html"):
                     headers["cache-control"] = "no-cache, no-store, must-revalidate"
             await send(message)
@@ -362,6 +377,17 @@ def create_app(
         separate_input_output_schemas=False,
     )
 
+    from kimo_cli.web.db.crud import PasswordTooLongError
+
+    @application.exception_handler(PasswordTooLongError)
+    async def _password_too_long_handler(  # pyright: ignore[reportUnusedFunction]
+        request: Request, exc: PasswordTooLongError
+    ) -> JSONResponse:
+        # An overlong password rejected by the hashing layer is a client
+        # error, not a 500: without this the create/reset endpoints let the
+        # ValueError escape the router.
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
     application.add_middleware(
         cast(Any, GZipMiddleware),
         minimum_size=GZIP_MINIMUM_SIZE,
@@ -381,14 +407,17 @@ def create_app(
     )
 
     cors_kwargs: dict[str, Any] = {
-        "allow_credentials": True,
         "allow_methods": ["*"],
         "allow_headers": ["*"],
     }
     if allowed_origins:
         cors_kwargs["allow_origins"] = allowed_origins
+        cors_kwargs["allow_credentials"] = True
     else:
+        # Development fallback: a random local port may be allowed to call the
+        # API, but must not send this server's credentials cross-origin.
         cors_kwargs["allow_origin_regex"] = DEFAULT_ALLOWED_ORIGIN_REGEX.pattern
+        cors_kwargs["allow_credentials"] = False
 
     # CORS middleware for local development
     application.add_middleware(cast(Any, CORSMiddleware), **cors_kwargs)
@@ -521,7 +550,14 @@ def run_web_server(
 
     public_mode = not is_local_host(host)
     parsed_allowed_origins = normalize_allowed_origins(allowed_origins)
-    auto_populate_origins = public_mode and not parsed_allowed_origins
+    # Pin credentialed CORS to the actual bound port whenever the deployer did
+    # not configure origins explicitly -- in local mode too, not just public
+    # mode. Otherwise local mode falls through to create_app's
+    # any-local-port regex with credentials enabled, which lets a page served
+    # by any other local process ride this session. The regex fallback
+    # remains for create_app callers that never bind a port (local
+    # development); explicit config still wins.
+    auto_populate_origins = not parsed_allowed_origins
 
     if restrict_sensitive_apis is None:
         # Only restrict sensitive APIs in public mode (non-LAN-only)
@@ -569,20 +605,23 @@ def run_web_server(
     if actual_port != port:
         print(f"Port {port} is in use, using port {actual_port} instead")
 
-    # Auto-populate allowed origins with detected network addresses + port
+    # Auto-populate allowed origins with the bound port (plus network
+    # addresses in public mode)
     if auto_populate_origins:
         auto_origins = [
             f"http://localhost:{actual_port}",
             f"http://127.0.0.1:{actual_port}",
+            f"http://[::1]:{actual_port}",
         ]
-        if host == "0.0.0.0":
-            # Binding to all interfaces: add all network addresses
-            network_addrs = get_network_addresses()
-            for addr in network_addrs:
-                auto_origins.append(format_url(addr, actual_port))
-        else:
-            # Explicit host specified: only add that host
-            auto_origins.append(format_url(host, actual_port))
+        if public_mode:
+            if host == "0.0.0.0":
+                # Binding to all interfaces: add all network addresses
+                network_addrs = get_network_addresses()
+                for addr in network_addrs:
+                    auto_origins.append(format_url(addr, actual_port))
+            else:
+                # Explicit host specified: only add that host
+                auto_origins.append(format_url(host, actual_port))
         parsed_allowed_origins = auto_origins
 
     if parsed_allowed_origins:

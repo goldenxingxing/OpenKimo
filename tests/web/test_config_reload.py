@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -21,9 +23,11 @@ from kimo_cli.web.config_reload import (
     ENV_FILE_VAR,
     RELOADABLE_KEYS,
     _refresh_app_state,
+    _signal_stamp,
     parse_env_file,
     refresh_environment,
 )
+from kimo_cli.web.runner import process as process_module
 from kimo_cli.web.runner.process import KimoCLIRunner, SessionProcess
 
 
@@ -244,3 +248,95 @@ def test_clearing_the_token_on_purpose_still_turns_auth_off(tmp_path, monkeypatc
     _refresh_app_state(app)
 
     assert app.state.session_token is None
+
+
+@pytest.mark.asyncio
+async def test_model_override_lookup_does_not_block_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = KimoCLIRunner()
+    session_id = uuid4()
+    proc = _live(SessionProcess(session_id))
+    proc.restart_worker = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    runner._sessions[session_id] = proc  # noqa: SLF001
+    event_loop_thread = threading.get_ident()
+    lookup_threads: list[int] = []
+
+    def lookup(_session_id) -> None:
+        lookup_threads.append(threading.get_ident())
+        return None
+
+    monkeypatch.setattr(process_module, "load_session_by_id", lookup)
+    summary = await runner.restart_running_workers(
+        reason="config_reload",
+        force=False,
+        skip_model_override=True,
+    )
+
+    assert lookup_threads and lookup_threads[0] != event_loop_thread
+    assert summary.restarted_session_ids == [session_id]
+
+
+@pytest.mark.asyncio
+async def test_restart_failure_is_not_swallowed_or_reported_as_success() -> None:
+    runner = KimoCLIRunner()
+    session_id = uuid4()
+    proc = _live(SessionProcess(session_id))
+    proc.restart_worker = AsyncMock(side_effect=RuntimeError("restart failed"))  # type: ignore[method-assign]
+    runner._sessions[session_id] = proc  # noqa: SLF001
+
+    with pytest.raises(RuntimeError, match="restart failed"):
+        await runner.restart_running_workers(reason="config_reload", force=False)
+
+
+@pytest.mark.asyncio
+async def test_restart_summary_excludes_a_prompt_that_won_the_idle_race() -> None:
+    runner = KimoCLIRunner()
+    session_id = uuid4()
+    proc = _live(SessionProcess(session_id))
+    runner._sessions[session_id] = proc  # noqa: SLF001
+
+    async def defer_for_new_prompt(*, reason: str | None = None) -> bool:
+        proc._in_flight_prompt_ids.add("new-prompt")  # noqa: SLF001
+        proc.defer_restart(reason or "restart")
+        return False
+
+    proc.restart_worker = defer_for_new_prompt  # type: ignore[method-assign]
+    summary = await runner.restart_running_workers(reason="config_reload", force=False)
+
+    assert summary.restarted_session_ids == []
+    assert summary.skipped_busy_session_ids == [session_id]
+
+
+def test_double_quoted_escapes_are_unescaped() -> None:
+    """`KEY="a\\nb"` must arrive as a newline; single quotes stay literal."""
+    parsed = parse_env_file(
+        'QUOTED="say \\"hi\\""\n'
+        'NEWLINE="a\\nb"\n'
+        'BACKSLASH="a\\\\b"\n'
+        "SINGLE='a\\nb'\n"
+        'UNKNOWN="a\\qb"\n'
+    )
+
+    assert parsed["QUOTED"] == 'say "hi"'
+    assert parsed["NEWLINE"] == "a\nb"
+    assert parsed["BACKSLASH"] == "a\\b"
+    assert parsed["SINGLE"] == "a\\nb"  # single quotes stay literal
+    assert parsed["UNKNOWN"] == "a\\qb"  # unknown escape keeps its backslash
+
+
+async def test_same_size_same_mtime_rewrite_still_changes_the_stamp(tmp_path) -> None:
+    """The stamp used to be (mtime, size): a same-length rewrite inside the
+    same timestamp tick was invisible, and the reload it asked for never ran."""
+    signal = tmp_path / "reload.signal"
+    signal.write_text("aaaa", encoding="utf-8")
+    os.utime(signal, (1_000_000_000, 1_000_000_000))
+    first = await _signal_stamp(signal)
+
+    signal.write_text("bbbb", encoding="utf-8")  # same size...
+    os.utime(signal, (1_000_000_000, 1_000_000_000))  # ...same mtime
+    second = await _signal_stamp(signal)
+
+    assert first is not None and second is not None
+    assert first != second
+    assert await _signal_stamp(tmp_path / "missing") is None

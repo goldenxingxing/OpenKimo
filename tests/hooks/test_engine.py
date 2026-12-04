@@ -170,3 +170,103 @@ async def test_wire_hook_handle_resolves_inside_a_loop() -> None:
 
     result = await asyncio.wait_for(handle.wait(), timeout=1)
     assert result.action == "allow"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_wire_dispatch_cleans_up_callback_before_reraising() -> None:
+    callback_started = asyncio.Event()
+    callback_cancelled = asyncio.Event()
+
+    async def wait_for_client(_handle):
+        callback_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            callback_cancelled.set()
+
+    eng = HookEngine(on_wire_hook=wait_for_client)
+    dispatch = asyncio.create_task(eng._dispatch_wire_hook("w1", "PreToolUse", "Shell", {}))
+    await asyncio.wait_for(callback_started.wait(), timeout=1)
+
+    dispatch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+
+    assert callback_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_timed_out_wire_dispatch_reaps_callback_before_returning() -> None:
+    callback_cancelled = asyncio.Event()
+
+    async def wait_for_client(_handle):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            callback_cancelled.set()
+
+    eng = HookEngine(on_wire_hook=wait_for_client)
+    result = await eng._dispatch_wire_hook("w1", "PreToolUse", "Shell", {}, timeout=1)
+
+    assert result.action == "allow"
+    assert result.timed_out
+    assert callback_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_failed_wire_response_reaps_callback_before_returning() -> None:
+    callback_started = asyncio.Event()
+    callback_cancelled = asyncio.Event()
+    handles = []
+
+    async def wait_for_client(handle):
+        handles.append(handle)
+        callback_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            callback_cancelled.set()
+
+    eng = HookEngine(on_wire_hook=wait_for_client)
+    dispatch = asyncio.create_task(
+        eng._dispatch_wire_hook("w1", "PreToolUse", "Shell", {}, timeout=30)
+    )
+    await asyncio.wait_for(callback_started.wait(), timeout=1)
+    handles[0]._get_future().set_exception(RuntimeError("response failed"))
+    result = await asyncio.wait_for(dispatch, timeout=1)
+
+    assert result.action == "allow"
+    assert not result.timed_out
+    assert callback_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_uncooperative_wire_callback_has_bounded_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine_module, "_WIRE_HOOK_CANCEL_GRACE_S", 0.01)
+    callback_cancelled = asyncio.Event()
+    release_callback = asyncio.Event()
+    callback_tasks = []
+
+    async def uncooperative(_handle):
+        callback_tasks.append(asyncio.current_task())
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            callback_cancelled.set()
+            await release_callback.wait()
+
+    eng = HookEngine(on_wire_hook=uncooperative)
+    result = await asyncio.wait_for(
+        eng._dispatch_wire_hook("w1", "PreToolUse", "Shell", {}, timeout=1),
+        timeout=3,
+    )
+
+    assert result.timed_out
+    assert callback_cancelled.is_set()
+    assert not callback_tasks[0].done()
+    release_callback.set()
+    await asyncio.wait_for(asyncio.gather(*callback_tasks), timeout=1)

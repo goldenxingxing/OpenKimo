@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
-from typing import Any, cast
+import threading
+from typing import Any, cast, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -20,6 +23,11 @@ from kimo_cli.llm import (
 from kimo_cli.web.runner.process import KimoCLIRunner
 
 router = APIRouter(prefix="/api/config", tags=["config"])
+
+#: The provider types LLMProvider accepts; an LLM_PROVIDERS entry naming
+#: anything else is skipped with a warning instead of raising a pydantic
+#: ValidationError that 500s every GET/PATCH of the config.
+_VALID_PROVIDER_TYPES: frozenset[str] = frozenset(get_args(ProviderType.__value__))
 
 
 class ConfigModel(LLMModel):
@@ -98,7 +106,55 @@ class UpdateConfigTomlResponse(BaseModel):
     error: str | None = Field(default=None, description="Error message if failed")
 
 
+def _coerce_env_str(value: Any, field: str, name: Any) -> str | None:
+    """Normalize an api_key/base_url from a YAML LLM_PROVIDERS entry to str.
+
+    YAML happily parses an unquoted numeric api_key or a bare port base_url
+    into int/float; those convert safely. A mapping/sequence is never a valid
+    key or URL — the entry is skipped (None) rather than letting a non-string
+    reach ``LLMProvider(...)`` and raise a pydantic ValidationError that 500s
+    every config GET/PATCH. The value itself is never logged: api_key is a
+    secret, and the entry's name plus the field name are enough to find the
+    offending line in .env.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, (int, float, bool)):
+        logger.warning(
+            "Coercing non-string LLM_PROVIDERS field to str "
+            "(name={name}, field={field}, type={type})",
+            name=name,
+            field=field,
+            type=type(value).__name__,
+        )
+        return str(value)
+    logger.warning(
+        "Skipping LLM_PROVIDERS entry with non-string field "
+        "(name={name}, field={field}, type={type})",
+        name=name,
+        field=field,
+        type=type(value).__name__,
+    )
+    return None
+
+
+#: Serializes every read-modify-write of config.toml that comes through this
+#: API. ``_build_global_config`` merges env providers and saves; PATCH loads,
+#: mutates and saves; PUT validates and writes. Two of those interleaved drop
+#: one side's change (a classic RMW lost update). Reentrant because PATCH calls
+#: ``_build_global_config`` (via ``get_effective_model_names``) while holding it.
+_config_file_lock = threading.RLock()
+
+
 def _build_global_config() -> GlobalConfig:
+    """Build GlobalConfig from kimo-cli config, serialized against other writers."""
+    with _config_file_lock:
+        return _build_global_config_unlocked()
+
+
+def _build_global_config_unlocked() -> GlobalConfig:
     """Build GlobalConfig from kimo-cli config.
 
     Environment variables (``LLM_PROVIDERS`` and legacy vendor-prefixed keys)
@@ -117,28 +173,70 @@ def _build_global_config() -> GlobalConfig:
     # 1. Merge LLM_PROVIDERS (YAML) into config.toml
     # ------------------------------------------------------------------
     providers_list = parse_llm_providers_env()
+    if providers_list:
+        # YAML happily parses `- foo` or `- 42` into non-mapping elements;
+        # a bare `p.get` on one would 500 every config read. Skip them.
+        mapping_entries: list[dict[str, Any]] = []
+        for p in providers_list:
+            if isinstance(p, dict):
+                mapping_entries.append(cast("dict[str, Any]", p))
+            else:
+                logger.warning(
+                    "Skipping LLM_PROVIDERS entry that is not a mapping (got {type})",
+                    type=type(p).__name__,
+                )
+        providers_list = mapping_entries
     # .env LLM_PROVIDERS is the single source of truth for which providers/
     # models exist (Settings adds/removes there). Names absent from it are
     # stale leftovers in config.toml (from a config migration, a non-Settings
     # writer, or a failed prune) and must not be served to the admin panel nor
     # written back. Empty set (no LLM_PROVIDERS) keeps legacy/plain-config mode.
     env_provider_names: set[str] = (
-        {str(p.get("name")) for p in providers_list if p.get("name")} if providers_list else set()
+        {
+            cast("str", p.get("name"))
+            for p in providers_list
+            if isinstance(p.get("name"), str) and p.get("name")
+        }
+        if providers_list
+        else set()
     )
     if providers_list:
         for p in providers_list:
             name = p.get("name")
             provider_type = p.get("type")
-            api_key = p.get("api_key", "")
-            base_url = p.get("base_url", "")
+            api_key = _coerce_env_str(p.get("api_key", ""), "api_key", name)
+            base_url = _coerce_env_str(p.get("base_url", ""), "base_url", name)
+            if api_key is None or base_url is None:
+                # A mapping/sequence api_key or base_url is never valid; skip
+                # the entry instead of 500ing every config read downstream.
+                continue
             model_name = p.get("model")
             max_ctx = p.get("max_context_size", 1000000)
             caps_raw: Any = p.get("capabilities", [])
 
-            if not name or not provider_type or not model_name:
+            # YAML parses `type: [openai]` or `name: {x: 1}` into a list/dict;
+            # a bare truthiness check lets those through and the membership
+            # tests below raise TypeError (unhashable), 500ing every config
+            # read. Require non-empty strings before any membership test.
+            # (Written as an explicit and-chain, not all(...), so pyright
+            # narrows the three values to str in the fall-through.)
+            if not (
+                isinstance(name, str)
+                and name
+                and isinstance(provider_type, str)
+                and provider_type
+                and isinstance(model_name, str)
+                and model_name
+            ):
+                # Never log the raw entry: it carries the provider's api_key in
+                # plaintext. The three identifying (non-secret) fields are
+                # enough to find the offending line in .env.
                 logger.warning(
-                    "Skipping LLM_PROVIDERS entry missing required fields: {entry}",
-                    entry=p,
+                    "Skipping LLM_PROVIDERS entry with missing required fields "
+                    "(name={name}, type={type}, model={model})",
+                    name=name,
+                    type=provider_type,
+                    model=model_name,
                 )
                 continue
 
@@ -146,6 +244,17 @@ def _build_global_config() -> GlobalConfig:
                 max_ctx_int = int(max_ctx)
             except (TypeError, ValueError):
                 max_ctx_int = 1000000
+
+            if provider_type not in _VALID_PROVIDER_TYPES:
+                # Never log the raw entry (it carries the api_key); name and
+                # the offending type are enough to find the line in .env.
+                logger.warning(
+                    "Skipping LLM_PROVIDERS entry with unknown provider type "
+                    "(name={name}, type={type})",
+                    name=name,
+                    type=provider_type,
+                )
+                continue
 
             caps_set: set[str] = set()
             if isinstance(caps_raw, list):
@@ -161,7 +270,8 @@ def _build_global_config() -> GlobalConfig:
             # Add provider if not already present
             if name not in config.providers:
                 config.providers[name] = LLMProvider(
-                    type=provider_type,
+                    # Validated against _VALID_PROVIDER_TYPES above.
+                    type=cast("ProviderType", provider_type),
                     base_url=base_url,
                     api_key=SecretStr(api_key),
                 )
@@ -249,13 +359,29 @@ def _build_global_config() -> GlobalConfig:
     # Persist merged providers/models back to config.toml. Prune first so a
     # provider/model removed from .env is not resurrected on every request
     # (the admin panel reads config.toml, so an unpruned write self-perpetuates
-    # the stale entry).
-    if env_models_added:
-        if env_provider_names:
-            for stale_name in list(config.models):
-                if stale_name not in env_provider_names:
-                    config.models.pop(stale_name, None)
-                    config.providers.pop(stale_name, None)
+    # the stale entry). A deletion-only prune must be saved too: nothing being
+    # *added* is exactly the case where the stale entry would otherwise survive.
+    pruned_stale = False
+    if env_provider_names:
+        for stale_name in list(config.models):
+            if stale_name not in env_provider_names:
+                config.models.pop(stale_name, None)
+                pruned_stale = True
+        # Providers are keyed by their real key, not by a model alias. A stale
+        # model whose name happens to equal a provider key must not take that
+        # provider down with it while surviving models still reference it —
+        # Config's own validator rejects a model whose provider is missing.
+        referenced_providers = {m.provider for m in config.models.values()}
+        for provider_key in list(config.providers):
+            if provider_key not in env_provider_names and provider_key not in referenced_providers:
+                config.providers.pop(provider_key, None)
+                pruned_stale = True
+        # A default pointing at a model the prune just deleted fails Config's
+        # validation on every subsequent load; reselect or clear it.
+        if config.default_model and config.default_model not in config.models:
+            config.default_model = next(iter(config.models), "")
+            pruned_stale = True
+    if env_models_added or pruned_stale:
         save_config(config)
         logger.info("Merged environment LLM providers into config.toml")
 
@@ -338,11 +464,81 @@ def _ensure_sensitive_apis_allowed(request: Request) -> None:
         )
 
 
+def _apply_global_config_update(request: UpdateGlobalConfigRequest) -> bool:
+    """The persisted part of a PATCH: load -> validate -> mutate -> save.
+
+    Runs under the config-file write lock (and off the event loop via
+    ``asyncio.to_thread`` at the call site) so a concurrent GET merge or TOML
+    PUT cannot interleave between the load and the save and silently drop one
+    side's change. Returns whether the compaction ratio actually changed.
+    """
+    with _config_file_lock:
+        # Effective names first, then load. _build_global_config() merges
+        # env-provided providers and models into config.toml and saves them, so a
+        # config read before it is already stale — and the save at the end of this
+        # handler wrote that stale snapshot back over the merge, dropping the
+        # models it had just added.
+        effective_model_names = get_effective_model_names()
+        config = load_config()
+
+        # Validate and update default_model
+        if request.default_model is not None:
+            if request.default_model not in effective_model_names:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Model '{request.default_model}' not found in config",
+                )
+            # Selectable is not the same as writable, and the test is `models`
+            # itself — not "does config.toml have any models at all". With none,
+            # every name is unwritable, and the guard that read `config.models and
+            # ...` skipped itself in exactly that case: the assignment below then
+            # reached save_config() through the default_thinking branch and left a
+            # config.toml whose default_model is not in `models`. Config's own
+            # validator raises on that, on every load — every worker restart and
+            # every start of the server after this one.
+            if request.default_model not in config.models:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Model '{request.default_model}' comes from the environment and is "
+                        "not in config.toml; add it there before making it the default."
+                    ),
+                )
+            config.default_model = request.default_model
+
+        # Update default_thinking
+        if request.default_thinking is not None:
+            config.default_thinking = request.default_thinking
+
+        # Update the auto-compaction trigger ratio
+        ratio_changed = (
+            request.compaction_trigger_ratio is not None
+            and request.compaction_trigger_ratio != config.loop_control.compaction_trigger_ratio
+        )
+        if request.compaction_trigger_ratio is not None:
+            config.loop_control.compaction_trigger_ratio = request.compaction_trigger_ratio
+
+        # Save config.  If models are currently sourced from environment
+        # variables (config.toml has no model entries) we only persist
+        # default_thinking so that we don't write a default_model that
+        # references a model absent from config.toml, which would break
+        # Pydantic validation on the next load.
+        had_models_before = bool(config.models)
+        if had_models_before:
+            save_config(config)
+        elif request.default_thinking is not None or request.compaction_trigger_ratio is not None:
+            # Preserve original default_model (likely empty) and only update thinking
+            save_config(config)
+
+        return ratio_changed
+
+
 @router.get("/", summary="Get global (kimo-cli) config snapshot")
 async def get_global_config(http_request: Request) -> GlobalConfig:
     """Get global (kimo-cli) config snapshot."""
     _ensure_config_access(http_request)
-    return _build_global_config()
+    # File I/O (load, and possibly a merge-save) must not stall the event loop.
+    return await asyncio.to_thread(_build_global_config)
 
 
 @router.patch("/", summary="Update global (kimo-cli) default model/thinking")
@@ -355,62 +551,7 @@ async def update_global_config(
     _ensure_config_access(http_request)
     _ensure_sensitive_apis_allowed(http_request)
 
-    # Effective names first, then load. _build_global_config() merges
-    # env-provided providers and models into config.toml and saves them, so a
-    # config read before it is already stale — and the save at the end of this
-    # handler wrote that stale snapshot back over the merge, dropping the
-    # models it had just added.
-    effective_model_names = get_effective_model_names()
-    config = load_config()
-
-    # Validate and update default_model
-    if request.default_model is not None:
-        if request.default_model not in effective_model_names:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Model '{request.default_model}' not found in config",
-            )
-        # Selectable is not the same as writable, and the test is `models`
-        # itself — not "does config.toml have any models at all". With none,
-        # every name is unwritable, and the guard that read `config.models and
-        # ...` skipped itself in exactly that case: the assignment below then
-        # reached save_config() through the default_thinking branch and left a
-        # config.toml whose default_model is not in `models`. Config's own
-        # validator raises on that, on every load — every worker restart and
-        # every start of the server after this one.
-        if request.default_model not in config.models:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Model '{request.default_model}' comes from the environment and is "
-                    "not in config.toml; add it there before making it the default."
-                ),
-            )
-        config.default_model = request.default_model
-
-    # Update default_thinking
-    if request.default_thinking is not None:
-        config.default_thinking = request.default_thinking
-
-    # Update the auto-compaction trigger ratio
-    ratio_changed = (
-        request.compaction_trigger_ratio is not None
-        and request.compaction_trigger_ratio != config.loop_control.compaction_trigger_ratio
-    )
-    if request.compaction_trigger_ratio is not None:
-        config.loop_control.compaction_trigger_ratio = request.compaction_trigger_ratio
-
-    # Save config.  If models are currently sourced from environment
-    # variables (config.toml has no model entries) we only persist
-    # default_thinking so that we don't write a default_model that
-    # references a model absent from config.toml, which would break
-    # Pydantic validation on the next load.
-    had_models_before = bool(config.models)
-    if had_models_before:
-        save_config(config)
-    elif request.default_thinking is not None or request.compaction_trigger_ratio is not None:
-        # Preserve original default_model (likely empty) and only update thinking
-        save_config(config)
+    ratio_changed = await asyncio.to_thread(_apply_global_config_update, request)
 
     # The compaction ratio is read fresh on every step, so live workers can be
     # retuned in place. Do it before any restart decision: a session that picks
@@ -449,11 +590,59 @@ async def update_global_config(
         skipped_busy = [str(sid) for sid in summary.skipped_busy_session_ids]
 
     return UpdateGlobalConfigResponse(
-        config=_build_global_config(),
+        config=await asyncio.to_thread(_build_global_config),
         restarted_session_ids=restarted if restarted else None,
         skipped_busy_session_ids=skipped_busy if skipped_busy else None,
         retuned_session_ids=retuned if retuned else None,
     )
+
+
+def _read_config_toml() -> ConfigToml:
+    """Read config.toml off the event loop."""
+    config_file = get_config_file()
+    if not config_file.exists():
+        return ConfigToml(content="", path=str(config_file))
+    return ConfigToml(content=config_file.read_text(encoding="utf-8"), path=str(config_file))
+
+
+def _write_config_toml(content: str) -> None:
+    """Validate and atomically replace config.toml, under the write lock.
+
+    A body that is verbatim JSON is refused outright: TOML and JSON overlap
+    just enough that a JSON blob can survive a sloppy parse and be written to
+    disk as-is, after which no TOML reader can load the config again.
+    """
+    if not content.strip():
+        # Empty TOML parses fine, so nothing downstream refuses it — and the
+        # write would replace a working config.toml with nothing. A blank
+        # editor buffer is a mistake, never an intended "reset everything".
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="config.toml content must not be empty or whitespace-only.",
+        )
+    stripped = content.lstrip()
+    if stripped[:1] in ("{", "["):
+        try:
+            json.loads(content)
+        except ValueError:
+            pass  # merely JSON-looking; let the TOML validator decide
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Request body is JSON, not TOML; config.toml must contain TOML.",
+            )
+    from kimo_cli.config import load_config_from_string
+
+    with _config_file_lock:
+        # Validate the config first
+        load_config_from_string(content)
+
+        # Write to file. Reuse save_config's atomic writer: a plain write_text
+        # truncates the file first, so a disk-full error would leave a
+        # half-written config.toml behind.
+        config_file = get_config_file()
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        _write_text_atomic(config_file, content)
 
 
 @router.get("/toml", summary="Get kimo-cli config.toml")
@@ -461,10 +650,7 @@ async def get_config_toml(http_request: Request) -> ConfigToml:
     """Get kimo-cli config.toml."""
     _ensure_config_access(http_request)
     _ensure_sensitive_apis_allowed(http_request)
-    config_file = get_config_file()
-    if not config_file.exists():
-        return ConfigToml(content="", path=str(config_file))
-    return ConfigToml(content=config_file.read_text(encoding="utf-8"), path=str(config_file))
+    return await asyncio.to_thread(_read_config_toml)
 
 
 @router.put("/toml", summary="Update kimo-cli config.toml")
@@ -474,36 +660,38 @@ async def update_config_toml(
     runner: KimoCLIRunner = Depends(_get_runner),
 ) -> UpdateConfigTomlResponse:
     """Update kimo-cli config.toml."""
-    from kimo_cli.config import load_config_from_string
-
     _ensure_config_access(http_request)
     _ensure_sensitive_apis_allowed(http_request)
+
+    # Refuse anything but the JSON envelope this route declares, instead of
+    # letting a raw-TOML or form post fail later with a confusing parse error.
+    content_type = (http_request.headers.get("content-type") or "").split(";", 1)[0]
+    if content_type.strip().lower() != "application/json":
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Content-Type must be application/json",
+        )
+
     try:
-        # Validate the config first
-        load_config_from_string(request.content)
-
-        # Write to file. Reuse save_config's atomic writer: a plain write_text
-        # truncates the file first, so a disk-full error would leave a
-        # half-written config.toml behind.
-        config_file = get_config_file()
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-        _write_text_atomic(config_file, request.content)
-
-        # Config only reaches a session worker when it (re)starts; restart
-        # idle workers so provider edits apply to live sessions instead of
-        # silently staying stale until the next server restart.
-        try:
-            summary = await runner.restart_running_workers(reason="config_update", force=False)
-            if summary.skipped_busy_session_ids:
-                logger.info(
-                    "config.toml updated; {n} busy session(s) keep the old "
-                    "config until their next restart",
-                    n=len(summary.skipped_busy_session_ids),
-                )
-        except Exception as e:
-            logger.warning(f"Failed to restart workers after config.toml update: {e}")
-
-        return UpdateConfigTomlResponse(success=True)
+        await asyncio.to_thread(_write_config_toml, request.content)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning(f"Failed to update config.toml: {e}")
         return UpdateConfigTomlResponse(success=False, error=str(e))
+
+    # Config only reaches a session worker when it (re)starts; restart
+    # idle workers so provider edits apply to live sessions instead of
+    # silently staying stale until the next server restart.
+    try:
+        summary = await runner.restart_running_workers(reason="config_update", force=False)
+        if summary.skipped_busy_session_ids:
+            logger.info(
+                "config.toml updated; {n} busy session(s) keep the old "
+                "config until their next restart",
+                n=len(summary.skipped_busy_session_ids),
+            )
+    except Exception as e:
+        logger.warning(f"Failed to restart workers after config.toml update: {e}")
+
+    return UpdateConfigTomlResponse(success=True)

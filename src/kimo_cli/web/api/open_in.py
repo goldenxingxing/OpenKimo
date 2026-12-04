@@ -479,6 +479,19 @@ def _path_variants(raw: str) -> list[str]:
     return variants
 
 
+def _anchor_at_work_root(variant: str, work_root: Path) -> Path:
+    """Resolve ``variant``, anchoring a relative form at ``work_root``.
+
+    A bare relative variant must never be resolved against the server's CWD:
+    a same-named file under the CWD is not what the reply meant, and letting
+    it resolve would shadow the work-dir search with an unrelated hit.
+    """
+    path = Path(variant).expanduser()
+    if not path.is_absolute():
+        path = work_root / path
+    return path.resolve()
+
+
 @router.post("/resolve", summary="Resolve a mentioned path to an existing file")
 async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     """Map a path mentioned in a reply onto a real file on disk.
@@ -492,12 +505,20 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
 
     # Literal form first: ``/a/b/name`` as sent, then the percent-decoded
     # variant — the renderer may have encoded a non-ASCII path upstream.
+    # Relative variants are skipped here: anchoring them at the server's CWD
+    # could match an unrelated same-named file and shadow the work-dir
+    # search below. They are anchored at the work directory instead.
     for variant in variants:
-        raw = Path(variant).expanduser()
+        if not Path(variant).expanduser().is_absolute():
+            continue
         try:
-            resolved = raw.resolve()
-        except OSError:
-            resolved = raw
+            resolved = Path(variant).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            # Same degrade-not-500 rule as the work_root resolve below: a
+            # symlink loop (RuntimeError) or an embedded NUL (ValueError) in
+            # the first literal form must not escape as a 500 — the decoded
+            # variant or the basename search may still find the file.
+            continue
         if resolved.exists():
             return ResolvePathResponse(found=True, resolved=str(resolved))
 
@@ -512,6 +533,19 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     if not work_root.is_dir():
         return ResolvePathResponse(found=False)
 
+    # A relative variant means the work directory itself, so try the
+    # complete relative path anchored at work_root before anything fuzzier.
+    for variant in variants:
+        if Path(variant).expanduser().is_absolute():
+            continue
+        try:
+            candidate = _anchor_at_work_root(variant, work_root)
+        except (OSError, RuntimeError, ValueError):
+            # Same degrade-not-500 rule as the resolves above.
+            continue
+        if candidate.exists():
+            return ResolvePathResponse(found=True, resolved=str(candidate))
+
     # The frontend resolves relative mentions against the session work
     # directory before calling this API. Agents also cite sibling workspaces
     # from their common parent (for example ``local_agent_work/output/...``
@@ -519,11 +553,21 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     # path against each ancestor before degrading to a basename search.
     for variant in variants:
         try:
-            work_relative = Path(variant).expanduser().resolve().relative_to(work_root)
-        except (OSError, ValueError):
+            work_relative = _anchor_at_work_root(variant, work_root).relative_to(work_root)
+        except (OSError, RuntimeError, ValueError):
+            # Same degrade-not-500 rule as the resolves above: expanduser can
+            # raise RuntimeError (no home directory) and resolve raises it on
+            # a symlink loop; the basename search may still find the file.
             continue
         for ancestor in work_root.parents:
-            candidate = (ancestor / work_relative).resolve()
+            try:
+                candidate = (ancestor / work_relative).resolve()
+            except (OSError, RuntimeError, ValueError):
+                # Same degrade-not-500 rule as the resolves above: a symlink
+                # loop (RuntimeError), unreadable component (OSError) or an
+                # embedded NUL (ValueError) in one ancestor's candidate must
+                # not abort the search through the remaining ancestors.
+                continue
             if candidate.exists():
                 return ResolvePathResponse(found=True, resolved=str(candidate))
 
@@ -536,7 +580,14 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
             Path(variant).name,
         )
         if match is not None:
-            return ResolvePathResponse(found=True, resolved=str(match.resolve()))
+            try:
+                resolved_match = match.resolve()
+            except (OSError, RuntimeError, ValueError):
+                # _find_by_basename can hand back a symlink loop or an
+                # unresolvable entry; degrade to the unresolved path instead
+                # of letting the error escape as a 500.
+                resolved_match = match
+            return ResolvePathResponse(found=True, resolved=str(resolved_match))
     return ResolvePathResponse(found=False)
 
 

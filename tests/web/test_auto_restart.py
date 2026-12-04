@@ -9,6 +9,7 @@ crash loops.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -57,6 +58,9 @@ async def test_auto_restart_restarts_dead_worker() -> None:
 async def test_auto_restart_bails_when_worker_is_alive() -> None:
     sp = SessionProcess(uuid4())
     sp._process = _make_alive_process()
+    # A healthy worker is one whose read loop is alive too — liveness alone
+    # is not enough to bail (a dead reader means nobody drains stdout).
+    sp._read_task = asyncio.create_task(asyncio.sleep(60))
 
     restarted = asyncio.Event()
 
@@ -67,8 +71,13 @@ async def test_auto_restart_bails_when_worker_is_alive() -> None:
 
     sp.restart_worker = fake_restart_worker  # type: ignore[method-assign]
 
-    sp._schedule_auto_restart()
-    await asyncio.sleep(0.5)
+    try:
+        sp._schedule_auto_restart()
+        await asyncio.sleep(0.5)
+    finally:
+        sp._read_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sp._read_task
 
     assert not restarted.is_set()
     assert sp._auto_restart_history == []

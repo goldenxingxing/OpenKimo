@@ -21,6 +21,25 @@ _PBKDF2_ROUNDS = 600_000
 #: whether or not passlib is importable — see verify_password.
 _STDLIB_SCHEMES = ("pbkdf2_sha256$", "sha256$")
 
+#: bcrypt's input limit: anything past 72 bytes is ignored or, in passlib's
+#: newer bcrypt backend, rejected with a ValueError — which was a 500 on user
+#: creation and a silent truncation on hosts where the backend still allowed
+#: it, so the account's real password was a prefix of what the admin typed.
+#: Enforced before scheme selection so create, login and password reset behave
+#: identically on the PBKDF2 fallback as on bcrypt.
+MAX_PASSWORD_BYTES = 72
+
+
+class PasswordTooLongError(ValueError):
+    """A password over :data:`MAX_PASSWORD_BYTES` of UTF-8 was offered."""
+
+
+def _reject_overlong_password(plain: str) -> None:
+    if len(plain.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise PasswordTooLongError(
+            f"password must be at most {MAX_PASSWORD_BYTES} bytes when encoded as UTF-8"
+        )
+
 
 def _hash_pbkdf2(plain: str) -> str:
     salt = os.urandom(16)
@@ -95,7 +114,12 @@ def _warn_unreadable_hash_once() -> None:
 
 
 def hash_password(plain: str) -> str:
-    """Hash a plaintext password."""
+    """Hash a plaintext password.
+
+    Raises :class:`PasswordTooLongError` for inputs past the bcrypt byte
+    limit instead of letting the backend truncate or explode.
+    """
+    _reject_overlong_password(plain)
     if _pwd_context is not None:
         return _pwd_context.hash(plain)  # type: ignore[no-any-return]
     return _hash_pbkdf2(plain)
@@ -111,8 +135,14 @@ def verify_password(plain: str, hashed: str) -> bool:
     would raise UnknownHashError on all of them. That is a 500, not a 401, for
     every user including the admin, with nothing to fall back on.
     """
+    # The 72-byte cap belongs to bcrypt. Stdlib PBKDF2/SHA-256 rows never had
+    # that input limit, and existing accounts must remain able to log in.
     if hashed.startswith(_STDLIB_SCHEMES):
         return _verify_stdlib(plain, hashed)
+    # Keep an overlong input away from bcrypt, which raises on it in some
+    # passlib versions. A password this module refuses to hash can never match.
+    if len(plain.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        return False
     if _pwd_context is None:
         # A bcrypt hash and no passlib to read it: nobody with a password set
         # on a host that had passlib can log in, admin included. Nothing can be
@@ -241,6 +271,25 @@ def list_users(db: sqlite3.Connection) -> list[dict[str, Any]]:
 # Session CRUD
 # ---------------------------------------------------------------------------
 
+#: Upper bound on the rows one opportunistic expired-session sweep removes.
+_SESSION_PRUNE_BATCH = 100
+
+
+def prune_expired_sessions(db: sqlite3.Connection, *, limit: int = _SESSION_PRUNE_BATCH) -> int:
+    """Delete up to *limit* expired session rows and return how many went.
+
+    Bounded on purpose: the sweep runs on the login path, and an unbounded
+    delete there would turn a table that was allowed to grow into one very
+    slow login. The batch keeps the cost flat; logins are frequent enough
+    for the backlog to drain. The caller commits.
+    """
+    cursor = db.execute(
+        "DELETE FROM user_sessions WHERE token IN ("
+        "SELECT token FROM user_sessions WHERE expires_at < ? LIMIT ?)",
+        (time.time(), limit),
+    )
+    return cursor.rowcount
+
 
 def create_user_session(
     db: sqlite3.Connection,
@@ -258,6 +307,11 @@ def create_user_session(
         """,
         (token, user_id, now, expires_at),
     )
+    # Expired rows used to leave the table only when their own token was
+    # presented again, so a server whose users log in and just let cookies
+    # lapse grew user_sessions forever. Sweep a bounded batch on each new
+    # session instead.
+    prune_expired_sessions(db)
     db.commit()
     return token
 
@@ -350,6 +404,8 @@ def delete_all_branding(db: sqlite3.Connection) -> None:
 
 __all__ = [
     "BRANDING_KEYS",
+    "MAX_PASSWORD_BYTES",
+    "PasswordTooLongError",
     "create_user",
     "create_user_session",
     "delete_all_branding",
@@ -361,6 +417,7 @@ __all__ = [
     "get_user_session",
     "hash_password",
     "list_users",
+    "prune_expired_sessions",
     "update_user",
     "upsert_branding",
     "verify_password",

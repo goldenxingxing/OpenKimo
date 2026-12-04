@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-import secrets
 import threading
-from functools import lru_cache
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -17,7 +15,6 @@ from kimo_cli.web.db.crud import (
     create_user_session,
     delete_user_session,
     get_user_by_username,
-    hash_password,
     verify_password,
 )
 from kimo_cli.web.db.database import db_session
@@ -61,14 +58,20 @@ class UserResponse(BaseModel):
     auth_mode: str = "password"
 
 
-@lru_cache(maxsize=1)
-def _dummy_password_hash() -> str:
-    """A hash of nothing, to spend the same time on a username that is not there.
+# A stored-format PBKDF2 hash of a dummy password. Using a precomputed
+# stdlib-format value keeps the unknown-user path at exactly one KDF
+# verification; lazily generating it made the first unknown-user request in
+# every process pay both a hash and a verification, leaking account existence
+# through timing. It never corresponds to a user row, and ``user is None``
+# still forces the 401 below.
+_DUMMY_PASSWORD_HASH = (
+    "pbkdf2_sha256$600000$3d1df93bf245b0b09de5ab4afc9289e3$"
+    "d49deb31295ae26bde242d018a732620d6c58e440ddc2f4e205bf549b535e3cd"
+)
 
-    Computed on first use rather than at import so a server start does not pay
-    for a bcrypt round it may never need.
-    """
-    return hash_password(secrets.token_urlsafe(32))
+
+def _dummy_password_hash() -> str:
+    return _DUMMY_PASSWORD_HASH
 
 
 @router.post("/login", summary="Log in and obtain a session cookie")
@@ -91,34 +94,37 @@ def login(body: LoginRequest, response: Response) -> UserResponse:
     """
     with db_session() as db:
         user = get_user_by_username(db, body.username)
-        if not _LOGIN_KDF_SLOTS.acquire(blocking=False):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many login attempts in progress; retry shortly",
-                headers={"Retry-After": "1"},
-            )
-        try:
-            if user is None:
-                # Pay for a hash anyway. Returning without one answers an unknown
-                # username in microseconds while a known one costs a full bcrypt
-                # round — the responses are identical, but the clock says which
-                # accounts exist.
-                password_valid = verify_password(body.password, _dummy_password_hash())
-            else:
-                password_valid = verify_password(body.password, user["password_hash"])
-        finally:
-            _LOGIN_KDF_SLOTS.release()
-        if user is None or not password_valid:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid username or password",
-            )
-        if not user.get("is_active"):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Account is disabled",
-            )
-        max_age = session_max_age()
+
+    # Do not pin a database connection while the deliberately slow KDF runs.
+    if not _LOGIN_KDF_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts in progress; retry shortly",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        if user is None:
+            # Pay for a hash anyway. Returning without one answers an unknown
+            # username in microseconds while a known one costs a full bcrypt
+            # round — the responses are identical, but the clock says which
+            # accounts exist.
+            password_valid = verify_password(body.password, _dummy_password_hash())
+        else:
+            password_valid = verify_password(body.password, user["password_hash"])
+    finally:
+        _LOGIN_KDF_SLOTS.release()
+    if user is None or not password_valid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+        )
+    if not user.get("is_active"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is disabled",
+        )
+    max_age = session_max_age()
+    with db_session() as db:
         token = create_user_session(db, user["id"], expires_in_seconds=max_age)
 
     response.set_cookie(

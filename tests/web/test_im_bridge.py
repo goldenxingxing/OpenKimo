@@ -690,3 +690,42 @@ def test_im_turn_answers_questions_automatically(
     assert answered.get("继续吗？") and "IM" in answered["继续吗？"], (
         "question was not auto-answered with the IM guidance note"
     )
+
+
+@pytest.mark.asyncio
+async def test_manager_stop_awaits_all_tasks_and_clears_runtimes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: stop() must not iterate live _runtimes across awaits.
+
+    Each task's done callback (_remember) pops it from _runtimes; iterating
+    self._runtimes.values() while awaiting raised "dictionary changed size
+    during iteration", leaving tasks un-awaited and clear() unexecuted.
+    """
+    from kimo_cli.web.im.manager import ImBridgeManager
+
+    monkeypatch.setenv("KIMO_SHARE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "kimo_cli.web.im.manager.ImBridgeManager._build_adapter",
+        lambda self, channel: _RecordingAdapter(),
+    )
+    manager = ImBridgeManager()
+    for channel_id in (1, 2, 3):
+        manager._spawn(
+            db.ImChannelRow(
+                id=channel_id,
+                type="feishu",
+                name=f"ch{channel_id}",
+                app_id="cli_x",
+                app_secret="sec",
+                enabled=True,
+            )
+        )
+    await asyncio.sleep(0)  # let the adapter tasks start
+    tasks = [runtime.task for runtime in manager._runtimes.values()]
+    assert len(tasks) == 3
+
+    await manager.stop()
+
+    assert all(task.done() for task in tasks)
+    assert manager._runtimes == {}

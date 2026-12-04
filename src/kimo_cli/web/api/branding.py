@@ -123,8 +123,11 @@ class UpdateBrandingRequest(BaseModel):
     @field_validator("logo_url")
     @classmethod
     def validate_logo_url(cls, v: str | None) -> str | None:
-        if v is not None and not v.startswith(("http://", "https://")):
-            raise ValueError("logo_url must start with http:// or https://")
+        if v is not None:
+            if len(v) > 2048:
+                raise ValueError("logo_url must be <= 2048 characters")
+            if not v.startswith(("http://", "https://")):
+                raise ValueError("logo_url must start with http:// or https://")
         return v
 
     @field_validator("logo")
@@ -163,11 +166,13 @@ admin_router = APIRouter(prefix="/api/admin/branding", tags=["admin-branding"])
 
 
 @public_router.get("", summary="Get current branding settings")
-async def get_public_branding() -> BrandingResponse:
+def get_public_branding() -> BrandingResponse:
     """Return the current branding configuration.
 
     This endpoint does not require authentication so it can be called from
-    the login page and other unauthenticated contexts.
+    the login page and other unauthenticated contexts. It is a plain ``def``
+    so FastAPI runs the sqlite connect/query in the threadpool instead of
+    blocking the event loop — this sits on the login-page hot path.
     """
     with db_session() as db:
         data = get_branding(db)
@@ -180,7 +185,7 @@ async def get_public_branding() -> BrandingResponse:
 
 
 @admin_router.get("", summary="Get branding settings (admin)")
-async def get_admin_branding(
+def get_admin_branding(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> BrandingResponse:
     """Return branding settings for the admin form."""
@@ -190,7 +195,7 @@ async def get_admin_branding(
 
 
 @admin_router.put("", summary="Update branding settings (admin)")
-async def update_branding(
+def update_branding(
     body: UpdateBrandingRequest,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> BrandingResponse:
@@ -208,7 +213,7 @@ async def update_branding(
 
 
 @admin_router.delete("", summary="Reset branding to defaults (admin)", status_code=204)
-async def reset_branding(
+def reset_branding(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> None:
     """Clear all custom branding settings, restoring defaults."""

@@ -48,7 +48,7 @@ class _FakeLogger:
         self.entries.append(message.format(**kwargs))
 
 
-async def _wait_forever(_self: ContainerSessionProcess) -> None:
+async def _wait_forever(_self: ContainerSessionProcess, _container_name: str = "") -> None:
     await asyncio.Event().wait()
 
 
@@ -299,10 +299,73 @@ async def test_read_loop_exit_removes_named_container(
         return
 
     monkeypatch.setattr(SessionProcess, "_read_loop", finish_read_loop)
-    await proc._read_loop()
+    await proc._read_loop("kimo-session-cli-exited")
 
     commands = [call.args for call in create_exec.await_args_list]
     assert commands == [
         ("docker", "stop", "--time", "5", "kimo-session-cli-exited"),
         ("docker", "rm", "--force", "kimo-session-cli-exited"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fresh_start_advances_lifecycle_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression: container start() must advance _lifecycle_generation on a
+    fresh start, like SessionProcess.start(), so pending auto-restarts keyed
+    to the old generation cannot kill the new worker."""
+    share, host_share = _configure_share(monkeypatch, tmp_path)
+    session_id = uuid4()
+    _write_session(share, host_share, session_id)
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeWorkerProcess())
+    )
+    monkeypatch.setattr(ContainerSessionProcess, "_read_loop", _wait_forever)
+    proc = _make_process(session_id)
+    proc._cleanup_container = AsyncMock()
+
+    assert proc._lifecycle_generation == 0
+    await proc.start()
+    assert proc._lifecycle_generation == 1
+
+    # Reusing a live worker is not a fresh start and must not bump it.
+    await proc.start()
+    assert proc._lifecycle_generation == 1
+
+    await proc.stop_worker()
+    generation_after_stop = proc._lifecycle_generation
+    await proc.start()
+    assert proc._lifecycle_generation == generation_after_stop + 1
+    await proc.stop_worker()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_uses_the_container_name_it_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: cleanup acts on the name captured by the torn-down
+    generation, never re-reading ``self._container_name`` — a concurrent
+    start() swapping the shared attribute must not make `docker rm --force`
+    delete the freshly started replacement container."""
+    proc = _make_process(uuid4())
+    proc._container_name = "kimo-session-old"
+    docker_process = AsyncMock()
+
+    async def wait_and_swap() -> int:
+        # A new container started while `docker stop` was in flight.
+        proc._container_name = "kimo-session-new"
+        return 0
+
+    docker_process.wait = wait_and_swap
+    create_exec = AsyncMock(return_value=docker_process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_exec)
+
+    await proc._cleanup_container("kimo-session-old")
+
+    commands = [call.args for call in create_exec.await_args_list]
+    assert commands == [
+        ("docker", "stop", "--time", "5", "kimo-session-old"),
+        ("docker", "rm", "--force", "kimo-session-old"),
     ]

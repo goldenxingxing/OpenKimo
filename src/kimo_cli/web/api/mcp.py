@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections.abc import Callable
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -22,6 +23,8 @@ from kimo_cli.mcp_store import (
     MCPConfigFileError,
     get_global_mcp_config_file,
     load_mcp_document,
+    mcp_mutation_lock,
+    normalize_mcp_document,
     save_mcp_document,
     save_mcp_text,
     server_transport,
@@ -37,12 +40,32 @@ router = APIRouter(prefix="/api/admin/mcp", tags=["admin", "mcp"])
 # second save overwriting the first save's changes.
 _mutation_lock = asyncio.Lock()
 
+
+async def _run_mutation(mutator: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one mcp.json read-modify-write, serialized locally and across processes.
+
+    ``mcp_mutation_lock`` is a cross-process file lock: waiting on it blocks
+    for as long as another process holds it. Neither that wait nor the file
+    I/O inside the critical section may run on the event loop, so the whole
+    locked section — acquisition included — runs in a worker thread. The
+    mutator may raise HTTPException; it propagates unchanged.
+    """
+
+    def _locked() -> dict[str, Any]:
+        with mcp_mutation_lock():
+            return mutator()
+
+    async with _mutation_lock:
+        return await asyncio.to_thread(_locked)
+
+
 #: Opt in or out of editing stdio servers from the web UI, overriding the
 #: default described in :func:`_stdio_editing_allowed`.
 ENV_ALLOW_STDIO_MCP = "KIMO_WEB_ALLOW_STDIO_MCP"
 
-#: Marks a secret the API replaced with a masked stand-in. A value arriving
-#: back with this prefix means "keep what is on disk" — see :func:`_unmask`.
+#: Marks a secret the API replaced with a masked stand-in. Only the exact mask
+#: generated from the currently stored value means "keep it unchanged"; other
+#: strings with this prefix remain valid credentials — see :func:`_unmask`.
 _MASK_PREFIX = "***"
 
 #: Server names go into a URL path and a filesystem-ish config key; keep them
@@ -220,17 +243,18 @@ def _mask_config(server_config: dict[str, Any]) -> dict[str, Any]:
     return masked
 
 
-def _is_masked(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(_MASK_PREFIX)
+def _is_masked(value: Any, existing: Any) -> bool:
+    """Whether value is the unchanged sentinel for this particular secret."""
+    return isinstance(value, str) and value == _mask_secret(existing)
 
 
 def _unmask(new_config: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
     """Restore the credentials a client sent back masked.
 
-    The UI never receives the real values, so it cannot echo them. Anything
-    still wearing a mask means "unchanged"; with nothing on disk to restore it
-    from, that is a client bug worth a 400 rather than a server that silently
-    stores the string ``***f3a2`` as an API key.
+    The UI never receives the real values, so it cannot echo them. Sending back
+    the exact mask derived from the current value means "unchanged". A prefix
+    alone is not a sentinel: credentials beginning with ``***`` are legal, both
+    for new servers and when replacing a different stored credential.
     """
     resolved: dict[str, Any] = {}
     for key, value in new_config.items():
@@ -239,22 +263,12 @@ def _unmask(new_config: dict[str, Any], existing: dict[str, Any] | None) -> dict
             old_map = cast("dict[str, Any]", old_value) if isinstance(old_value, dict) else {}
             pairs: dict[str, Any] = {}
             for k, v in cast("dict[str, Any]", value).items():
-                if _is_masked(v):
-                    if k not in old_map:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail=f"Masked value for '{key}.{k}' has nothing to restore from.",
-                        )
+                if k in old_map and _is_masked(v, old_map[k]):
                     pairs[k] = old_map[k]
                 else:
                     pairs[k] = v
             resolved[key] = pairs
-        elif key == "auth" and _is_masked(value):
-            if not isinstance(old_value, str):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Masked value for 'auth' has nothing to restore from.",
-                )
+        elif key == "auth" and isinstance(old_value, str) and _is_masked(value, old_value):
             resolved[key] = old_value
         else:
             resolved[key] = value
@@ -298,7 +312,7 @@ def _load_document() -> dict[str, Any]:
 
 
 def _servers_of(document: dict[str, Any]) -> dict[str, Any]:
-    servers = document.get("mcpServers")
+    servers = normalize_mcp_document(document).get("mcpServers")
     return cast("dict[str, Any]", servers) if isinstance(servers, dict) else {}
 
 
@@ -312,8 +326,7 @@ async def _server_list(request: Request, document: dict[str, Any]) -> MCPServerL
     )
 
 
-def _validate_entry(name: str, server_config: dict[str, Any]) -> None:
-    """Check one entry on its own, so the error names the server being edited."""
+def _validate_name(name: str) -> None:
     if not _NAME_PATTERN.match(name):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -322,6 +335,11 @@ def _validate_entry(name: str, server_config: dict[str, Any]) -> None:
                 "starting with a letter or digit."
             ),
         )
+
+
+def _validate_entry(name: str, server_config: dict[str, Any]) -> None:
+    """Check one entry on its own, so the error names the server being edited."""
+    _validate_name(name)
     try:
         validate_mcp_document({"mcpServers": {name: server_config}})
     except MCPConfigFileError as exc:
@@ -388,7 +406,7 @@ async def list_mcp_servers(
 ) -> MCPServerList:
     """List the servers in the global mcp.json, with credentials masked."""
     _ensure_sensitive_apis_allowed(http_request)
-    return await _server_list(http_request, _load_document())
+    return await _server_list(http_request, await asyncio.to_thread(_load_document))
 
 
 @router.post("/servers", summary="Add an MCP server (admin only)")
@@ -402,7 +420,7 @@ async def create_mcp_server(
     _ensure_sensitive_apis_allowed(http_request)
     _ensure_stdio_allowed(http_request, body.config)
 
-    async with _mutation_lock:
+    def _mutate() -> dict[str, Any]:
         document = _load_document()
         servers = _servers_of(document)
         if body.name in servers:
@@ -416,6 +434,9 @@ async def create_mcp_server(
         servers[body.name] = config
         document["mcpServers"] = servers
         _save(document, None)
+        return document
+
+    document = await _run_mutation(_mutate)
     return await _respond_after_save(http_request, document, runner)
 
 
@@ -430,7 +451,7 @@ async def update_mcp_server(
     """Replace one server's entry in the global mcp.json."""
     _ensure_sensitive_apis_allowed(http_request)
 
-    async with _mutation_lock:
+    def _mutate() -> dict[str, Any]:
         document = _load_document()
         servers = _servers_of(document)
         existing = servers.get(name)
@@ -451,6 +472,9 @@ async def update_mcp_server(
         servers[name] = config
         document["mcpServers"] = servers
         _save(document, None)
+        return document
+
+    document = await _run_mutation(_mutate)
     return await _respond_after_save(http_request, document, runner)
 
 
@@ -464,7 +488,7 @@ async def delete_mcp_server(
     """Remove a server from the global mcp.json."""
     _ensure_sensitive_apis_allowed(http_request)
 
-    async with _mutation_lock:
+    def _mutate() -> dict[str, Any]:
         document = _load_document()
         servers = _servers_of(document)
         if name not in servers:
@@ -475,6 +499,9 @@ async def delete_mcp_server(
         del servers[name]
         document["mcpServers"] = servers
         _save(document, None)
+        return document
+
+    document = await _run_mutation(_mutate)
     return await _respond_after_save(http_request, document, runner)
 
 
@@ -487,7 +514,7 @@ async def test_mcp_server(
     """Connect to one configured server and list the tools it offers."""
     _ensure_sensitive_apis_allowed(http_request)
 
-    servers = _servers_of(_load_document())
+    servers = _servers_of(await asyncio.to_thread(_load_document))
     server_config = servers.get(name)
     if not isinstance(server_config, dict):
         raise HTTPException(
@@ -524,10 +551,11 @@ async def get_raw_mcp_config(
     """Return mcp.json verbatim — credentials included, for hand editing."""
     _ensure_sensitive_apis_allowed(http_request)
     path = get_global_mcp_config_file()
-    if not path.is_file():
+    if not await asyncio.to_thread(path.is_file):
         return RawMCPConfig(path=str(path), content="")
     try:
-        return RawMCPConfig(path=str(path), content=path.read_text(encoding="utf-8"))
+        content = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        return RawMCPConfig(path=str(path), content=content)
     except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -547,7 +575,7 @@ async def put_raw_mcp_config(
 
     _ensure_sensitive_apis_allowed(http_request)
 
-    async with _mutation_lock:
+    def _mutate() -> dict[str, Any]:
         blank = not body.content.strip()
         try:
             parsed: Any = {"mcpServers": {}} if blank else json.loads(body.content)
@@ -569,6 +597,8 @@ async def put_raw_mcp_config(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
+        for name in _servers_of(document):
+            _validate_name(name)
 
         # The raw editor can introduce a stdio server just as the form can. Only a
         # new or changed one needs the gate: a stdio entry added on the host with
@@ -585,6 +615,9 @@ async def put_raw_mcp_config(
         # Blank text would be written as a file that is not JSON, which the CLI
         # and every session then refuse to read; store the empty document instead.
         _save(document, None if blank else body.content)
+        return document
+
+    document = await _run_mutation(_mutate)
     return await _respond_after_save(http_request, document, runner)
 
 

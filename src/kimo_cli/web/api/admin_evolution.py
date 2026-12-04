@@ -12,13 +12,15 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from kimo_cli.evolution import editor, library, verify
 from kimo_cli.utils.logging import logger
+from kimo_cli.web.runner.process import KimoCLIRunner
 from kimo_cli.web.user_auth import require_admin
 
 router = APIRouter(prefix="/api/admin/evolution", tags=["admin", "evolution"])
@@ -112,10 +114,12 @@ async def _start_job(kind: str, proposal_id: str | None, coro: Any) -> JobStatus
     return JobStatus(**{k: _job[k] for k in JobStatus.model_fields})
 
 
-def _gate_config():
+async def _gate_config():
     from kimo_cli.config import load_config
 
-    config = load_config()
+    # Config read/parse is blocking file I/O; every caller is an async
+    # endpoint, so keep it off the event loop like the rest of this module.
+    config = await asyncio.to_thread(load_config)
     try:
         library.require_enabled(config)
     except library.EvolutionGateError as exc:
@@ -125,6 +129,16 @@ def _gate_config():
 
 def _actor(admin: dict[str, Any]) -> str:
     return str(admin.get("username") or admin.get("id") or "admin")
+
+
+def _get_runner(req: Request) -> KimoCLIRunner | None:
+    """Get the KimoCLIRunner from the FastAPI app state, if present.
+
+    Returns None (instead of raising) when no runner is attached — e.g. in
+    unit tests that mount only this router on a bare app.  Callers treat
+    None as "no live workers to restart".
+    """
+    return getattr(req.app.state, "runner", None)
 
 
 # --- models ------------------------------------------------------------------
@@ -186,8 +200,10 @@ async def get_overview(admin: dict[str, Any] = Depends(require_admin)) -> Overvi
     state = await asyncio.to_thread(library.load_generations)
     proposals = await asyncio.to_thread(library.list_proposals)
     adopted = await asyncio.to_thread(library.list_adopted)
+    config = await asyncio.to_thread(load_config)
+    disabled_ids = await asyncio.to_thread(library.disabled_ids)
     return OverviewResponse(
-        enabled=bool(load_config().default_self_evolve),
+        enabled=bool(config.default_self_evolve),
         evidence_turns=len(records),
         evidence_tasks=len(groups),
         evidence_total_tokens=sum(r.total_tokens for r in records),
@@ -195,7 +211,7 @@ async def get_overview(admin: dict[str, Any] = Depends(require_admin)) -> Overvi
         adopted_total=len(adopted),
         generation_current=int(state.get("current") or 0),
         generation_count=len(state.get("generations") or []),
-        disabled_ids=library.disabled_ids(),
+        disabled_ids=disabled_ids,
     )
 
 
@@ -205,8 +221,10 @@ async def get_evidence(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> list[EvidenceGroup]:
     del admin
-    records = library.iter_all_session_records()
-    groups = library.task_groups(records, pattern=pattern)
+    # Scanning and aggregating every session record is blocking file I/O over
+    # the whole sessions tree; keep it off the event loop, like /overview.
+    records = await asyncio.to_thread(library.iter_all_session_records)
+    groups = await asyncio.to_thread(library.task_groups, records, pattern=pattern)
     out: list[EvidenceGroup] = []
     for task, turns in groups:
         fails = sum(1 for t in turns if t.outcome != "completed")
@@ -246,18 +264,23 @@ def _entry_summary(entry: library.Entry, disabled: set[str]) -> EntrySummary:
     )
 
 
+def _list_entry_summaries(lister: Callable[[], list[library.Entry]]) -> list[EntrySummary]:
+    """List entries with their summaries; runs in the threadpool (file I/O)."""
+    disabled = set(library.disabled_ids())
+    return [_entry_summary(e, disabled) for e in lister()]
+
+
 @router.get("/proposals", summary="List pending proposals (admin only)")
 async def list_proposals(admin: dict[str, Any] = Depends(require_admin)) -> list[EntrySummary]:
     del admin
-    disabled = set(library.disabled_ids())
-    return [_entry_summary(e, disabled) for e in library.list_proposals()]
+    # _entry_summary reads each proposal's rationale file; off the event loop.
+    return await asyncio.to_thread(_list_entry_summaries, library.list_proposals)
 
 
 @router.get("/adopted", summary="List adopted improvements (admin only)")
 async def list_adopted(admin: dict[str, Any] = Depends(require_admin)) -> list[EntrySummary]:
     del admin
-    disabled = set(library.disabled_ids())
-    return [_entry_summary(e, disabled) for e in library.list_adopted()]
+    return await asyncio.to_thread(_list_entry_summaries, library.list_adopted)
 
 
 @router.get("/proposals/{proposal_id}/evidence", summary="Read verification evidence (admin only)")
@@ -268,12 +291,12 @@ async def get_proposal_evidence(
     del admin
     proposal_id = _validate_id(proposal_id)
     path = library.verify_runs_dir() / proposal_id / "evidence.json"
-    if not path.exists():
+    if not await asyncio.to_thread(path.exists):
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail="No verification evidence for this proposal."
         )
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         raise HTTPException(
             status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Bad evidence file: {exc}"
@@ -286,20 +309,48 @@ async def get_actions(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> list[dict[str, Any]]:
     del admin
-    return library.read_actions(limit=limit)
+    # The audit log is a whole-file read; keep it off the event loop like the
+    # other file-backed endpoints above.
+    return await asyncio.to_thread(library.read_actions, limit=limit)
+
+
+def _apply_master_switch(enabled: bool, actor: str) -> None:
+    """Load/mutate/save the config and append the audit entry.
+
+    Runs in the threadpool: config load/save and the audit-log append are
+    blocking file I/O, like every other file-backed endpoint in this module.
+    """
+    from kimo_cli.config import load_config, save_config
+
+    config = load_config()
+    config.default_self_evolve = enabled
+    save_config(config)
+    library.log_action("switch", actor, {"enabled": enabled})
 
 
 @router.post("/switch", summary="Set the self-evolution master switch (admin only)")
 async def set_switch(
     body: SwitchRequest,
     admin: dict[str, Any] = Depends(require_admin),
+    runner: KimoCLIRunner | None = Depends(_get_runner),
 ) -> OverviewResponse:
-    from kimo_cli.config import load_config, save_config
-
-    config = load_config()
-    config.default_self_evolve = body.enabled
-    save_config(config)
-    library.log_action("switch", _actor(admin), {"enabled": body.enabled})
+    await asyncio.to_thread(_apply_master_switch, body.enabled, _actor(admin))
+    # Propagate to already-running workers so the toggle takes effect
+    # immediately, without a full app restart.  Mirrors the general config
+    # update endpoint (web/api/config.py), which restarts running workers on
+    # any config change; without this, a worker started while the switch was
+    # on keeps its in-memory ``default_self_evolve = true`` and keeps running
+    # auto-evolve cycles even after the toggle is turned off.  ``force=False``
+    # leaves a busy session running its current turn and defers the restart
+    # to when it goes idle.
+    if runner is not None:
+        summary = await runner.restart_running_workers(reason="config_update", force=False)
+        logger.info(
+            "Self-evolution switch {enabled}; restarted {n} worker(s) (skipped {b} busy)",
+            enabled=body.enabled,
+            n=len(summary.restarted_session_ids),
+            b=len(summary.skipped_busy_session_ids),
+        )
     return await get_overview(admin={})
 
 
@@ -308,7 +359,7 @@ async def run_propose(
     body: ProposeRequest,
     admin: dict[str, Any] = Depends(require_admin),  # noqa: B008
 ) -> JobStatus:
-    config = _gate_config()
+    config = await _gate_config()
     actor = _actor(admin)
 
     async def _coro() -> dict[str, Any]:
@@ -330,8 +381,9 @@ async def run_verify(
     admin: dict[str, Any] = Depends(require_admin),  # noqa: B008
 ) -> JobStatus:
     proposal_id = _validate_id(proposal_id)
-    config = _gate_config()
-    if not (library.proposals_dir() / proposal_id).is_dir():
+    config = await _gate_config()
+    proposal_dir = library.proposals_dir() / proposal_id
+    if not await asyncio.to_thread(proposal_dir.is_dir):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Proposal not found.")
     limit = max(1, min(body.limit, 10))
     actor = _actor(admin)
@@ -359,45 +411,70 @@ async def adopt_proposal(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
     proposal_id = _validate_id(proposal_id)
-    config = _gate_config()
+    config = await _gate_config()
     del config
     evidence_path = library.verify_runs_dir() / proposal_id / "evidence.json"
-    if not evidence_path.exists():
+    if not await asyncio.to_thread(evidence_path.exists):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             detail="No verification evidence. Run verify and review evidence.json before adopting.",
         )
+    actor = _actor(admin)
+
+    def _adopt() -> int:
+        library.adopt_proposal(proposal_id, evidence_path, actor=actor)
+        # Re-read N from the state adopt_proposal just wrote, in the same
+        # worker, so the answer matches the write.
+        return library.current_generation_n()
+
     try:
-        library.adopt_proposal(proposal_id, evidence_path, actor=_actor(admin))
+        # adopt_proposal copies the artifact, rewrites proposal state and
+        # appends to the ledger — blocking file I/O kept off the event loop.
+        generation_n = await asyncio.to_thread(_adopt)
     except FileNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except FileExistsError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from None
     return {
         "adopted": proposal_id,
-        "generation_current": library.current_generation_n(),
+        "generation_current": generation_n,
     }
 
 
 @router.post("/generations/rollback", summary="Roll back one generation (admin only)")
 async def rollback(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-    _gate_config()
-    try:
+    await _gate_config()
+    actor = _actor(admin)
+
+    def _rollback() -> int:
+        # flock + state rewrite + audit append are blocking file I/O; run them
+        # in the threadpool so a slow filesystem cannot stall the event loop.
         n = library.rollback_generation()
+        library.log_action("rollback", actor, {"generation": n})
+        return n
+
+    try:
+        n = await asyncio.to_thread(_rollback)
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-    library.log_action("rollback", _actor(admin), {"generation": n})
     return {"generation_current": n, "applies_to": "newly started sessions"}
 
 
 @router.post("/generations/advance", summary="Advance one generation (admin only)")
 async def advance(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-    _gate_config()
-    try:
+    await _gate_config()
+    actor = _actor(admin)
+
+    def _advance() -> int:
+        # Same offload as rollback: flock + state rewrite + audit append.
         n = library.advance_generation()
+        library.log_action("advance", actor, {"generation": n})
+        return n
+
+    try:
+        n = await asyncio.to_thread(_advance)
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-    library.log_action("advance", _actor(admin), {"generation": n})
     return {"generation_current": n, "applies_to": "newly started sessions"}
 
 
@@ -408,11 +485,18 @@ async def toggle_adopted(
     admin: dict[str, Any] = Depends(require_admin),  # noqa: B008
 ) -> dict[str, Any]:
     adopted_id = _validate_id(adopted_id)
-    _gate_config()
-    if not (library.adopted_dir() / adopted_id).is_dir():
+    await _gate_config()
+    if not await asyncio.to_thread((library.adopted_dir() / adopted_id).is_dir):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Adopted entry not found.")
-    library.set_adopted_enabled(adopted_id, body.enabled)
-    library.log_action("toggle", _actor(admin), {"adopted_id": adopted_id, "enabled": body.enabled})
+    actor = _actor(admin)
+
+    def _toggle() -> None:
+        # set_adopted_enabled takes the generations flock and rewrites state;
+        # log_action appends to the audit log. Both are blocking file I/O.
+        library.set_adopted_enabled(adopted_id, body.enabled)
+        library.log_action("toggle", actor, {"adopted_id": adopted_id, "enabled": body.enabled})
+
+    await asyncio.to_thread(_toggle)
     return {"adopted_id": adopted_id, "enabled": body.enabled}
 
 

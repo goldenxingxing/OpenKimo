@@ -10,7 +10,7 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -64,6 +64,14 @@ async def test_read_loop_clears_in_flight_on_exception() -> None:
     mock_process.stdout = mock_stdout
     mock_process.stderr = mock_stderr
     mock_process.returncode = None
+    # The read-loop error path terminates the abandoned worker; model the
+    # real subprocess API (async wait, terminate flips returncode).
+    mock_process.wait = AsyncMock(return_value=0)
+
+    def _terminate() -> None:
+        mock_process.returncode = 0
+
+    mock_process.terminate = MagicMock(side_effect=_terminate)
 
     sp._process = mock_process
 
@@ -207,7 +215,13 @@ async def test_read_loop_skips_malformed_lines_and_keeps_reading() -> None:
 
     sp = SessionProcess(uuid4())
 
-    malformed = {"context_usage": None, "waiting_on_background": True}
+    malformed_messages: list[object] = [
+        {"context_usage": None, "waiting_on_background": True},
+        None,
+        [],
+        {"jsonrpc": "2.0", "id": "bad-event", "method": "event"},
+        {"jsonrpc": "2.0", "id": "bad-request", "method": "request"},
+    ]
     valid = {
         "jsonrpc": "2.0",
         "id": "req-1",
@@ -215,7 +229,7 @@ async def test_read_loop_skips_malformed_lines_and_keeps_reading() -> None:
     }
 
     mock_stdout = asyncio.StreamReader()
-    for payload in (malformed, valid):
+    for payload in (*malformed_messages, valid):
         mock_stdout.feed_data(jsonlib.dumps(payload).encode() + b"\n")
 
     mock_process = MagicMock()
@@ -248,7 +262,7 @@ async def test_read_loop_skips_malformed_lines_and_keeps_reading() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert len(broadcast) == 2, "both lines must reach the broadcast"
+    assert len(broadcast) == len(malformed_messages) + 1, "all lines reach the broadcast"
     assert len(handled) == 1, "only the valid message may be dispatched"
     assert sp.status.state == "stopped", "a skipped line must not mark the session error"
     assert auto_restart_calls == []

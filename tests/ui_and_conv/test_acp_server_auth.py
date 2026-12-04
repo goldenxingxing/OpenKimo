@@ -64,19 +64,23 @@ def _make_token(
     )
 
 
-def test_check_auth_raises_when_no_token(server: ACPServer, oauth_config) -> None:
+@pytest.mark.asyncio
+async def test_check_auth_raises_when_no_token(server: ACPServer, oauth_config) -> None:
     """Test that _check_auth raises AUTH_REQUIRED when no token exists."""
     with (
         patch("kimo_cli.acp.server.load_config", return_value=oauth_config),
         patch("kimo_cli.acp.server.load_tokens", return_value=None),
     ):
         with pytest.raises(acp.RequestError) as exc_info:
-            server._check_auth()
+            await server._check_auth()
 
         assert exc_info.value.code == -32000  # AUTH_REQUIRED error code
 
 
-def test_check_auth_raises_when_token_has_no_access_token(server: ACPServer, oauth_config) -> None:
+@pytest.mark.asyncio
+async def test_check_auth_raises_when_token_has_no_access_token(
+    server: ACPServer, oauth_config
+) -> None:
     """Test that _check_auth raises AUTH_REQUIRED when token has no access_token."""
     token = _make_token(access_token="")
 
@@ -85,12 +89,13 @@ def test_check_auth_raises_when_token_has_no_access_token(server: ACPServer, oau
         patch("kimo_cli.acp.server.load_tokens", return_value=token),
     ):
         with pytest.raises(acp.RequestError) as exc_info:
-            server._check_auth()
+            await server._check_auth()
 
         assert exc_info.value.code == -32000
 
 
-def test_check_auth_passes_when_valid_token(server: ACPServer, oauth_config) -> None:
+@pytest.mark.asyncio
+async def test_check_auth_passes_when_valid_token(server: ACPServer, oauth_config) -> None:
     """Test that _check_auth passes when a valid token exists."""
     token = _make_token()
 
@@ -99,10 +104,11 @@ def test_check_auth_passes_when_valid_token(server: ACPServer, oauth_config) -> 
         patch("kimo_cli.acp.server.load_tokens", return_value=token),
     ):
         # Should not raise
-        server._check_auth()
+        await server._check_auth()
 
 
-def test_check_auth_raises_when_token_expired_without_refresh(
+@pytest.mark.asyncio
+async def test_check_auth_raises_when_token_expired_without_refresh(
     server: ACPServer, oauth_config
 ) -> None:
     """Test that _check_auth raises AUTH_REQUIRED when token expired and no refresh token."""
@@ -116,12 +122,13 @@ def test_check_auth_raises_when_token_expired_without_refresh(
         patch("kimo_cli.acp.server.load_tokens", return_value=token),
     ):
         with pytest.raises(acp.RequestError) as exc_info:
-            server._check_auth()
+            await server._check_auth()
 
         assert exc_info.value.code == -32000
 
 
-def test_check_auth_passes_when_token_expired_but_has_refresh(
+@pytest.mark.asyncio
+async def test_check_auth_passes_when_token_expired_but_has_refresh(
     server: ACPServer, oauth_config
 ) -> None:
     """Test that _check_auth passes when token expired but refresh token is available.
@@ -138,10 +145,11 @@ def test_check_auth_passes_when_token_expired_but_has_refresh(
         patch("kimo_cli.acp.server.load_tokens", return_value=token),
     ):
         # Should not raise — background refresh will handle it
-        server._check_auth()
+        await server._check_auth()
 
 
-def test_check_auth_passes_when_expires_at_is_zero(server: ACPServer, oauth_config) -> None:
+@pytest.mark.asyncio
+async def test_check_auth_passes_when_expires_at_is_zero(server: ACPServer, oauth_config) -> None:
     """Test that expires_at=0 (no expiry info from server) is treated as valid.
 
     OAuthToken.from_dict() sets expires_at=0.0 when the response has no
@@ -155,7 +163,7 @@ def test_check_auth_passes_when_expires_at_is_zero(server: ACPServer, oauth_conf
         patch("kimo_cli.acp.server.load_tokens", return_value=token),
     ):
         # Should not raise
-        server._check_auth()
+        await server._check_auth()
 
 
 # ---------------------------------------------------------------------------

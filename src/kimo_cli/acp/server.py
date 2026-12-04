@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -26,17 +27,38 @@ from kimo_cli.soul.slash import registry as soul_slash_registry
 from kimo_cli.soul.toolset import KimoToolset
 from kimo_cli.utils.logging import logger
 
+_MAX_SESSION_LOCKS = 256
+
 
 class ACPServer:
     def __init__(self) -> None:
         self.client_capabilities: acp.schema.ClientCapabilities | None = None
         self.conn: acp.Client | None = None
         self.sessions: dict[str, tuple[ACPSession, _ModelIDConv]] = {}
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self.negotiated_version: ACPVersionSpec | None = None
         self._auth_methods: list[acp.schema.AuthMethod] = []
         #: Strong references to the notifications nobody awaits; see below.
         self._pending_updates: set[asyncio.Task[None]] = set()
+
+    def _lock_for_session(self, session_id: str) -> asyncio.Lock:
+        """Return the per-session lock, bounded with an unlocked-LRU eviction policy."""
+        lock = self._session_locks.get(session_id)
+        if lock is not None:
+            self._session_locks.move_to_end(session_id)
+            return lock
+        while len(self._session_locks) >= _MAX_SESSION_LOCKS:
+            for existing_id, existing_lock in self._session_locks.items():
+                if not existing_lock.locked():
+                    del self._session_locks[existing_id]
+                    break
+            else:
+                # Every lock is active; allow one temporary overflow rather than
+                # stealing a lock another operation is holding.
+                break
+        lock = asyncio.Lock()
+        self._session_locks[session_id] = lock
+        return lock
 
     def _finish_update(self, task: asyncio.Task[None]) -> None:
         self._pending_updates.discard(task)
@@ -168,9 +190,11 @@ class ACPServer:
                 )
         return payload
 
-    def _check_auth(self) -> None:
+    async def _check_auth(self) -> None:
         """Check if OAuth authentication is complete. Raise AUTH_REQUIRED if not."""
-        reason = self._check_token_usable()
+        # load_config() and load_tokens() do disk I/O; run them off the event
+        # loop so a slow disk doesn't stall every other session on this server.
+        reason = await asyncio.to_thread(self._check_token_usable)
         if reason:
             logger.warning("Authentication required, {reason}", reason=reason)
             raise acp.RequestError.auth_required({"authMethods": self._auth_methods_payload()})
@@ -185,7 +209,7 @@ class ACPServer:
             raise acp.RequestError.internal_error({"reason": "ACP connection not initialized"})
 
         # Check authentication before creating session
-        self._check_auth()
+        await self._check_auth()
 
         session = await Session.create(KaosPath.unsafe_from_local_path(Path(cwd)))
 
@@ -200,7 +224,9 @@ class ACPServer:
         try:
             acp_kaos = ACPKaos(self.conn, session.id, self.client_capabilities)
             acp_session = ACPSession(session.id, cli_instance, self.conn, kaos=acp_kaos)
-            model_id_conv = _ModelIDConv(config.default_model, config.default_thinking)
+            model_id_conv = _normalize_model_id_conv(
+                config.models, _ModelIDConv(config.default_model, config.default_thinking)
+            )
 
             if isinstance(cli_instance.soul.agent.toolset, KimoToolset):
                 replace_tools(
@@ -294,7 +320,9 @@ class ACPServer:
             config = cli_instance.soul.runtime.config
             acp_kaos = ACPKaos(self.conn, session.id, self.client_capabilities)
             acp_session = ACPSession(session.id, cli_instance, self.conn, kaos=acp_kaos)
-            model_id_conv = _ModelIDConv(config.default_model, config.default_thinking)
+            model_id_conv = _normalize_model_id_conv(
+                config.models, _ModelIDConv(config.default_model, config.default_thinking)
+            )
 
             if isinstance(cli_instance.soul.agent.toolset, KimoToolset):
                 replace_tools(
@@ -305,10 +333,14 @@ class ACPServer:
                     cli_instance.soul.runtime,
                 )
         except BaseException:
-            if acp_session is not None:
-                await acp_session.close()
-            else:
-                await cli_instance.close()
+            # Preserve the setup failure if best-effort cleanup also fails.
+            try:
+                if acp_session is not None:
+                    await acp_session.close()
+                else:
+                    await cli_instance.close()
+            except Exception as exc:
+                logger.warning("Failed to close session after setup error: {error}", error=exc)
             raise
 
         previous = self.sessions.get(session.id)
@@ -323,9 +355,9 @@ class ACPServer:
         logger.info("Loading session: {id} for working directory: {cwd}", id=session_id, cwd=cwd)
 
         # Check authentication before loading session
-        self._check_auth()
+        await self._check_auth()
 
-        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        lock = self._lock_for_session(session_id)
         async with lock:
             if session_id in self.sessions:
                 logger.warning("Session already loaded: {id}", id=session_id)
@@ -356,9 +388,9 @@ class ACPServer:
 
         # Same gate as new_session/load_session: resuming a not-yet-loaded session
         # creates a full CLI, so it must not bypass the AUTH_REQUIRED guidance.
-        self._check_auth()
+        await self._check_auth()
 
-        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        lock = self._lock_for_session(session_id)
         async with lock:
             if session_id not in self.sessions:
                 await self._setup_session(cwd, session_id, mcp_servers)
@@ -395,7 +427,10 @@ class ACPServer:
             return acp.schema.ListSessionsResponse(sessions=[], next_cursor=None)
         work_dir = KaosPath.unsafe_from_local_path(Path(cwd))
         sessions = {s.id: s for s in await Session.list(work_dir)}
-        for session_id, (acp_session, _) in self.sessions.items():
+        # Snapshot before iterating: refresh() below awaits, and a concurrent
+        # new/load/resume/pop mutating self.sessions mid-iteration raises
+        # `dictionary changed size during iteration`.
+        for session_id, (acp_session, _) in list(self.sessions.items()):
             active_session = acp_session.cli.session
             if active_session.work_dir.canonical() != work_dir.canonical():
                 continue
@@ -422,6 +457,14 @@ class ACPServer:
             raise acp.RequestError.invalid_params({"mode_id": "Only default mode is supported"})
 
     async def set_session_model(self, model_id: str, session_id: str, **kwargs: Any) -> None:
+        # Serialize lookup -> LLM swap -> registry update with load/resume.
+        # The locked helper never calls back into this method, so the
+        # per-session lock is not re-entered.
+        lock = self._lock_for_session(session_id)
+        async with lock:
+            await self._set_session_model_locked(model_id, session_id)
+
+    async def _set_session_model_locked(self, model_id: str, session_id: str) -> None:
         logger.info(
             "Setting session model to {model_id} for session: {id}",
             model_id=model_id,
@@ -434,14 +477,21 @@ class ACPServer:
         acp_session, current_model_id = self.sessions[session_id]
         cli_instance = acp_session.cli
         model_id_conv = _ModelIDConv.from_acp_model_id(model_id)
-        if model_id_conv == current_model_id:
-            return
-
         config = cli_instance.soul.runtime.config
         new_model = config.models.get(model_id_conv.model_key)
         if new_model is None:
             logger.error("Model not found: {model_key}", model_key=model_id_conv.model_key)
             raise acp.RequestError.invalid_params({"model_id": "Model not found"})
+        advertised_ids = {
+            str(info.model_id) for info in _expand_llm_models({model_id_conv.model_key: new_model})
+        }
+        if model_id not in advertised_ids:
+            raise acp.RequestError.invalid_params(
+                {"model_id": "Thinking variant is not advertised for this model"}
+            )
+        if model_id_conv == current_model_id:
+            return
+
         new_provider = config.providers.get(new_model.provider)
         if new_provider is None:
             logger.error(
@@ -475,10 +525,12 @@ class ACPServer:
                 "Refusing to persist model selection: config is not from the default location"
             )
             return
-        config_for_save = load_config()
+        # Disk I/O, off the event loop — this handler runs on the JSON-RPC
+        # dispatch task every other request shares.
+        config_for_save = await asyncio.to_thread(load_config)
         config_for_save.default_model = model_id_conv.model_key
         config_for_save.default_thinking = model_id_conv.thinking
-        save_config(config_for_save)
+        await asyncio.to_thread(save_config, config_for_save)
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> acp.AuthenticateResponse | None:
         """
@@ -486,7 +538,7 @@ class ACPServer:
         (user completes auth in terminal). Implement for completeness.
         """
         if method_id == "login":
-            reason = self._check_token_usable()
+            reason = await asyncio.to_thread(self._check_token_usable)
             if reason is None:
                 logger.info("Authentication successful for method: {id}", id=method_id)
                 return acp.AuthenticateResponse()
@@ -545,6 +597,27 @@ class _ModelIDConv(NamedTuple):
         if self.thinking:
             return f"{self.model_key},thinking"
         return self.model_key
+
+
+def _normalize_model_id_conv(models: dict[str, LLMModel], conv: _ModelIDConv) -> _ModelIDConv:
+    """Clamp a configured model/thinking pair to a variant the model advertises.
+
+    ``default_thinking`` is a global flag; combined naively with the default
+    model it can name a variant ``_expand_llm_models`` never advertised — a
+    plain model with the flag on reported ``key,thinking``, an always-thinking
+    model with the flag off reported the bare key. Every id this returns is a
+    member of the advertised set for its model (unknown models fall back to
+    the bare key).
+    """
+    model = models.get(conv.model_key)
+    if model is None:
+        return _ModelIDConv(conv.model_key, False)
+    capabilities = derive_model_capabilities(model)
+    if "always_thinking" in capabilities:
+        return _ModelIDConv(conv.model_key, True)
+    if "thinking" in capabilities:
+        return _ModelIDConv(conv.model_key, conv.thinking)
+    return _ModelIDConv(conv.model_key, False)
 
 
 def _expand_llm_models(models: dict[str, LLMModel]) -> list[acp.schema.ModelInfo]:

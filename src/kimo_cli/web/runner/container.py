@@ -170,9 +170,12 @@ class ContainerSessionProcess(SessionProcess):
         async with self._lock:
             if self.is_alive:
                 if self._read_task is None or self._read_task.done():
-                    self._read_task = asyncio.create_task(self._read_loop())
+                    self._read_task = asyncio.create_task(self._read_loop(self._container_name))
                 return
 
+            # Same contract as SessionProcess.start(): a fresh start
+            # invalidates pending auto-restarts captured on the old generation.
+            self._lifecycle_generation += 1
             self._in_flight_prompt_ids.clear()
             self._expecting_exit = False
             self._worker_id = str(uuid4())
@@ -180,7 +183,12 @@ class ContainerSessionProcess(SessionProcess):
             self._container_name = f"kimo-session-{self.session_id}-{self._worker_id[:8]}"
 
             try:
-                cmd, env = self._build_docker_launch()
+                # _build_docker_launch probes the filesystem (session glob,
+                # state.json read, mkdir of logs/memory dirs). On a slow share
+                # that blocks the event loop — and this session's stop/restart
+                # with it, since the session lock is held — so build in the
+                # threadpool.
+                cmd, env = await asyncio.to_thread(self._build_docker_launch)
                 logger.info(
                     "Starting container for session {session_id}: {cmd}",
                     session_id=self.session_id,
@@ -195,7 +203,9 @@ class ContainerSessionProcess(SessionProcess):
                     env=env,
                 )
                 self._worker_started_at = time.monotonic()
-                self._read_task = asyncio.create_task(self._read_loop())
+                # Bind this generation's container name to its read loop: the
+                # loop's cleanup must never act on a later generation's name.
+                self._read_task = asyncio.create_task(self._read_loop(self._container_name))
                 await self._replay_initialize()
                 if restart_started_at is not None:
                     elapsed_ms = int((time.perf_counter() - restart_started_at) * 1000)
@@ -283,7 +293,7 @@ class ContainerSessionProcess(SessionProcess):
         env.update(forwarded_env)
         return cmd, env
 
-    async def _run_docker_cleanup_command(self, *args: str) -> None:
+    async def _run_docker_cleanup_command(self, container_name: str, *args: str) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker",
@@ -302,15 +312,22 @@ class ContainerSessionProcess(SessionProcess):
         except (OSError, TimeoutError):
             logger.warning(
                 "Docker cleanup command unavailable or timed out for {name}",
-                name=self._container_name,
+                name=container_name,
             )
 
-    async def _cleanup_container(self) -> None:
-        """Bounded stop/rm by name, independent of the attached CLI's state."""
+    async def _cleanup_container(self, container_name: str) -> None:
+        """Bounded stop/rm of one generation's container, by captured name.
+
+        The name is taken as a parameter — never re-read from
+        ``self._container_name`` — because every call site runs after the
+        session lock was released: a prompt-triggered start() may already have
+        assigned the replacement container's name, and stop/rm must target the
+        generation being torn down, not the one that just launched.
+        """
         await self._run_docker_cleanup_command(
-            "stop", "--time", str(_DOCKER_STOP_TIMEOUT_SECONDS), self._container_name
+            container_name, "stop", "--time", str(_DOCKER_STOP_TIMEOUT_SECONDS), container_name
         )
-        await self._run_docker_cleanup_command("rm", "--force", self._container_name)
+        await self._run_docker_cleanup_command(container_name, "rm", "--force", container_name)
 
     async def _cancel_read_task(self) -> None:
         task = self._read_task
@@ -341,12 +358,17 @@ class ContainerSessionProcess(SessionProcess):
                     with contextlib.suppress(ProcessLookupError, OSError):
                         process.kill()
                     await asyncio.wait_for(process.wait(), timeout=1.0)
-        except (OSError, TimeoutError):
-            pass
+        except (OSError, TimeoutError) as exc:
+            logger.warning(
+                "Failed to stop worker process during failed-start cleanup: {err}",
+                err=exc,
+            )
         finally:
             self._process = None
             await self._cancel_read_task()
-            await self._cleanup_container()
+            # start() holds the session lock for the whole attempt, so this is
+            # still the failed generation's own name.
+            await self._cleanup_container(self._container_name)
             self._reset_worker_state()
 
     async def stop_worker(
@@ -356,21 +378,32 @@ class ContainerSessionProcess(SessionProcess):
         emit_status: bool = True,
     ) -> None:
         """Stop the attached CLI and remove the named container, even if CLI died."""
+        # Capture the torn-down generation's name up front: super().stop_worker()
+        # releases the session lock, and a start() landing in that window swaps
+        # in the replacement's name before the shielded cleanup below runs.
+        container_name = self._container_name
         try:
             await super().stop_worker(reason=reason, emit_status=emit_status)
         finally:
             self._process = None
             await self._cancel_read_task()
             self._reset_worker_state()
-            await asyncio.shield(self._cleanup_container())
+            await asyncio.shield(self._cleanup_container(container_name))
 
-    async def _read_loop(self) -> None:
+    async def _read_loop(self, container_name: str | None = None) -> None:
+        if container_name is None:
+            # Only for signature compatibility with the base class; every
+            # internal call site binds the generation's name at task creation
+            # so the cleanup below never acts on a later generation.
+            container_name = self._container_name
         try:
             await super()._read_loop()
         finally:
             if not self._expecting_exit:
                 # The attached docker CLI can exit while the container survives.
-                await asyncio.shield(self._cleanup_container())
+                # Clean up this read loop's own generation: start() does not
+                # cancel a dying read task, so it can outlive the replacement.
+                await asyncio.shield(self._cleanup_container(container_name))
 
 
 class ContainerRunner(KimoCLIRunner):

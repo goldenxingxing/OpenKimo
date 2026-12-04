@@ -14,7 +14,7 @@ view (history appears once the turn lands on disk).
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import hashlib
 import re
 from pathlib import Path
 from typing import cast
@@ -33,18 +33,42 @@ from kimo_cli.web.im import db
 from kimo_cli.wire.types import QuestionRequest
 
 
-def workspace_path(channel_id: int, external_id: str) -> Path:
+def workspace_path(channel_id: int, external_id: str, *, bound: bool = False) -> Path:
+    """Workspace directory for one IM sender.
+
+    The sanitized name alone is lossy and non-injective: ``user@a.com`` and
+    ``user#a.com`` both become ``user_a.com``, an id made only of stripped
+    characters collapses to ``user``, and two long ids sharing a 48-char
+    prefix truncate to the same name. Colliding senders get separate sessions
+    (the DB binding is keyed on the raw external_id) but would share one
+    workspace — and IM sessions run with the approval gate lifted, so one
+    sender's agent could read/overwrite another sender's files. A short digest
+    of the raw external_id makes the mapping injective.
+
+    Compatibility: a sender that already has a DB binding (``bound=True``)
+    keeps its pre-digest legacy directory when that directory still exists, so
+    existing IM sessions stay loadable. Two legacy senders whose sanitized
+    names already collided keep sharing that directory — pre-existing shared
+    state this change deliberately does not try to split. Every new binding
+    gets the injective digest name.
+    """
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", external_id)[:48] or "user"
-    return share.get_share_dir() / "im_bridge" / "workspaces" / f"ch{channel_id}_{safe}"
+    base = share.get_share_dir() / "im_bridge" / "workspaces"
+    if bound:
+        legacy = base / f"ch{channel_id}_{safe}"
+        if legacy.exists():
+            return legacy
+    digest = hashlib.sha256(external_id.encode("utf-8")).hexdigest()[:8]
+    return base / f"ch{channel_id}_{safe}-{digest}"
 
 
 async def _load_or_create_session(
     channel_id: int, external_id: str, display_name: str, channel_label: str
 ) -> Session:
     """Return the session bound to this sender, creating and binding one if needed."""
-    work_dir_path = workspace_path(channel_id, external_id)
+    bound_id = await asyncio.to_thread(db.get_binding, channel_id, external_id)
+    work_dir_path = workspace_path(channel_id, external_id, bound=bound_id is not None)
     work_dir = KaosPath.unsafe_from_local_path(work_dir_path)
-    bound_id = db.get_binding(channel_id, external_id)
 
     session: Session | None = None
     if bound_id is not None:
@@ -74,7 +98,7 @@ async def _load_or_create_session(
         label = f"{channel_label} {display_name}".strip() or external_id
         state.custom_title = f"[IM] {label}"[:120]
         save_session_state(state, session.dir)
-        db.set_binding(channel_id, external_id, session.id, display_name)
+        await asyncio.to_thread(db.set_binding, channel_id, external_id, session.id, display_name)
         logger.info(
             "IM session created: channel={channel} external={external} session={sid}",
             channel=channel_id,
@@ -126,8 +150,17 @@ class ImTurnRunner:
                     texts.append(msg.text)
         finally:
             question_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await question_task
+            except asyncio.CancelledError:
+                # Expected: we just cancelled it (or the turn itself is being
+                # cancelled and this await is where that lands).
+                pass
+            except Exception:
+                # _answer_questions failing (queue bug, hub teardown, ...) must
+                # not mask the turn's own result or exception: the reply text
+                # is already collected and the auto-answer loop is best-effort.
+                logger.exception("IM question auto-answer task failed")
             await kimo.close()
         return "".join(texts).strip()
 

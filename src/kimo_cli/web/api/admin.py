@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from kimo_cli.analytics.skill_usage import build_skill_usage
 from kimo_cli.skill.manager import ManagedSkill, SkillDependencyError, SkillManager
 from kimo_cli.web.db.crud import (
+    PasswordTooLongError,
     create_user,
     delete_user,
     list_users,
@@ -20,6 +21,17 @@ from kimo_cli.web.db.database import db_session
 from kimo_cli.web.user_auth import require_admin
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+_MIN_PASSWORD_LENGTH = 8
+
+
+def _validate_password_strength(password: str) -> None:
+    if len(password) < _MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"password must be at least {_MIN_PASSWORD_LENGTH} characters",
+        )
+
 
 #: Ceiling for an uploaded skill (archive or single .md).
 _MAX_SKILL_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -109,10 +121,16 @@ async def get_users(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> list[UserDetail]:
     """Return all users with their active session counts."""
-    with db_session() as db:
-        users = list_users(db)
-        counts = _count_sessions_for_all(db)
-        return [_user_to_detail(db, u, counts) for u in users]
+
+    def _list() -> list[UserDetail]:
+        with db_session() as db:
+            users = list_users(db)
+            counts = _count_sessions_for_all(db)
+            return [_user_to_detail(db, u, counts) for u in users]
+
+    # sqlite is blocking I/O; keep it off the event loop, the same model the
+    # login path in auth_user uses (threadpool, with the KDF bounded there).
+    return await asyncio.to_thread(_list)
 
 
 @router.post("/users", summary="Create a new user (admin only)", status_code=201)
@@ -128,14 +146,45 @@ async def create_user_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="role must be 'user' or 'admin'",
         )
-    try:
+    if not body.password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="password must not be empty",
+        )
+    _validate_password_strength(body.password)
+    # Normalise once and store the stripped form: validating the stripped
+    # name but persisting the raw one would let "  bob " and "bob" coexist
+    # as visually identical accounts.
+    username = body.username.strip()
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="username must not be empty",
+        )
+
+    def _create() -> UserDetail:
         with db_session() as db:
-            user = create_user(db, body.username, body.password, body.role)
+            user = create_user(db, username, body.password, body.role)
             return _user_to_detail(db, user)
+
+    try:
+        # The INSERT is blocking sqlite and the password hash is a slow KDF;
+        # both run in the threadpool, not on the event loop.
+        return await asyncio.to_thread(_create)
+    except PasswordTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Username '{body.username}' already exists",
+            detail=f"Username '{username}' already exists",
         ) from exc
 
 
@@ -151,6 +200,15 @@ async def update_user_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="role must be 'user' or 'admin'",
         )
+    # Same rule as create: an empty password is never accepted, here as a
+    # reset either.
+    if body.password is not None:
+        if not body.password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="password must not be empty",
+            )
+        _validate_password_strength(body.password)
 
     # Prevent self-demotion: admin cannot demote themselves to user or
     # deactivate their own account. They can still change their password.
@@ -168,14 +226,32 @@ async def update_user_endpoint(
     if body.is_active is not None:
         kwargs["is_active"] = body.is_active
 
-    with db_session() as db:
-        user = update_user(db, user_id, **kwargs)
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-        return _user_to_detail(db, user)
+    def _update() -> UserDetail | None:
+        with db_session() as db:
+            user = update_user(db, user_id, **kwargs)
+            if user is None:
+                return None
+            return _user_to_detail(db, user)
+
+    try:
+        # Blocking sqlite plus, on a password change, a slow KDF — threadpool.
+        updated = await asyncio.to_thread(_update)
+    except PasswordTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    return updated
 
 
 @router.delete("/users/{user_id}", summary="Delete a user (admin only)", status_code=204)
@@ -189,8 +265,12 @@ async def delete_user_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete your own account",
         )
-    with db_session() as db:
-        deleted = delete_user(db, user_id)
+
+    def _delete() -> bool:
+        with db_session() as db:
+            return delete_user(db, user_id)
+
+    deleted = await asyncio.to_thread(_delete)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -270,7 +350,8 @@ async def update_managed_skill(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> ManagedSkill:
     try:
-        return _skill_manager().write_skill_md(name, body.content)
+        # Copy-on-write copies the skill tree on disk; off the event loop.
+        return await asyncio.to_thread(_skill_manager().write_skill_md, name, body.content)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except (OSError, ValueError) as exc:
@@ -314,21 +395,30 @@ async def bulk_managed_skills(
     admin: dict[str, Any] = Depends(require_admin),
 ) -> SkillBulkResult:
     """Enable, disable, or delete a whole set of skills in one state write."""
-    manager = _skill_manager()
-    try:
+
+    def _apply() -> SkillBulkResult:
+        manager = _skill_manager()
         result = manager.bulk_action(body.names, body.action)
+        return SkillBulkResult(
+            applied=list(result.applied),
+            missing=list(result.missing),
+            skills=manager.list_skills(),
+        )
+
+    try:
+        # Recursive deletes and a full directory rescan; off the event loop.
+        return await asyncio.to_thread(_apply)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return SkillBulkResult(
-        applied=list(result.applied),
-        missing=list(result.missing),
-        skills=manager.list_skills(),
-    )
 
 
 def _managed_skill_action(name: str, action: str) -> ManagedSkill:
     manager = _skill_manager()
     try:
+        # Resolve the skill before acting: enable/disable/restore write
+        # skill-state.json unconditionally, so an unknown name must 404 here,
+        # not after the state file has already been changed.
+        manager.get(name)
         getattr(manager, action)(name)
         return manager.get(name)
     except KeyError as exc:
@@ -341,21 +431,21 @@ def _managed_skill_action(name: str, action: str) -> ManagedSkill:
 async def enable_managed_skill(
     name: str, admin: dict[str, Any] = Depends(require_admin)
 ) -> ManagedSkill:
-    return _managed_skill_action(name, "enable")
+    return await asyncio.to_thread(_managed_skill_action, name, "enable")
 
 
 @router.post("/skills/{name}/disable")
 async def disable_managed_skill(
     name: str, admin: dict[str, Any] = Depends(require_admin)
 ) -> ManagedSkill:
-    return _managed_skill_action(name, "disable")
+    return await asyncio.to_thread(_managed_skill_action, name, "disable")
 
 
 @router.post("/skills/{name}/restore")
 async def restore_managed_skill(
     name: str, admin: dict[str, Any] = Depends(require_admin)
 ) -> ManagedSkill:
-    return _managed_skill_action(name, "restore")
+    return await asyncio.to_thread(_managed_skill_action, name, "restore")
 
 
 @router.post("/skills/{name}/install-dependencies")
@@ -374,12 +464,18 @@ async def install_managed_skill_dependencies(
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except SkillDependencyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        # Same rule as every sibling skill route: an invalid skill name
+        # (ValueError) or an npm/pip spawn failure such as a permissions
+        # error (OSError) is a 400, not an unhandled 500.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/skills/{name}", status_code=204)
 async def delete_managed_skill(name: str, admin: dict[str, Any] = Depends(require_admin)) -> None:
     try:
-        _skill_manager().delete(name)
+        # Recursive directory removal; off the event loop.
+        await asyncio.to_thread(_skill_manager().delete, name)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except (OSError, ValueError) as exc:

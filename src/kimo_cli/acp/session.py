@@ -52,27 +52,29 @@ from kimo_cli.wire.types import (
     WireMessage,
 )
 
-_current_turn_id = ContextVar[str | None]("current_turn_id", default=None)
+_current_turn_state: ContextVar[_TurnState | None] = ContextVar("current_turn_state", default=None)
 
 
 def get_current_acp_tool_call_id_or_none() -> str | None:
     """See `_ToolCallState.acp_tool_call_id`."""
     from kimo_cli.soul.toolset import get_current_tool_call_or_none
 
-    turn_id = _current_turn_id.get()
-    if turn_id is None:
+    turn_state = _current_turn_state.get()
+    if turn_state is None:
         return None
     tool_call = get_current_tool_call_or_none()
     if tool_call is None:
         return None
-    return f"{turn_id}/{tool_call.id}"
+    state = turn_state.tool_calls.get(tool_call.id)
+    return state.acp_tool_call_id if state is not None else None
 
 
 class _ToolCallState:
     """Manages the state of a single tool call for streaming updates."""
 
-    def __init__(self, tool_call: ToolCall):
+    def __init__(self, tool_call: ToolCall, acp_tool_call_id: str):
         self.tool_call = tool_call
+        self._acp_tool_call_id = acp_tool_call_id
         self.args = tool_call.function.arguments or ""
         self.lexer = streamingjson.Lexer()
         if tool_call.function.arguments is not None:
@@ -80,13 +82,7 @@ class _ToolCallState:
 
     @property
     def acp_tool_call_id(self) -> str:
-        # When the user rejected or cancelled a tool call, the step result may not
-        # be appended to the context. In this case, future step may emit tool call
-        # with the same tool call ID (on the LLM side). To avoid confusion of the
-        # ACP client, we ensure the uniqueness by prefixing with the turn ID.
-        turn_id = _current_turn_id.get()
-        assert turn_id is not None
-        return f"{turn_id}/{self.tool_call.id}"
+        return self._acp_tool_call_id
 
     def append_args_part(self, args_part: str) -> None:
         """Append a new arguments part to the accumulated args and lexer."""
@@ -107,9 +103,21 @@ class _TurnState:
         self.id = str(uuid.uuid4())
         """Unique ID for the turn."""
         self.tool_calls: dict[str, _ToolCallState] = {}
-        """Map of tool call ID (LLM-side ID) to tool call state."""
+        """Map of tool call ID (LLM-side ID) to its active tool call state."""
+        self.tool_call_occurrences: dict[str, int] = {}
         self.last_tool_call: _ToolCallState | None = None
         self.cancel_event = asyncio.Event()
+
+    def add_tool_call(self, tool_call: ToolCall) -> _ToolCallState:
+        occurrence = self.tool_call_occurrences.get(tool_call.id, 0) + 1
+        self.tool_call_occurrences[tool_call.id] = occurrence
+        acp_id = f"{self.id}/{tool_call.id}"
+        if occurrence > 1:
+            acp_id = f"{acp_id}/{occurrence}"
+        state = _ToolCallState(tool_call, acp_id)
+        self.tool_calls[tool_call.id] = state
+        self.last_tool_call = state
+        return state
 
 
 class ACPSession:
@@ -193,7 +201,7 @@ class ACPSession:
             )
         user_input = acp_blocks_to_content_parts(prompt)
         self._turn_state = _TurnState()
-        token = _current_turn_id.set(self._turn_state.id)
+        token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
         self._followup_armed = True
         # A user turn re-arms auto-follow-up after a run of failures; without
@@ -230,7 +238,7 @@ class ACPSession:
             self._turn_state = None
             if kaos_token is not None:
                 reset_current_kaos(kaos_token)
-            _current_turn_id.reset(token)
+            _current_turn_state.reset(token)
         return acp.PromptResponse(stop_reason="end_turn")
 
     async def _pump_turn(self, msgs: AsyncGenerator[WireMessage, None]) -> None:
@@ -298,18 +306,18 @@ class ACPSession:
 
     async def replay_history(self, wire_file: WireFile) -> None:
         """Replay persisted wire history to an ACP client during session/load."""
-        token = _current_turn_id.set(None)
+        token = _current_turn_state.set(None)
         try:
             async for record in wire_file.iter_records():
                 wire_msg = record.to_wire_message()
                 match wire_msg:
                     case TurnBegin(user_input=user_input) | SteerInput(user_input=user_input):
                         self._turn_state = _TurnState()
-                        _current_turn_id.set(self._turn_state.id)
+                        _current_turn_state.set(self._turn_state)
                         await self._send_user_input(user_input)
                     case TurnEnd():
                         self._turn_state = None
-                        _current_turn_id.set(None)
+                        _current_turn_state.set(None)
                     case StepInterrupted():
                         pass
                     case StepBegin():
@@ -353,7 +361,7 @@ class ACPSession:
             raise
         finally:
             self._turn_state = None
-            _current_turn_id.reset(token)
+            _current_turn_state.reset(token)
 
     async def cancel(self) -> None:
         if self._turn_state is None:
@@ -475,7 +483,7 @@ class ACPSession:
     async def _run_followup_turn(self) -> None:
         """Run one turn on the agent's behalf and stream it like a prompt."""
         self._turn_state = _TurnState()
-        token = _current_turn_id.set(self._turn_state.id)
+        token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
         try:
             await self._pump_turn(
@@ -487,12 +495,12 @@ class ACPSession:
             self._turn_state = None
             if kaos_token is not None:
                 reset_current_kaos(kaos_token)
-            _current_turn_id.reset(token)
+            _current_turn_state.reset(token)
 
     def _ensure_turn_state(self) -> None:
         if self._turn_state is None:
             self._turn_state = _TurnState()
-            _current_turn_id.set(self._turn_state.id)
+            _current_turn_state.set(self._turn_state)
 
     async def _send_user_input(self, user_input: str | list[ContentPart]) -> None:
         if not self._id or not self._conn:
@@ -555,10 +563,8 @@ class ACPSession:
         if not self._id or not self._conn:
             return
 
-        # Create and store tool call state
-        state = _ToolCallState(tool_call)
-        self._turn_state.tool_calls[tool_call.id] = state
-        self._turn_state.last_tool_call = state
+        # Reused LLM IDs in later steps still need distinct ACP occurrences.
+        state = self._turn_state.add_tool_call(tool_call)
 
         await self._conn.session_update(
             session_id=self._id,
@@ -746,10 +752,6 @@ class ACPSession:
             for todo in block.items
             if todo.title
         ]
-
-        if not entries:
-            logger.warning("No valid todo items to send in plan update: {todos}", todos=block.items)
-            return
 
         await self._conn.session_update(
             session_id=self._id,

@@ -18,6 +18,7 @@ This design works well when:
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -46,6 +47,13 @@ _cache_timestamp: float = 0.0
 _sessions_index_cache: list[SessionIndexEntry] | None = None
 _index_cache_timestamp: float = 0.0
 
+# Serializes the check-then-act of the two caches below. Endpoint handlers
+# build them from thread-pool workers; without a lock, two workers missing the
+# cache at once both scan the whole session tree and the loser's build is
+# discarded. Reentrant because load_all_sessions_cached() builds through
+# load_all_sessions() → _load_sessions_index_cached(), which takes it again.
+_cache_lock = threading.RLock()
+
 
 def invalidate_sessions_cache() -> None:
     """Clear the sessions cache.
@@ -54,10 +62,11 @@ def invalidate_sessions_cache() -> None:
     This ensures the next read sees fresh data.
     """
     global _sessions_cache, _cache_timestamp, _sessions_index_cache, _index_cache_timestamp
-    _sessions_cache = None
-    _cache_timestamp = 0.0
-    _sessions_index_cache = None
-    _index_cache_timestamp = 0.0
+    with _cache_lock:
+        _sessions_cache = None
+        _cache_timestamp = 0.0
+        _sessions_index_cache = None
+        _index_cache_timestamp = 0.0
 
 
 class JointSession(Session):
@@ -78,6 +87,11 @@ class SessionIndexEntry:
     last_updated: datetime
     title: str
     state: SessionState
+    # True once the title was derived from wire.jsonl for this index-cache
+    # generation. Entries are shared objects until the TTL rebuilds them, so
+    # the flag is what stops every search from re-reading the wire file of
+    # every untitled session.
+    title_derived: bool = False
 
 
 def _derive_title_from_wire(session_dir: Path) -> str:
@@ -164,9 +178,17 @@ def _ensure_title(entry: SessionIndexEntry, *, refresh: bool) -> None:
         entry.title = "Untitled"
         return
 
-    # Derive title from wire.jsonl (no caching — title will be persisted
-    # to SessionState by the soul layer or generate-title endpoint)
+    if entry.title_derived:
+        # Already derived within this index-cache generation. The derived
+        # value (including a derived "Untitled") is reused until the cache
+        # TTL rebuilds the entry, instead of re-opening wire.jsonl on every
+        # search pass.
+        return
+
+    # Derive title from wire.jsonl (no persistence — the title will be
+    # persisted to SessionState by the soul layer or generate-title endpoint)
     entry.title = _derive_title_from_wire(entry.session_dir)
+    entry.title_derived = True
 
 
 def _build_kimo_session(entry: SessionIndexEntry) -> KimoCLISession:
@@ -256,7 +278,11 @@ def _build_sessions_index() -> list[SessionIndexEntry]:
             if not context_file.exists():
                 continue
 
-            last_updated = session_last_activity(session_dir, context_file)
+            try:
+                last_updated = session_last_activity(session_dir, context_file)
+            except OSError:
+                # The session was deleted between the glob and the stat.
+                continue
             state = load_session_state(session_dir)
             title = state.custom_title or "Untitled"
 
@@ -280,6 +306,9 @@ def _build_sessions_index() -> list[SessionIndexEntry]:
 # Track when auto-archive was last run to avoid running too frequently
 _last_auto_archive_time: float = 0.0
 AUTO_ARCHIVE_INTERVAL = 300.0  # Run auto-archive at most once every 5 minutes
+# Serializes the throttle check with the scan: two threads could both pass a
+# bare time comparison and archive the same sessions concurrently.
+_auto_archive_lock = threading.Lock()
 
 
 def run_auto_archive() -> int:
@@ -293,42 +322,99 @@ def run_auto_archive() -> int:
     """
     global _last_auto_archive_time
 
-    now = time.time()
-    if now - _last_auto_archive_time < AUTO_ARCHIVE_INTERVAL:
+    if not _auto_archive_lock.acquire(blocking=False):
+        # Another thread is already archiving; that run counts for us too.
         return 0
+    try:
+        now = time.time()
+        if now - _last_auto_archive_time < AUTO_ARCHIVE_INTERVAL:
+            return 0
 
-    _last_auto_archive_time = now
-    archived_count = 0
+        archived_count = 0
+        failed_count = 0
 
-    # Load fresh index (bypass cache to get current state)
-    entries = _build_sessions_index()
+        # Load fresh index (bypass cache to get current state)
+        entries = _build_sessions_index()
 
-    for entry in entries:
-        if _should_auto_archive(entry.last_updated, entry.state):
-            if not entry.session_dir.is_dir():
+        for entry in entries:
+            if not _should_auto_archive(entry.last_updated, entry.state):
                 continue
-            entry.state.archived = True
-            entry.state.archived_at = time.time()
-            save_session_state(entry.state, entry.session_dir)
+            if not entry.context_file.exists():
+                # Deleted between the index scan and this pass. Never
+                # resurrect a removed session by writing state for it.
+                continue
+            if not entry.session_dir.is_dir():
+                # Legacy layout: the context file sits directly below the
+                # sessions root and the per-session directory may not exist
+                # yet. Create it so the archived flag has somewhere to live;
+                # the legacy context stays where it is.
+                try:
+                    entry.session_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    continue
+            # Re-read the state right before writing: a rename, unarchive,
+            # or exemption that landed after the index scan must win over
+            # the scan's stale copy.
+            try:
+                fresh_state = load_session_state(entry.session_dir)
+                if not _should_auto_archive(entry.last_updated, fresh_state):
+                    continue
+                fresh_state.archived = True
+                fresh_state.archived_at = time.time()
+                save_session_state(fresh_state, entry.session_dir)
+            except OSError as exc:
+                if entry.context_file.exists():
+                    # A genuine write failure, not a delete race. Record it
+                    # and keep going: one unwritable session must not abort
+                    # the whole pass — this runs inside the session-list
+                    # request, and a re-raise both 500s that request and,
+                    # by leaving the throttle timestamp untouched, turns
+                    # every subsequent GET into another full scan.
+                    failed_count += 1
+                    logger.warning(
+                        "Auto-archive failed for session {id}: {err}",
+                        id=entry.session_id,
+                        err=exc,
+                    )
+                    continue
+                # The session vanished mid-run; nothing left to archive.
+                continue
             archived_count += 1
 
-    # Invalidate cache if we archived anything
-    if archived_count > 0:
-        invalidate_sessions_cache()
+        if failed_count:
+            logger.warning(
+                "Auto-archive pass completed with {n} failed session(s); "
+                "they stay unarchived until the next throttled run",
+                n=failed_count,
+            )
 
-    return archived_count
+        # Invalidate cache if we archived anything
+        if archived_count > 0:
+            invalidate_sessions_cache()
+
+        # Set on every completed pass, including one with per-session
+        # failures: those are logged above, and retrying them is the next
+        # throttled run's job, not every session-list request's.
+        _last_auto_archive_time = now
+        return archived_count
+    finally:
+        _auto_archive_lock.release()
 
 
 def _load_sessions_index_cached() -> list[SessionIndexEntry]:
+    """The cached index, as a copy: the list is shared state, so handing out
+    the object itself would let one caller's in-place edit corrupt every
+    other caller's view."""
     global _sessions_index_cache, _index_cache_timestamp
 
     now = time.time()
-    if _sessions_index_cache is not None and (now - _index_cache_timestamp) < CACHE_TTL:
-        return _sessions_index_cache
+    with _cache_lock:
+        if _sessions_index_cache is not None and (now - _index_cache_timestamp) < CACHE_TTL:
+            return list(_sessions_index_cache)
 
-    _sessions_index_cache = _build_sessions_index()
-    _index_cache_timestamp = now
-    return _sessions_index_cache
+        _sessions_index_cache = _build_sessions_index()
+        _index_cache_timestamp = now
+        return list(_sessions_index_cache)
 
 
 def load_all_sessions() -> list[JointSession]:
@@ -356,12 +442,15 @@ def load_all_sessions_cached() -> list[JointSession]:
     global _sessions_cache, _cache_timestamp
 
     now = time.time()
-    if _sessions_cache is not None and (now - _cache_timestamp) < CACHE_TTL:
-        return _sessions_cache
+    with _cache_lock:
+        if _sessions_cache is not None and (now - _cache_timestamp) < CACHE_TTL:
+            return list(_sessions_cache)
 
-    _sessions_cache = load_all_sessions()
-    _cache_timestamp = now
-    return _sessions_cache
+        _sessions_cache = load_all_sessions()
+        _cache_timestamp = now
+        # Copy for the same reason as _load_sessions_index_cached(): callers
+        # must not be able to mutate the shared cached list in place.
+        return list(_sessions_cache)
 
 
 def load_sessions_page(
@@ -401,16 +490,18 @@ def load_sessions_page(
     if owner_filter is not None:
         entries = [e for e in entries if owner_filter(e.state.owner_id)]
 
-    if query:
-        query_text = query.strip().lower()
-        if query_text:
-            for entry in entries:
+    query_text = query.strip().lower() if query else ""
+    has_query = bool(query_text)
+    if has_query:
+        matched_entries: list[SessionIndexEntry] = []
+        for entry in entries:
+            if not (
+                query_text in entry.title.lower() or query_text in (entry.work_dir or "").lower()
+            ):
                 _ensure_title(entry, refresh=True)
-            entries = [
-                entry
-                for entry in entries
-                if query_text in entry.title.lower() or query_text in (entry.work_dir or "").lower()
-            ]
+            if query_text in entry.title.lower() or query_text in (entry.work_dir or "").lower():
+                matched_entries.append(entry)
+        entries = matched_entries
 
     if offset < 0:
         offset = 0
@@ -419,7 +510,7 @@ def load_sessions_page(
 
     page_entries = entries[offset : offset + limit]
 
-    if not query:
+    if not has_query:
         for entry in page_entries:
             if not entry.title or entry.title == "Untitled":
                 _ensure_title(entry, refresh=True)
@@ -443,7 +534,11 @@ def load_session_by_id(id: UUID) -> JointSession | None:
             context_file = session_dir / "context.jsonl"
 
             if context_file.exists():
-                last_updated = session_last_activity(session_dir, context_file)
+                try:
+                    last_updated = session_last_activity(session_dir, context_file)
+                except OSError:
+                    # Deleted between the exists() check and the stat.
+                    continue
                 state = load_session_state(session_dir)
                 entry = SessionIndexEntry(
                     session_id=id,
@@ -461,7 +556,11 @@ def load_session_by_id(id: UUID) -> JointSession | None:
             # Oldest sessions stored context directly below the sessions root.
             legacy_context = sessions_root / f"{session_id_str}.jsonl"
             if legacy_context.exists():
-                last_updated = session_last_activity(session_dir, legacy_context)
+                try:
+                    last_updated = session_last_activity(session_dir, legacy_context)
+                except OSError:
+                    # Deleted between the exists() check and the stat.
+                    continue
                 state = load_session_state(session_dir)
                 entry = SessionIndexEntry(
                     session_id=id,

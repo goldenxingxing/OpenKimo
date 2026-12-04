@@ -6,10 +6,15 @@ back to the ``kimo_session`` cookie — and a rejected handshake on every
 socket, because the WebSocket guard only ever looked at ``?token=``. The UI
 has no way to render that except "lost connection to the session and could
 not reconnect", so it retried five times and gave up.
+
+The static token now travels in a Bearer header or a WebSocket subprotocol,
+never in the URL: query strings leak into access logs, browser history and
+Referer headers.
 """
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import pytest
@@ -32,13 +37,19 @@ def app_with_token(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     @app.websocket("/stream")
     async def stream(websocket: WebSocket) -> None:
         expected_token = websocket.app.state.session_token
-        token = websocket.query_params.get("token")
+        token = sessions._websocket_auth_token(websocket)
         if not sessions.verify_token(token, expected_token) and not sessions._websocket_user(
             websocket
         ):
             await websocket.close(code=4401, reason="Auth required")
             return
-        await websocket.accept()
+        selected = (
+            sessions._WS_TOKEN_PROTOCOL
+            if sessions.verify_token(token, expected_token)
+            and sessions._WS_TOKEN_PROTOCOL in sessions._websocket_offered_protocols(websocket)
+            else None
+        )
+        await websocket.accept(subprotocol=selected)
         await websocket.send_text("ok")
         await websocket.close()
 
@@ -49,13 +60,47 @@ def _logged_in(monkeypatch: pytest.MonkeyPatch, user: dict[str, Any] | None) -> 
     monkeypatch.setattr("kimo_cli.web.user_auth.user_from_connection", lambda connection: user)
 
 
-def test_session_token_in_the_query_still_works(
+def _auth_protocol(token: str) -> str:
+    encoded = base64.urlsafe_b64encode(token.encode()).decode().rstrip("=")
+    return f"{sessions._WS_AUTH_PROTOCOL_PREFIX}{encoded}"
+
+
+def test_session_token_in_the_query_is_refused(
     app_with_token: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _logged_in(monkeypatch, None)
     with (
         TestClient(app_with_token) as client,
+        pytest.raises(WebSocketDisconnect) as excinfo,
         client.websocket_connect("/stream?token=the-session-token") as ws,
+    ):
+        ws.receive_text()
+    assert excinfo.value.code == 4401
+
+
+def test_session_token_in_a_subprotocol_works(
+    app_with_token: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _logged_in(monkeypatch, None)
+    with (
+        TestClient(app_with_token) as client,
+        client.websocket_connect(
+            "/stream",
+            subprotocols=[sessions._WS_TOKEN_PROTOCOL, _auth_protocol("the-session-token")],
+        ) as ws,
+    ):
+        assert ws.receive_text() == "ok"
+
+
+def test_session_token_in_a_bearer_header_works(
+    app_with_token: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _logged_in(monkeypatch, None)
+    with (
+        TestClient(app_with_token) as client,
+        client.websocket_connect(
+            "/stream", headers={"authorization": "Bearer the-session-token"}
+        ) as ws,
     ):
         assert ws.receive_text() == "ok"
 
@@ -77,7 +122,9 @@ def test_neither_credential_is_still_refused(
     with (
         TestClient(app_with_token) as client,
         pytest.raises(WebSocketDisconnect) as excinfo,
-        client.websocket_connect("/stream?token=wrong") as ws,
+        client.websocket_connect(
+            "/stream", subprotocols=[sessions._WS_TOKEN_PROTOCOL, _auth_protocol("wrong")]
+        ) as ws,
     ):
         ws.receive_text()
     assert excinfo.value.code == 4401

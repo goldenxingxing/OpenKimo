@@ -36,6 +36,10 @@ class ImBridgeManager:
         # Final status of channels whose task has ended: a crashed adapter's
         # error must stay visible in the UI instead of resetting to blank.
         self._last: dict[int, dict] = {}
+        # Serializes restart/remove per channel: two concurrent restarts both
+        # passing the pop each spawned an adapter, and only one landed in
+        # _runtimes — the other kept running, untracked and unstoppable.
+        self._channel_locks: dict[int, asyncio.Lock] = {}
 
     # ------------------------------------------------------------------ #
     def _build_adapter(self, channel: db.ImChannelRow) -> ImAdapter | None:
@@ -90,9 +94,12 @@ class ImBridgeManager:
                 self._spawn(channel)
 
     async def stop(self) -> None:
-        for runtime in self._runtimes.values():
+        # Snapshot before awaiting: each task's done callback (_remember) pops
+        # it from _runtimes, which would mutate the dict mid-iteration.
+        runtimes = list(self._runtimes.values())
+        for runtime in runtimes:
             runtime.task.cancel()
-        for runtime in self._runtimes.values():
+        for runtime in runtimes:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await runtime.task
         self._runtimes.clear()
@@ -121,29 +128,43 @@ class ImBridgeManager:
         self._runtimes[channel.id] = runtime
 
     def _remember(self, channel_id: int, runtime: _ChannelRuntime) -> None:
+        if self._runtimes.get(channel_id) is not runtime:
+            # A restart or remove already replaced (or dropped) this runtime.
+            # The stale done callback must not remove the replacement from
+            # _runtimes nor overwrite the status the UI should see for it.
+            return
         self._runtimes.pop(channel_id, None)
         status = dict(runtime.status)
         status["running"] = False  # a finished task is never running
         self._last[channel_id] = status
 
+    def _channel_lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._channel_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._channel_locks[channel_id] = lock
+        return lock
+
     async def restart_channel(self, channel_id: int) -> None:
         """Restart a channel's adapter (after create/update/enable)."""
-        runtime = self._runtimes.pop(channel_id, None)
-        if runtime is not None:
-            runtime.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await runtime.task
-        channel = db.get_channel(channel_id)
-        if channel is not None and channel.enabled:
-            self._spawn(channel)
+        async with self._channel_lock(channel_id):
+            runtime = self._runtimes.pop(channel_id, None)
+            if runtime is not None:
+                runtime.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await runtime.task
+            channel = db.get_channel(channel_id)
+            if channel is not None and channel.enabled:
+                self._spawn(channel)
 
     async def remove_channel(self, channel_id: int) -> None:
-        runtime = self._runtimes.pop(channel_id, None)
-        self._last.pop(channel_id, None)
-        if runtime is not None:
-            runtime.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await runtime.task
+        async with self._channel_lock(channel_id):
+            runtime = self._runtimes.pop(channel_id, None)
+            self._last.pop(channel_id, None)
+            if runtime is not None:
+                runtime.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await runtime.task
 
     def status(self, channel_id: int) -> dict:
         runtime = self._runtimes.get(channel_id)

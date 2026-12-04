@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import suppress
 from typing import Literal
@@ -14,6 +15,16 @@ from kimo_cli.utils.logging import logger
 
 _DEFAULT_POLL_INTERVAL = 0.2
 _TRUNCATION_NOTICE = "[acp output truncated]\n"
+
+
+def _acp_supports_text_options(encoding: str, errors: str) -> bool:
+    """ACP text IO can only preserve UTF-8 with strict decoding semantics."""
+    if errors != "strict":
+        return False
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        return False
 
 
 class _NullWritable:
@@ -126,7 +137,15 @@ class ACPProcess:
         try:
             while True:
                 if exit_task.done():
-                    exit_response = exit_task.result()
+                    # A cancelled waiter makes result() raise CancelledError,
+                    # bypassing the error note below. Failures are explicit too,
+                    # so both follow the same completion and cleanup path (C2).
+                    if exit_task.cancelled():
+                        raise RuntimeError("ACP terminal exit wait was cancelled")
+                    try:
+                        exit_response = exit_task.result()
+                    except Exception as exc:
+                        raise RuntimeError(f"ACP terminal exit wait failed: {exc}") from exc
                     exit_code = exit_response.exit_code
                     break
 
@@ -235,7 +254,7 @@ class ACPKaos:
         errors: Literal["strict", "ignore", "replace"] = "strict",
     ) -> str:
         abs_path = self._abs_path(path)
-        if not self._supports_read:
+        if not self._supports_read or not _acp_supports_text_options(encoding, errors):
             return await self._fallback.readtext(abs_path, encoding=encoding, errors=errors)
         response = await self._client.read_text_file(path=abs_path, session_id=self._session_id)
         return response.content
@@ -273,7 +292,7 @@ class ACPKaos:
                 abs_path, data, mode="a", encoding=encoding, errors=errors
             )
 
-        if not self._supports_write:
+        if not self._supports_write or not _acp_supports_text_options(encoding, errors):
             return await self._fallback.writetext(
                 abs_path, data, mode=mode, encoding=encoding, errors=errors
             )

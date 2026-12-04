@@ -676,13 +676,16 @@ def test_shell_background_agent_approval_preserves_running_draft(tmp_path: Path)
         shell.read_until_contains(
             "Root starts a background subagent.", after=turn_mark, timeout=15.0
         )
-        approval_mark = shell.mark()
+        # The approval modal may render before the final root text on fast
+        # runners. Search from the start of the turn rather than from a mark
+        # taken after the root text, otherwise the modal can be missed when
+        # redraw ordering changes.
         shell.read_until_contains(
             "requesting approval to edit file",
-            after=approval_mark,
+            after=turn_mark,
             timeout=15.0,
         )
-        approval_segment = shell.normalized_text()[approval_mark:]
+        approval_segment = shell.normalized_text()[turn_mark:]
         assert "WriteFile is requesting approval to edit file" in approval_segment
 
         shell.send_key("enter")
