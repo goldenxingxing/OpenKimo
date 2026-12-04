@@ -275,15 +275,18 @@ def _build_sessions_index() -> list[SessionIndexEntry]:
             except (ValueError, AttributeError, TypeError):
                 continue
 
-            if not context_file.exists():
-                continue
-
+            # The session may be deleted at any point between the glob and the
+            # reads below (existence probe, activity stat, state load). On some
+            # Python/pathlib versions the existence probe itself raises rather
+            # than returning False, so guard the whole probe+read sequence.
             try:
+                if not context_file.exists():
+                    continue
                 last_updated = session_last_activity(session_dir, context_file)
+                state = load_session_state(session_dir)
             except OSError:
                 # The session was deleted between the glob and the stat.
                 continue
-            state = load_session_state(session_dir)
             title = state.custom_title or "Untitled"
 
             entries.append(

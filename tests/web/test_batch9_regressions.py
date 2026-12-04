@@ -186,16 +186,20 @@ def test_get_work_dirs_keeps_tmp_substring_paths(
 
     keep = tmp_path / "tmp_project"
     keep.mkdir()
-    # pytest's tmp_path itself lives under a macOS temp root (``/var/folders``);
-    # pin the anchored roots to the ones this test exercises.
-    monkeypatch.setattr(sessions_api, "_POSIX_TEMP_ROOTS", ("/tmp",))
+    # The anchored temp root is a *sibling* of ``keep``, never its ancestor, so
+    # the outcome does not depend on where pytest's tmp_path actually lives
+    # (``/tmp`` on Linux runners, ``/var/folders`` on macOS). A bare ``tmp``
+    # substring in a legitimate path must not be treated as a temp location.
+    temp_root = tmp_path / "sys-temp"
+    temp_root.mkdir()
+    monkeypatch.setattr(sessions_api, "_POSIX_TEMP_ROOTS", (str(temp_root),))
     monkeypatch.setattr(
         sessions_api,
         "load_metadata",
         lambda: Metadata(
             work_dirs=[
                 WorkDirMeta(path=str(keep)),
-                WorkDirMeta(path="/tmp/definitely-temp"),
+                WorkDirMeta(path=str(temp_root / "definitely-temp")),
             ]
         ),
     )
@@ -204,4 +208,4 @@ def test_get_work_dirs_keeps_tmp_substring_paths(
     result = sessions_api._get_work_dirs_sync(None)
 
     assert str(keep) in result
-    assert "/tmp/definitely-temp" not in result
+    assert str(temp_root / "definitely-temp") not in result

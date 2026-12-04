@@ -83,7 +83,15 @@ def test_branding_logo_url_is_bounded() -> None:
         branding.UpdateBrandingRequest(logo_url="https://example.com/" + "x" * 2048)
 
 
-async def test_admin_wiki_only_maps_deliberate_page_not_found_to_404() -> None:
+async def test_admin_wiki_only_maps_deliberate_page_not_found_to_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The wiki root is not configured on every runner (CI lacks
+    # OPENKIMO_WIKI_ROOT / OPENKIMO_APP_DATA_DIR, so _wiki_manager() raises
+    # 503 before the page function ever runs). Stub the factory so this test
+    # exercises the FileNotFoundError mapping rather than environment setup.
+    monkeypatch.setattr(admin_wiki, "_wiki_manager", lambda: object())
+
     def missing_page(manager: Any) -> None:
         raise FileNotFoundError("concepts/missing.md")
 
