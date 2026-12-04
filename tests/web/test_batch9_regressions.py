@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -182,30 +183,40 @@ def test_get_work_dirs_keeps_tmp_substring_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end: legit ``tmp``-substring dirs survive the picker filter."""
+    # pytest's tmp_path lives under the platform temp root (``/tmp`` on Linux
+    # runners, ``/var/folders`` on macOS, ``AppData/Local/Temp`` on Windows), which
+    # the temp detection treats as genuinely throwaway. Park the project dir on a
+    # sibling of the cwd (never a temp location on any platform) and make the
+    # anchored temp root a sibling of that, so the outcome does not depend on
+    # where pytest's tmp_path happens to live. A bare ``tmp`` substring in a
+    # legitimate path must not be treated as a temp location.
+    import shutil
+
     from kimo_cli.metadata import Metadata, WorkDirMeta
 
-    keep = tmp_path / "tmp_project"
+    base = Path.cwd() / f".tmp_wd_test_{uuid4().hex[:8]}"
+    base.mkdir()
+    keep = base / "tmp_project"
     keep.mkdir()
-    # The anchored temp root is a *sibling* of ``keep``, never its ancestor, so
-    # the outcome does not depend on where pytest's tmp_path actually lives
-    # (``/tmp`` on Linux runners, ``/var/folders`` on macOS). A bare ``tmp``
-    # substring in a legitimate path must not be treated as a temp location.
-    temp_root = tmp_path / "sys-temp"
+    temp_root = base / "sys-temp"
     temp_root.mkdir()
-    monkeypatch.setattr(sessions_api, "_POSIX_TEMP_ROOTS", (str(temp_root),))
-    monkeypatch.setattr(
-        sessions_api,
-        "load_metadata",
-        lambda: Metadata(
-            work_dirs=[
-                WorkDirMeta(path=str(keep)),
-                WorkDirMeta(path=str(temp_root / "definitely-temp")),
-            ]
-        ),
-    )
-    sessions_api.invalidate_work_dirs_cache()
+    try:
+        monkeypatch.setattr(sessions_api, "_POSIX_TEMP_ROOTS", (str(temp_root),))
+        monkeypatch.setattr(
+            sessions_api,
+            "load_metadata",
+            lambda: Metadata(
+                work_dirs=[
+                    WorkDirMeta(path=str(keep)),
+                    WorkDirMeta(path=str(temp_root / "definitely-temp")),
+                ]
+            ),
+        )
+        sessions_api.invalidate_work_dirs_cache()
 
-    result = sessions_api._get_work_dirs_sync(None)
+        result = sessions_api._get_work_dirs_sync(None)
 
-    assert str(keep) in result
-    assert str(temp_root / "definitely-temp") not in result
+        assert str(keep) in result
+        assert str(temp_root / "definitely-temp") not in result
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
