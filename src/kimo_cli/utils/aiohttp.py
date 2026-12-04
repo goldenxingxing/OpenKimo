@@ -18,9 +18,11 @@ def new_client_session(
     *,
     timeout: aiohttp.ClientTimeout | None = None,
     resolver: aiohttp.abc.AbstractResolver | None = None,
+    trust_env: bool = False,
 ) -> aiohttp.ClientSession:
     connector = aiohttp.TCPConnector(ssl=_ssl_context, resolver=resolver)
     return aiohttp.ClientSession(
         connector=connector,
         timeout=timeout or _DEFAULT_TIMEOUT,
+        trust_env=trust_env,
     )

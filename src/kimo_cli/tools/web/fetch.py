@@ -26,8 +26,69 @@ _BLOCKED_HOSTS = {
 }
 
 
-def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return ip.is_private or ip.is_loopback or ip.is_link_local
+# Always blocked, even when KIMO_FETCH_ALLOW_PRIVATE_IPS is enabled.
+_BLOCKED_ALWAYS_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+# Non-public ranges that are still reachable in controlled environments (for
+# example transparent proxies using 198.18.0.0/15 fake-IP DNS). They stay
+# blocked by default and require the explicit KIMO_FETCH_ALLOW_PRIVATE_IPS
+# switch to pass.
+_BLOCKED_PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _allow_private_ips_from_env() -> bool:
+    return _env_flag("KIMO_FETCH_ALLOW_PRIVATE_IPS")
+
+
+def _is_blocked_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool | None = None,
+) -> bool:
+    """Return True if the IP is unsafe for server-side fetching.
+
+    Use an explicit IANA-style range table instead of bare ``ip.is_private``:
+    Python classifies 198.18.0.0/15 (transparent-proxy fake-IP DNS) as private,
+    and its special-purpose classification has changed across versions.
+    """
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if any(ip in network for network in _BLOCKED_ALWAYS_NETWORKS):
+        return True
+    if allow_private is None:
+        allow_private = _allow_private_ips_from_env()
+    if allow_private:
+        return False
+    return any(ip in network for network in _BLOCKED_PRIVATE_NETWORKS)
 
 
 def _is_safe_url(url: str) -> bool:
@@ -47,14 +108,17 @@ def _is_safe_url(url: str) -> bool:
             return False
         try:
             ip = ipaddress.ip_address(host)
-            if _is_blocked_ip(ip):
+            if _is_blocked_ip(ip, allow_private=_allow_private_ips_from_env()):
                 return False
         except ValueError:
             # Not an IP, check DNS resolution
             try:
                 addr = socket.getaddrinfo(host, parsed.port or 80)
                 for _, _, _, _, sockaddr in addr:
-                    if _is_blocked_ip(ipaddress.ip_address(sockaddr[0])):
+                    if _is_blocked_ip(
+                        ipaddress.ip_address(sockaddr[0]),
+                        allow_private=_allow_private_ips_from_env(),
+                    ):
                         return False
             except socket.gaierror:
                 pass
@@ -63,7 +127,11 @@ def _is_safe_url(url: str) -> bool:
         return False
 
 
-def _resolve_safe_addresses(url: str) -> tuple[str, list[str]] | None:
+def _resolve_safe_addresses(
+    url: str,
+    *,
+    allow_private_ips: bool | None = None,
+) -> tuple[str, list[str]] | None:
     """Validate a URL and return the exact addresses that may be connected to.
 
     Returning the addresses (instead of just a yes/no verdict) is what closes the
@@ -82,7 +150,7 @@ def _resolve_safe_addresses(url: str) -> tuple[str, list[str]] | None:
             return None
         try:
             ip = ipaddress.ip_address(host)
-            if _is_blocked_ip(ip):
+            if _is_blocked_ip(ip, allow_private=allow_private_ips):
                 return None
             # An IP literal is connected to directly; aiohttp never resolves it.
             return host, [str(ip)]
@@ -96,7 +164,7 @@ def _resolve_safe_addresses(url: str) -> tuple[str, list[str]] | None:
             addresses: list[str] = []
             for _, _, _, _, sockaddr in addr:
                 resolved = ipaddress.ip_address(sockaddr[0])
-                if _is_blocked_ip(resolved):
+                if _is_blocked_ip(resolved, allow_private=allow_private_ips):
                     return None
                 addresses.append(str(resolved))
             return host, addresses
@@ -193,7 +261,12 @@ class FetchURL(CallableTool2[Params]):
         # SSRF protection: block localhost, private IPs, and link-local addresses.
         # The resolved addresses are pinned onto the connector below so the name is
         # not resolved again at connect time (DNS rebinding).
-        resolved = await asyncio.to_thread(_resolve_safe_addresses, params.url)
+        allow_private_ips = _allow_private_ips_from_env()
+        resolved = await asyncio.to_thread(
+            _resolve_safe_addresses,
+            params.url,
+            allow_private_ips=allow_private_ips,
+        )
         if resolved is None:
             return builder.error(
                 "URL blocked for security reasons (localhost/private IP)",
@@ -213,6 +286,7 @@ class FetchURL(CallableTool2[Params]):
                 new_client_session(
                     timeout=fetch_timeout,
                     resolver=_PinnedResolver(host, addresses),
+                    trust_env=True,
                 ) as session,
                 session.get(
                     params.url,

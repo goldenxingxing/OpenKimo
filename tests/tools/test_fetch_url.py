@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import socket
+import ipaddress
 from collections.abc import AsyncIterator
 from typing import Protocol
 from urllib.parse import urlparse
@@ -34,7 +35,7 @@ def _allow_test_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         fetch_module,
         "_resolve_safe_addresses",
-        lambda url: (urlparse(url).hostname or "localhost", ["127.0.0.1"]),
+        lambda url, **kwargs: (urlparse(url).hostname or "localhost", ["127.0.0.1"]),
     )
 
     def _unpinned_session(**kwargs: object) -> object:
@@ -173,11 +174,13 @@ async def test_fetch_url_invalid_url(fetch_url_tool: FetchURL) -> None:
     )
 
 
-async def test_fetch_url_404_url(fetch_url_tool: FetchURL) -> None:
+async def test_fetch_url_404_url(
+    fetch_url_tool: FetchURL,
+    mock_http_server: MockServerFactory,
+) -> None:
     """Test fetching from a URL that returns 404."""
-    result = await fetch_url_tool(
-        Params(url="https://github.com/MoonshotAI/non-existing-repo/issues/1")
-    )
+    server_url = await mock_http_server("missing", status=404)
+    result = await fetch_url_tool(Params(url=f"{server_url}/missing"))
 
     # Should fail with HTTP error
     assert result.is_error
@@ -291,7 +294,7 @@ async def test_http_get_pins_the_validated_addresses(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         fetch_module,
         "_resolve_safe_addresses",
-        lambda _url: ("example.com", ["93.184.216.34"]),
+        lambda _url, **kwargs: ("example.com", ["93.184.216.34"]),
     )
     captured: dict[str, object] = {}
 
@@ -310,9 +313,67 @@ async def test_http_get_pins_the_validated_addresses(monkeypatch: pytest.MonkeyP
 
 
 async def test_http_get_blocks_blocked_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fetch_module, "_resolve_safe_addresses", lambda _url: None)
+    monkeypatch.setattr(fetch_module, "_resolve_safe_addresses", lambda _url, **kwargs: None)
 
     result = await FetchURL.fetch_with_http_get(Params(url="http://169.254.169.254/latest"))
 
     assert result.is_error
     assert "blocked for security reasons" in result.message
+
+
+# ---------------------------------------------------------------------------
+# Explicit IANA-style SSRF guard (replaces bare ip.is_private, which classifies
+# the transparent-proxy fake-IP range 198.18.0.0/15 as private).
+# ---------------------------------------------------------------------------
+
+
+def test_is_blocked_ip_blocks_fake_ip_range_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """198.18.0.0/15 must be blocked by default under the explicit table."""
+    monkeypatch.delenv("KIMO_FETCH_ALLOW_PRIVATE_IPS", raising=False)
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("198.18.0.1")) is True
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("198.19.255.255")) is True
+
+
+def test_is_blocked_ip_allows_fake_ip_range_when_env_switch_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The explicit KIMO_FETCH_ALLOW_PRIVATE_IPS switch lifts the private range."""
+    monkeypatch.setenv("KIMO_FETCH_ALLOW_PRIVATE_IPS", "1")
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("198.18.0.1")) is False
+
+
+def test_is_blocked_ip_blocks_private_10_0_0_0_8_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("KIMO_FETCH_ALLOW_PRIVATE_IPS", raising=False)
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("10.0.0.1")) is True
+
+
+def test_is_blocked_ip_blocks_loopback_even_when_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loopback stays blocked even with the env switch on."""
+    monkeypatch.setenv("KIMO_FETCH_ALLOW_PRIVATE_IPS", "1")
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("127.0.0.1")) is True
+    assert fetch_module._is_blocked_ip(ipaddress.ip_address("::1")) is True
+
+
+async def test_http_get_passes_trust_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """fetch_with_http_get must build the session with trust_env=True (proxy)."""
+    monkeypatch.setattr(
+        fetch_module,
+        "_resolve_safe_addresses",
+        lambda _url, **kwargs: ("example.com", ["93.184.216.34"]),
+    )
+    captured: dict[str, object] = {}
+
+    def _session(**kwargs: object) -> object:
+        captured.update(kwargs)
+        raise RuntimeError("stop after capturing the connector")
+
+    monkeypatch.setattr(fetch_module, "new_client_session", _session)
+
+    with pytest.raises(RuntimeError, match="stop after capturing"):
+        await FetchURL.fetch_with_http_get(Params(url="http://example.com/"))
+
+    assert captured["trust_env"] is True
