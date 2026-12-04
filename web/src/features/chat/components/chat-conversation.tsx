@@ -9,6 +9,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import type { Session } from "@/lib/api/models";
+import {
+  SESSION_ACTION_CREATE,
+  SESSION_ACTION_PARAM,
+} from "@/lib/session-action-url";
 import type { AssistantApprovalHandler } from "./assistant-message";
 import {
   ArrowDownIcon,
@@ -16,7 +20,14 @@ import {
   PlusIcon,
   SparklesIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { hasPlatformModifier, isMacOS } from "@/hooks/utils";
 import {
@@ -44,6 +55,21 @@ type ChatConversationProps = {
 };
 
 const EMPTY_MESSAGES: LiveMessage[] = [];
+
+function resolveVisibleMessages(
+  isHistoryLoaded: boolean,
+  liveMessages: LiveMessage[],
+  committed: { key: string; messages: LiveMessage[] },
+  conversationKey: string,
+): LiveMessage[] {
+  if (isHistoryLoaded) {
+    return liveMessages;
+  }
+  if (committed.key === conversationKey) {
+    return committed.messages;
+  }
+  return EMPTY_MESSAGES;
+}
 
 export function ChatConversation({
   messages,
@@ -91,19 +117,61 @@ export function ChatConversation({
   // until it is whole: a reconnect keeps showing the conversation as it was,
   // a switch shows the loading state, and the finished list appears at once.
   const committed = useRef({ key: conversationKey, messages: liveMessages });
-  if (isHistoryLoaded) {
-    committed.current = { key: conversationKey, messages: liveMessages };
-  }
-  const visibleMessages = isHistoryLoaded
-    ? liveMessages
-    : committed.current.key === conversationKey
-      ? committed.current.messages
-      : EMPTY_MESSAGES;
+  useLayoutEffect(() => {
+    if (isHistoryLoaded) {
+      committed.current = { key: conversationKey, messages: liveMessages };
+    }
+  }, [conversationKey, isHistoryLoaded, liveMessages]);
+  const visibleMessages = resolveVisibleMessages(
+    isHistoryLoaded,
+    liveMessages,
+    committed.current,
+    conversationKey,
+  );
+
+  // Unread state and scroll affordances belong to the visible conversation.
+  // Layout effects clear them before paint, including when a list becomes empty
+  // and later refills within the same session.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: conversationKey intentionally resets per-session UI state
+  useLayoutEffect(() => {
+    setUnreadBelow(false);
+    setIsAtBottom(true);
+    // The highlight index is relative to the previous conversation's list.
+    // A search jump followed by a session switch inside the 2s window would
+    // otherwise ring whatever row lands at the same index in the new session
+    // until the stale timer fires — reset it and cancel the timer here.
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedIndex(-1);
+  }, [conversationKey]);
+  useLayoutEffect(() => {
+    if (visibleMessages.length === 0) {
+      setUnreadBelow(false);
+      setIsAtBottom(true);
+    }
+  }, [visibleMessages.length]);
 
   // Handle Cmd+F / Ctrl+F
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (hasPlatformModifier(e) && e.key === "f") {
+      if (hasPlatformModifier(e) && e.key.toLowerCase() === "f") {
+        // Inside an editable field the browser's own find keeps working —
+        // hijacking it opened the conversation search instead.
+        const target = e.target;
+        if (
+          target instanceof HTMLElement &&
+          (target.isContentEditable ||
+            target instanceof HTMLInputElement ||
+            target instanceof HTMLTextAreaElement ||
+            target instanceof HTMLSelectElement)
+        ) {
+          return;
+        }
+        if (visibleMessages.length === 0) {
+          return;
+        }
         e.preventDefault();
         onSearchOpenChange(true);
       }
@@ -111,7 +179,7 @@ export function ChatConversation({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onSearchOpenChange]);
+  }, [onSearchOpenChange, visibleMessages.length]);
 
   const handleJumpToMessage = useCallback((messageIndex: number) => {
     setHighlightedIndex(messageIndex);
@@ -148,19 +216,114 @@ export function ChatConversation({
     isLoadingResponse && status === "submitted" && !isReplayingHistory;
 
   const hasSelectedSession = Boolean(selectedSessionId);
+  const isLoadingHistory =
+    visibleMessages.length === 0 &&
+    hasSelectedSession &&
+    !isHistoryLoaded &&
+    !isLoadingResponse;
   const emptyNoSessionState =
     visibleMessages.length === 0 && !hasSelectedSession;
   const emptySessionState =
     visibleMessages.length === 0 &&
     hasSelectedSession &&
+    isHistoryLoaded &&
     !isLoadingResponse;
 
   const hasMessages = visibleMessages.length > 0;
   const shouldShowScrollButton = hasMessages && !isAtBottom;
   const shouldShowEmptyState =
-    isLoadingResponse || emptyNoSessionState || emptySessionState;
+    isLoadingResponse ||
+    isLoadingHistory ||
+    emptyNoSessionState ||
+    emptySessionState;
 
   const newSessionShortcutModifier = isMacOS() ? "Cmd" : "Ctrl";
+
+  const renderEmptyState = () => {
+    if (isLoadingResponse || isLoadingHistory) {
+      return (
+        <ConversationEmptyState
+          description=""
+          icon={<Loader2Icon className="size-6 animate-spin text-primary" />}
+          title={isStartingEnvironment ? t("conversation.startingEnv") : t("conversation.connectingSession")}
+        />
+      );
+    }
+    if (emptyNoSessionState) {
+      return (
+        <ConversationEmptyState>
+          <div className="flex size-16 items-center justify-center rounded-2xl bg-secondary">
+            <SparklesIcon className="size-8 text-muted-foreground" />
+          </div>
+          <div className="text-center">
+            <p className="text-lg font-medium text-foreground">
+              {t("conversation.createSessionTitle")}
+            </p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t("conversation.createSessionHint")}
+            </p>
+          </div>
+          {onCreateSession ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  className="mt-1"
+                  type="button"
+                  onClick={(e) => {
+                    if (hasPlatformModifier(e)) {
+                      const url = new URL(window.location.origin + window.location.pathname);
+                      url.searchParams.set(SESSION_ACTION_PARAM, SESSION_ACTION_CREATE);
+                      window.open(url.toString(), "_blank", "noopener,noreferrer");
+                    } else {
+                      onCreateSession();
+                    }
+                  }}
+                >
+                  <PlusIcon className="size-4" />
+                  <span>{t("conversation.createNewSession")}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent className="flex flex-col items-center gap-1" side="top">
+                <div className="flex items-center gap-2">
+                  <span>{t("conversation.createNewSession")}</span>
+                  <KbdGroup>
+                    <Kbd>Shift</Kbd>
+                    <span className="text-muted-foreground">+</span>
+                    <Kbd>{newSessionShortcutModifier}</Kbd>
+                    <span className="text-muted-foreground">+</span>
+                    <Kbd>O</Kbd>
+                  </KbdGroup>
+                </div>
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span>{t("conversation.newTabHint", { modifier: newSessionShortcutModifier })}</span>
+                </div>
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+        </ConversationEmptyState>
+      );
+    }
+    if (emptySessionState) {
+      return (
+        <div className="flex h-full items-center justify-center">
+          <p className="text-sm text-muted-foreground">
+            {t("conversation.startConversation")}
+          </p>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  // Mutually exclusive scroll affordances: a labelled pill when unread
+  // content landed below the fold, a plain jump arrow when merely scrolled
+  // up, nothing at the bottom.
+  let scrollAffordance: "pill" | "arrow" | "none" = "none";
+  if (unreadBelow && hasMessages) {
+    scrollAffordance = "pill";
+  } else if (shouldShowScrollButton) {
+    scrollAffordance = "arrow";
+  }
 
   return (
     <div
@@ -168,70 +331,7 @@ export function ChatConversation({
       role="log"
     >
       {shouldShowEmptyState ? (
-        isLoadingResponse ? (
-          <ConversationEmptyState
-            description=""
-            icon={<Loader2Icon className="size-6 animate-spin text-primary" />}
-            title={isStartingEnvironment ? t("conversation.startingEnv") : t("conversation.connectingSession")}
-          />
-        ) : emptyNoSessionState ? (
-          <ConversationEmptyState>
-            <div className="flex size-16 items-center justify-center rounded-2xl bg-secondary">
-              <SparklesIcon className="size-8 text-muted-foreground" />
-            </div>
-            <div className="text-center">
-              <p className="text-lg font-medium text-foreground">
-                {t("conversation.createSessionTitle")}
-              </p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {t("conversation.createSessionHint")}
-              </p>
-            </div>
-            {onCreateSession ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    className="mt-1"
-                    type="button"
-                    onClick={(e) => {
-                      if (hasPlatformModifier(e)) {
-                        const url = new URL(window.location.origin + window.location.pathname);
-                        url.searchParams.set("action", "create");
-                        window.open(url.toString(), "_blank");
-                      } else {
-                        onCreateSession();
-                      }
-                    }}
-                  >
-                    <PlusIcon className="size-4" />
-                    <span>{t("conversation.createNewSession")}</span>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent className="flex flex-col items-center gap-1" side="top">
-                  <div className="flex items-center gap-2">
-                    <span>{t("conversation.createNewSession")}</span>
-                    <KbdGroup>
-                      <Kbd>Shift</Kbd>
-                      <span className="text-muted-foreground">+</span>
-                      <Kbd>{newSessionShortcutModifier}</Kbd>
-                      <span className="text-muted-foreground">+</span>
-                      <Kbd>O</Kbd>
-                    </KbdGroup>
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <span>{t("conversation.newTabHint", { modifier: newSessionShortcutModifier })}</span>
-                  </div>
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-          </ConversationEmptyState>
-        ) : emptySessionState ? (
-          <div className="flex h-full items-center justify-center">
-            <p className="text-sm text-muted-foreground">
-              {t("conversation.startConversation")}
-            </p>
-          </div>
-        ) : null
+        renderEmptyState()
       ) : (
         <div className="flex-1">
           <VirtualizedMessageList
@@ -253,7 +353,7 @@ export function ChatConversation({
         </div>
       )}
 
-      {unreadBelow ? (
+      {scrollAffordance === "pill" && (
         // Unread content is waiting below — a long turn (tool card, then a
         // long report) landed out of view after follow was disarmed. A
         // labelled pill, not just the plain jump arrow, so the turn does not
@@ -266,17 +366,19 @@ export function ChatConversation({
           <ArrowDownIcon className="size-4" />
           <span>{t("conversation.newMessagesBelow")}</span>
         </Button>
-      ) : shouldShowScrollButton ? (
+      )}
+      {scrollAffordance === "arrow" && (
         <Button
           className="absolute bottom-[calc(1rem+var(--safe-bottom))] left-[50%] -translate-x-1/2 rounded-full"
           onClick={handleScrollToBottom}
           size="icon"
           type="button"
           variant="outline"
+          aria-label={t("conversation.scrollToBottom")}
         >
           <ArrowDownIcon className="size-4" />
         </Button>
-      ) : null}
+      )}
 
       <MessageSearchDialog
         messages={visibleMessages}

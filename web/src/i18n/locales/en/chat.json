@@ -137,7 +137,9 @@
     "directory": "Directory",
     "fileLabel": "File",
     "openDir": "Open directory {{name}}",
-    "download": "Download {{name}}"
+    "download": "Download {{name}}",
+    "downloadFailed": "Failed to download file",
+    "downloadFailedWithStatus": "Failed to download file (HTTP {{status}})"
   },
   "mentions": {
     "pendingUploads": "Pending uploads",

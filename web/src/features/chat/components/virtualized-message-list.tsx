@@ -28,6 +28,7 @@ import {
   useState,
 } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import { buildSessionApiUrl } from "@/hooks/useSessions";
 import { cn } from "@/lib/utils";
 import {
   MessageOutputTime,
@@ -70,6 +71,106 @@ export type VirtualizedMessageListHandle = {
 
 /** Close enough to the bottom that a catch-up scroll would land where we already are. */
 const CATCHUP_SETTLED_GAP_PX = 1;
+
+/**
+ * Viewport blank (px) below the last rendered message that, together with
+ * unrendered messages still below, counts as the virtualization anomaly.
+ * Kept small (was 150) so a barely-visible gap is not missed; the diagnostic
+ * is silent and throttled, so a lower threshold only adds reviewable lines.
+ */
+const BLANK_BELOW_THRESHOLD_PX = 40;
+
+/**
+ * Top-side mirror of BLANK_BELOW_THRESHOLD_PX: blank space above the first
+ * rendered message, while the reader is at the very top of the list, with
+ * unrendered messages still above it. The blank-below check cannot see this
+ * variant (there the last item IS rendered, so hasMoreInData is false), so it
+ * needs its own probe. Only armed at the top so a mid-conversation scroll
+ * position never looks like missing content above.
+ */
+const BLANK_ABOVE_THRESHOLD_PX = 40;
+
+// Minimum interval between geometry-diagnostic DOM measurements. Height
+// changes fire at token frequency while streaming, and the measurement
+// (querySelectorAll + getBoundingClientRect) forces synchronous layout — so
+// the measurement itself is throttled, not just the diagnostic POST.
+const DIAGNOSTIC_MIN_INTERVAL_MS = 1000;
+
+/**
+ * Keys that scroll the viewport when they reach the scroller itself. Anything
+ * else — Tab, copy/paste shortcuts, Space/Enter activating a message action
+ * button — is not the reader taking control of the reading position.
+ */
+const SCROLL_NAVIGATION_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+
+/**
+ * overflow-y values that let an element scroll its own content. `visible`,
+ * `hidden`, and `clip` never move on wheel/touch — the content spills into
+ * (or is clipped by) the layout instead — so a tall element with one of
+ * those must not swallow the reader's scroll of the conversation viewport.
+ */
+const SCROLLABLE_OVERFLOW_Y = new Set(["auto", "scroll", "overlay"]);
+const OVERFLOW_Y_CACHE = new WeakMap<HTMLElement, string>();
+
+function scrollableOverflowY(node: HTMLElement): boolean {
+  let overflowY = OVERFLOW_Y_CACHE.get(node);
+  if (overflowY === undefined) {
+    overflowY = getComputedStyle(node).overflowY;
+    OVERFLOW_Y_CACHE.set(node, overflowY);
+  }
+  return SCROLLABLE_OVERFLOW_Y.has(overflowY);
+}
+
+/**
+ * True when the event lands inside a nested scrollable region (a code block,
+ * subagent steps) that can still move in the event's direction. That scroll
+ * belongs to the region — the browser consumes it there and the conversation
+ * viewport does not move — so it must not count as the reader taking control
+ * of the list. Walks from the event target up to the list scroller; the first
+ * element with remaining scroll room in the delta direction wins.
+ */
+function nestedScrollableCanConsume(
+  target: EventTarget | null,
+  scroller: HTMLElement,
+  deltaY: number,
+): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  let node: HTMLElement | null = target;
+  while (node && node !== scroller) {
+    // Cheap geometry check first: getComputedStyle forces a style recalc per
+    // ancestor per wheel/touchmove event, and most ancestors never overflow,
+    // so they never need the computed style at all.
+    if (
+      node.scrollHeight - node.clientHeight > 1 && scrollableOverflowY(node)
+    ) {
+      const canScrollUp = node.scrollTop > 0;
+      const canScrollDown =
+        node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+      if ((deltaY < 0 && canScrollUp) || (deltaY > 0 && canScrollDown)) {
+        return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+/** True when the keypress operates a control inside the content rather than scrolling the list. */
+function isInteractiveKeyTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    target.closest("button, a, input, textarea, select, [contenteditable]") !==
+      null
+  );
+}
 
 function VirtuosoScrollerComponent(
   props: ComponentPropsWithoutRef<"div">,
@@ -238,7 +339,7 @@ const MessageListItem = memo(function MessageListItem({
             (message.content || (onForkSession && message.turnIndex !== undefined)) && (
             <MessageActions className="
             hover-reveal
-             opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+             opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity mt-1">
               {message.content && <MessageCopyButton content={message.content} />}
               {onForkSession && message.turnIndex !== undefined && (
                 <MessageForkButton onFork={() => onForkSession(message.turnIndex!)} />
@@ -252,21 +353,13 @@ const MessageListItem = memo(function MessageListItem({
       )}
       {message.attachments && message.attachments.length > 0 ? (
         <MessageAttachments>
-          {message.attachments.map((attachment, attIdx) => {
-            const key =
-              "kind" in attachment
-                ? attachment.filename
-                : (attachment.filename ??
-                  attachment.url ??
-                  `${message.id}-${attIdx}`);
-            return (
-              <MessageAttachment
-                className="size-28 sm:size-32 lg:size-40"
-                data={attachment}
-                key={key}
-              />
-            );
-          })}
+          {message.attachments.map((attachment, attIdx) => (
+            <MessageAttachment
+              className="size-28 sm:size-32 lg:size-40"
+              data={attachment}
+              key={`${message.id}-attachment-${attIdx}`}
+            />
+          ))}
         </MessageAttachments>
       ) : null}
     </Message>
@@ -301,11 +394,6 @@ function VirtualizedMessageListComponent(
   // prematurely while replay events are still in flight — without this
   // guard the 1500px gap rule below would pin the viewport to the top.
   const catchUpRef = useRef(true);
-  const prevItemCountRef = useRef(0);
-  // This component is not remounted when the reader switches conversation —
-  // only the inner Virtuoso is keyed — so the refs above outlive the
-  // conversation they describe unless the switch is noticed here.
-  const prevConversationKeyRef = useRef(conversationKey);
 
   // Set when the reader scrolls UP away from the bottom under their own
   // power; cleared when they come back to the bottom. While set, followOutput
@@ -324,33 +412,17 @@ function VirtualizedMessageListComponent(
     [messages],
   );
   const filteredMessagesRef = useRef(filteredMessages);
-  filteredMessagesRef.current = filteredMessages;
-
-  // A different conversation starts at its newest message, always. Reading
-  // position belongs to the conversation it was taken in: without this, having
-  // scrolled up anywhere left catch-up off, and the next session opened
-  // wherever the timing of its history happened to leave the viewport — the
-  // top, as often as not.
-  //
-  // Both checks are assigned during render so the flags are set before Virtuoso
-  // invokes followOutput for the incoming items (a useEffect would run after
-  // Virtuoso's own effects — too late).
-  if (prevConversationKeyRef.current !== conversationKey) {
-    prevConversationKeyRef.current = conversationKey;
-    prevItemCountRef.current = 0;
-    readerAwayRef.current = false;
-    catchUpRef.current = nextCatchUp(catchUpRef.current, {
-      type: "conversation-switched",
-    });
-  }
-
-  // Detect an empty -> non-empty transition (rebuild from scratch).
-  if (prevItemCountRef.current === 0 && filteredMessages.length > 0) {
-    catchUpRef.current = nextCatchUp(catchUpRef.current, {
-      type: "list-rebuilt",
-    });
-  }
-  prevItemCountRef.current = filteredMessages.length;
+  useLayoutEffect(() => {
+    filteredMessagesRef.current = filteredMessages;
+    // Rearm as soon as the list is committed empty. Doing it here, rather
+    // than during the next render, keeps refs commit-safe while ensuring
+    // catch-up is ready before the refilled list's own layout effects run.
+    if (filteredMessages.length === 0) {
+      catchUpRef.current = nextCatchUp(catchUpRef.current, {
+        type: "list-rebuilt",
+      });
+    }
+  }, [filteredMessages]);
 
   // followOutput scrolls to the last item while the items it just added are
   // still sized by `defaultItemHeight`. Real messages are far taller than that
@@ -367,7 +439,159 @@ function VirtualizedMessageListComponent(
   // streaming every token changes the total height, and repeatedly forcing
   // scrollToIndex onto a viewport that is already there showed as a constant
   // fight with the reader's own position.
+  //
+  // Diagnostic: detect the virtualization anomaly where the viewport shows
+  // blank space at the bottom while more messages still exist below (a long
+  // report pushed out of the render range). When seen, snapshot the message
+  // geometry into the session dir (ui-diagnostic.jsonl) so it can be inspected
+  // offline. The reader's first reaction to this state is "the model stopped",
+  // not "open a console", so this must record itself. Silent and throttled:
+  // one write per episode, re-armed once the layout returns to normal.
+  //
+  // The check runs on BOTH message changes (the effect below) and height
+  // changes (handleTotalListHeightChanged): the anomaly typically forms during
+  // the settle phase after the last token arrives, when Virtuoso re-measures a
+  // block's height and pushes the trailing report out of the render range —
+  // exactly when the message list itself is no longer changing, which a
+  // message-change-only effect would never re-check.
+  const diagnosticLoggedRef = useRef(false);
+  const diagnosticLastMeasuredAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const diagnosticTrailingTimerRef = useRef<number | null>(null);
+  const measureListGeometry = useCallback(() => {
+    if (!sessionId) return;
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const nodes = scroller.querySelectorAll<HTMLElement>("[data-index]");
+    if (nodes.length === 0) return;
+    let lastNode: HTMLElement | null = null;
+    let lastIndex = -1;
+    for (const node of nodes) {
+      const index = Number(node.dataset.index);
+      if (Number.isFinite(index) && index > lastIndex) {
+        lastIndex = index;
+        lastNode = node;
+      }
+    }
+    if (!lastNode) return;
+    // Throttle bookkeeping lives after the early returns so a call that
+    // measured nothing (empty scroller, no rendered rows) cannot consume
+    // the throttle window of the first real measurement.
+    diagnosticLastMeasuredAtRef.current = performance.now();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const lastBottomInViewport =
+      lastNode.getBoundingClientRect().bottom - scrollerRect.top;
+    const blankBelow = scroller.clientHeight - lastBottomInViewport;
+    const total = filteredMessagesRef.current.length;
+    const hasMoreInData = total - 1 > lastIndex;
+    const blankBelowAnomaly =
+      hasMoreInData && blankBelow > BLANK_BELOW_THRESHOLD_PX;
+
+    // Top-side probe (mirror of the blank-below one): the truncation anomaly
+    // also shows up with the top of a tall message unreachable while its lower
+    // part stays on screen. There the last item IS rendered, so hasMoreInData
+    // is false and the blank-below check can never fire — hence the separate
+    // probe below. Two shapes are caught:
+    //  1. Unrendered messages above + blank above the first rendered one
+    //     (firstIndex > 0 and the first row sits well below the viewport top).
+    //  2. Content unreachable at the top: at scrollTop 0 the first rendered
+    //     row still starts above the viewport top (its top is negative), so
+    //     there is material above that no scroll can reach.
+    let firstNode: HTMLElement | null = null;
+    let firstIndex = Number.POSITIVE_INFINITY;
+    for (const node of nodes) {
+      const index = Number(node.dataset.index);
+      if (Number.isFinite(index) && index < firstIndex) {
+        firstIndex = index;
+        firstNode = node;
+      }
+    }
+    const firstTopInViewport = firstNode
+      ? firstNode.getBoundingClientRect().top - scrollerRect.top
+      : 0;
+    const unrenderedAbove = firstNode !== null && firstIndex > 0;
+    const blankAboveAnomaly =
+      unrenderedAbove && firstTopInViewport > BLANK_ABOVE_THRESHOLD_PX;
+    const unreachableTopAnomaly =
+      scroller.scrollTop <= 1 && firstNode !== null && firstTopInViewport < -BLANK_ABOVE_THRESHOLD_PX;
+    const topAnomaly = blankAboveAnomaly || unreachableTopAnomaly;
+
+    const anomaly = blankBelowAnomaly || topAnomaly;
+    if (anomaly && !diagnosticLoggedRef.current) {
+      diagnosticLoggedRef.current = true;
+      const items = [...nodes].slice(-10).map((node) => {
+        const rect = node.getBoundingClientRect();
+        return {
+          index: Number(node.dataset.index),
+          top: Math.round(rect.top - scrollerRect.top),
+          height: node.offsetHeight,
+          inView:
+            rect.bottom > scrollerRect.top && rect.top < scrollerRect.bottom,
+        };
+      });
+      const payload = {
+        kind: topAnomaly
+          ? "viewport-blank-with-unrendered-above"
+          : "viewport-blank-with-unrendered-below",
+        href: window.location.href,
+        scrollTop: Math.round(scroller.scrollTop),
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        blankBelow: Math.round(blankBelow),
+        blankAbove: Math.round(firstTopInViewport),
+        totalMessages: total,
+        renderedCount: nodes.length,
+        firstRenderedIndex: firstIndex,
+        lastRenderedIndex: lastIndex,
+        items,
+      };
+      // Shared builder: joins the API base and encodes the sessionId, so
+      // a diagnostic POST can never hit a corrupted or unintended path.
+      fetch(buildSessionApiUrl(sessionId, "/ui-diagnostic"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).catch(() => {
+        /* diagnostics must never surface an error to the reader */
+      });
+    } else if (!anomaly) {
+      diagnosticLoggedRef.current = false;
+    }
+  }, [sessionId]);
+
+  // Time-throttled entry point for the diagnostic above. A burst of height
+  // changes (per-token while streaming) collapses into one trailing
+  // measurement, so the settle phase — where the anomaly typically forms —
+  // is still checked once the burst ends, without paying a forced
+  // synchronous layout on every token.
+  const runListGeometryDiagnostic = useCallback(() => {
+    if (!sessionId) return;
+    const elapsed = performance.now() - diagnosticLastMeasuredAtRef.current;
+    if (elapsed >= DIAGNOSTIC_MIN_INTERVAL_MS) {
+      measureListGeometry();
+      return;
+    }
+    if (diagnosticTrailingTimerRef.current !== null) return;
+    diagnosticTrailingTimerRef.current = window.setTimeout(() => {
+      diagnosticTrailingTimerRef.current = null;
+      measureListGeometry();
+    }, DIAGNOSTIC_MIN_INTERVAL_MS - elapsed);
+  }, [sessionId, measureListGeometry]);
+
+  useEffect(
+    () => () => {
+      if (diagnosticTrailingTimerRef.current !== null) {
+        window.clearTimeout(diagnosticTrailingTimerRef.current);
+        diagnosticTrailingTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const handleTotalListHeightChanged = useCallback(() => {
+    // A re-measured block height can push trailing content out of the render
+    // range without any message changing — that is the settle-phase anomaly,
+    // so re-check the geometry whenever the list height changes.
+    runListGeometryDiagnostic();
     if (!catchUpRef.current) return;
     const count = filteredMessagesRef.current.length;
     if (count === 0) return;
@@ -384,7 +608,7 @@ function VirtualizedMessageListComponent(
       align: "end",
       behavior: "auto",
     });
-  }, []);
+  }, [runListGeometryDiagnostic]);
 
   const handleAtBottomChange = useCallback(
     (atBottom: boolean) => {
@@ -437,20 +661,77 @@ function VirtualizedMessageListComponent(
       const options = { passive: true } as const;
       let lastTouchY: number | null = null;
       const onWheel = (event: WheelEvent) => {
-        takeControl();
-        if (event.deltaY < 0) markAway();
+        // A wheel inside a nested scrollable region scrolls that region, not
+        // the conversation — it is not the reader taking the viewport.
+        if (
+          event.deltaY !== 0 &&
+          nestedScrollableCanConsume(event.target, element, event.deltaY)
+        ) {
+          return;
+        }
+        if (event.deltaY < 0) {
+          takeControl();
+          markAway();
+          return;
+        }
+        // Only wheel input that can actually move the viewport is reader
+        // intent: a horizontal-only wheel moves nothing, and wheeling down
+        // while already settled at the bottom cannot leave the bottom —
+        // neither may disarm catch-up.
+        if (event.deltaY > 0) {
+          const gapToBottom =
+            element.scrollHeight - element.scrollTop - element.clientHeight;
+          if (gapToBottom > CATCHUP_SETTLED_GAP_PX) {
+            takeControl();
+          }
+        }
       };
       const onTouchStart = (event: TouchEvent) => {
         lastTouchY = event.touches[0]?.clientY ?? null;
       };
       const onTouchMove = (event: TouchEvent) => {
-        takeControl();
         const y = event.touches[0]?.clientY ?? null;
-        // Finger moving down = the viewport travels up through the content.
-        if (lastTouchY !== null && y !== null && y > lastTouchY) markAway();
+        // Finger moving down = the viewport travels up through the content,
+        // i.e. a negative scroll delta.
+        const scrollDelta =
+          lastTouchY !== null && y !== null ? lastTouchY - y : null;
+        // A drag inside a nested scrollable region scrolls that region, not
+        // the conversation. Keep tracking the finger so the move that runs
+        // the region into its own boundary is judged from where it happens.
+        if (
+          scrollDelta !== null &&
+          scrollDelta !== 0 &&
+          nestedScrollableCanConsume(event.target, element, scrollDelta)
+        ) {
+          lastTouchY = y;
+          return;
+        }
+        // Mirror the wheel handler: only touch input that can actually move
+        // the conversation viewport is reader intent. A horizontal swipe or a
+        // tap's sub-pixel jitter produces no vertical delta, and dragging
+        // toward the bottom while already settled there cannot leave it —
+        // neither may disarm catch-up.
+        if (scrollDelta !== null && scrollDelta !== 0) {
+          if (scrollDelta < 0) {
+            takeControl();
+            markAway();
+          } else {
+            const gapToBottom =
+              element.scrollHeight - element.scrollTop - element.clientHeight;
+            if (gapToBottom > CATCHUP_SETTLED_GAP_PX) {
+              takeControl();
+            }
+          }
+        }
         lastTouchY = y;
       };
       const onKeyDown = (event: KeyboardEvent) => {
+        // Modified keys are copy/paste or browser shortcuts, and keys landing
+        // on an interactive control activate that control — neither scrolls
+        // the list, so neither is the reader taking the viewport.
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (!SCROLL_NAVIGATION_KEYS.has(event.key)) return;
+        if (isInteractiveKeyTarget(event.target)) return;
         takeControl();
         if (
           event.key === "ArrowUp" ||
@@ -461,11 +742,15 @@ function VirtualizedMessageListComponent(
         }
       };
       const onPointerDown = (event: PointerEvent) => {
+        // A pointerdown on the scroller itself can also be a click in its
+        // padding or blank content area. Only the native scrollbar track is
+        // reader intent; message content and empty space must keep following.
+        if (event.target !== element) return;
+        const scrollbarWidth = element.offsetWidth - element.clientWidth;
+        const trackStart = element.getBoundingClientRect().right - scrollbarWidth;
+        if (scrollbarWidth <= 0 || event.clientX < trackStart) return;
         takeControl();
-        // A pointerdown ON the scroller element itself (not bubbled from
-        // message content) is a scrollbar interaction — the only way to drag
-        // the scrollbar, which fires no wheel/touch/key events.
-        if (event.target === element) markAway();
+        markAway();
       };
       element.addEventListener("wheel", onWheel, options);
       element.addEventListener("touchstart", onTouchStart, options);
@@ -572,6 +857,7 @@ function VirtualizedMessageListComponent(
         behavior: "auto" | "smooth" = "smooth",
       ) => {
         takeControlRef.current();
+        readerAwayRef.current = true;
         virtuosoRef.current?.scrollToIndex({
           index,
           align: "center",
@@ -580,6 +866,7 @@ function VirtualizedMessageListComponent(
       },
       scrollToBottom: () => {
         takeControlRef.current();
+        readerAwayRef.current = false;
         const count = filteredMessagesRef.current.length;
         if (count > 0) {
           virtuosoRef.current?.scrollToIndex({
@@ -593,88 +880,36 @@ function VirtualizedMessageListComponent(
     [],
   );
 
-  const hasAnyMessages = messages.length > 0;
-
-  // Diagnostic: detect the virtualization anomaly where the viewport shows
-  // blank space at the bottom while more messages still exist below (a long
-  // report pushed out of the render range). When seen, snapshot the message
-  // geometry into the session dir (ui-diagnostic.jsonl) so it can be inspected
-  // offline. The reader's first reaction to this state is "the model stopped",
-  // not "open a console", so this must record itself. Silent and throttled:
-  // one write per episode, re-armed once the layout returns to normal.
-  const diagnosticLoggedRef = useRef(false);
+  // Re-run the geometry diagnostic whenever the message list changes too (it
+  // also runs on height changes via handleTotalListHeightChanged). One frame
+  // after commit so the freshly laid out list has painted before measuring.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: filteredMessages is listed on purpose so the diagnostic re-runs when the visible message list changes.
   useEffect(() => {
     if (!sessionId) return;
     let frame = 0;
-    const check = () => {
-      const scroller = scrollerRef.current;
-      if (!scroller) return;
-      const nodes = scroller.querySelectorAll<HTMLElement>("[data-index]");
-      if (nodes.length === 0) return;
-      let lastNode: HTMLElement | null = null;
-      let lastIndex = -1;
-      for (const node of nodes) {
-        const index = Number(node.dataset.index);
-        if (Number.isFinite(index) && index > lastIndex) {
-          lastIndex = index;
-          lastNode = node;
-        }
-      }
-      if (!lastNode) return;
-      const scrollerRect = scroller.getBoundingClientRect();
-      const lastBottomInViewport =
-        lastNode.getBoundingClientRect().bottom - scrollerRect.top;
-      const blankBelow = scroller.clientHeight - lastBottomInViewport;
-      const hasMoreInData = filteredMessages.length - 1 > lastIndex;
-      const anomaly = hasMoreInData && blankBelow > 150;
-      if (anomaly && !diagnosticLoggedRef.current) {
-        diagnosticLoggedRef.current = true;
-        const items = [...nodes].slice(-10).map((node) => {
-          const rect = node.getBoundingClientRect();
-          return {
-            index: Number(node.dataset.index),
-            top: Math.round(rect.top - scrollerRect.top),
-            height: node.offsetHeight,
-            inView:
-              rect.bottom > scrollerRect.top && rect.top < scrollerRect.bottom,
-          };
-        });
-        const payload = {
-          kind: "viewport-blank-with-unrendered-below",
-          href: window.location.href,
-          scrollTop: Math.round(scroller.scrollTop),
-          scrollHeight: scroller.scrollHeight,
-          clientHeight: scroller.clientHeight,
-          blankBelow: Math.round(blankBelow),
-          totalMessages: filteredMessages.length,
-          renderedCount: nodes.length,
-          lastRenderedIndex: lastIndex,
-          items,
-        };
-        fetch(`/api/sessions/${sessionId}/ui-diagnostic`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }).catch(() => {
-          /* diagnostics must never surface an error to the reader */
-        });
-      } else if (!anomaly) {
-        diagnosticLoggedRef.current = false;
-      }
-    };
-    frame = requestAnimationFrame(check);
+    frame = requestAnimationFrame(() => runListGeometryDiagnostic());
     return () => cancelAnimationFrame(frame);
-  }, [filteredMessages, sessionId]);
+  }, [filteredMessages, sessionId, runListGeometryDiagnostic]);
 
-  // Kept referentially stable across token updates so Virtuoso can skip
-  // re-rendering rows whose message did not change; neighbor lookups go
-  // through the ref, keeping this callback's identity stable too.
+  // Neighbor lookups use this render's messages. The committed ref above is
+  // reserved for callbacks that run after commit (imperative jumps and reveal).
   const itemContent = useCallback(
     (index: number, message: LiveMessage) => {
       if (message.variant === "status") {
+        // Same Message wrapper and highlight/bottom-spacing treatment as
+        // MessageListItem: returning early here must not drop the search
+        // highlight ring or the trailing margin that keeps the last row
+        // clear of the UI below.
         return (
           <Message
-            className={hasAnyMessages ? "mt-2" : undefined}
+            className={cn(
+              // Same top-spacing rule as getMessageSpacingClass: only rows
+              // after the first get a margin.
+              index > 0 ? "mt-2" : undefined,
+              index === filteredMessages.length - 1 && "mb-30",
+              index === highlightedMessageIndex &&
+                "rounded-lg ring-2 ring-primary/50",
+            )}
             from="assistant"
           >
             <MessageContent className="text-xs text-muted-foreground">
@@ -684,7 +919,7 @@ function VirtualizedMessageListComponent(
         );
       }
 
-      const all = filteredMessagesRef.current;
+      const all = filteredMessages;
       return (
         <MessageListItem
           message={message}
@@ -702,7 +937,7 @@ function VirtualizedMessageListComponent(
       );
     },
     [
-      hasAnyMessages,
+      filteredMessages,
       highlightedMessageIndex,
       pendingApprovalMap,
       onApprovalAction,
@@ -752,7 +987,22 @@ function VirtualizedMessageListComponent(
   );
 }
 
-export const VirtualizedMessageList = forwardRef(
+const VirtualizedMessageListForConversation = forwardRef(
   VirtualizedMessageListComponent,
 );
+
+export const VirtualizedMessageList = forwardRef<
+  VirtualizedMessageListHandle,
+  VirtualizedMessageListProps
+>(function VirtualizedMessageList(props, ref) {
+  // Reading position, catch-up and reveal are per-conversation state. Remount
+  // the stateful list on a switch instead of mutating its refs during render.
+  return (
+    <VirtualizedMessageListForConversation
+      {...props}
+      key={props.conversationKey}
+      ref={ref}
+    />
+  );
+});
 VirtualizedMessageList.displayName = "VirtualizedMessageList";

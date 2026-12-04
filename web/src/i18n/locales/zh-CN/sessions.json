@@ -92,6 +92,10 @@
     "other": "其他"
   },
   "unknownSession": "未知会话",
+  "selection": {
+    "select": "选择 {{name}}",
+    "deselect": "取消选择 {{name}}"
+  },
   "list": {
     "loadMore": "加载更多",
     "closeSidebar": "关闭侧边栏",

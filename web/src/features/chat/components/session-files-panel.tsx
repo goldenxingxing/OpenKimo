@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangleIcon,
@@ -21,6 +21,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import type { SessionFileEntry } from "@/hooks/useSessions";
+import { getAuthHeader } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 
 type SessionFilesPanelProps = {
@@ -71,6 +72,31 @@ function getDisplayPath(path: string): string {
   return path === "." ? "." : `./${path}`;
 }
 
+// File System Access API, typed locally: not every lib.dom version ships it
+// and it exists only in Chromium browsers, so callers feature-detect.
+type SaveFilePickerHandle = {
+  createWritable: () => Promise<{
+    write: (data: Blob) => Promise<void>;
+    close: () => Promise<void>;
+    abort: (reason?: unknown) => Promise<void>;
+  }>;
+};
+
+type SaveFilePicker = (options: {
+  suggestedName?: string;
+}) => Promise<SaveFilePickerHandle>;
+
+function getSaveFilePicker(): SaveFilePicker | null {
+  const picker = (
+    window as Window & { showSaveFilePicker?: SaveFilePicker }
+  ).showSaveFilePicker;
+  return typeof picker === "function" ? picker : null;
+}
+
+function isPickerCancel(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
 export function SessionFilesPanel({
   className,
   sessionId,
@@ -81,17 +107,44 @@ export function SessionFilesPanel({
 }: SessionFilesPanelProps) {
   const { t } = useTranslation("chat");
   const [currentPath, setCurrentPath] = useState(".");
+  // currentPath is plain state, so without a remounting key it would survive
+  // a sessionId change and the new session would open in the old session's
+  // subdirectory. Adjust during render (the React-endorsed pattern) so no
+  // listing is ever requested for a stale path in the new session.
+  const [prevSessionId, setPrevSessionId] = useState(sessionId);
+  if (prevSessionId !== sessionId) {
+    setPrevSessionId(sessionId);
+    setCurrentPath(".");
+  }
   const [entries, setEntries] = useState<SessionFileEntry[]>([]);
   // Which directory `entries` actually came from. setCurrentPath applies at
   // once and the listing arrives later, so the previous directory's entries
   // were rendered against the new path: joinSessionPath then produced paths
   // that never existed, and clicking one navigated into nothing.
-  const [entriesPath, setEntriesPath] = useState<string | null>(null);
-  const entriesAreCurrent = entriesPath === currentPath;
+  const [entriesPath, setEntriesPath] = useState<{
+    sessionId: string;
+    path: string;
+  } | null>(null);
+  const entriesAreCurrent =
+    entriesPath?.sessionId === sessionId && entriesPath.path === currentPath;
   const visibleEntries = entriesAreCurrent ? entries : [];
   const [isLoading, setIsLoading] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<{
+    sessionId: string;
+    path: string;
+    message: string;
+  } | null>(null);
+  const error =
+    loadError?.sessionId === sessionId && loadError.path === currentPath
+      ? loadError.message
+      : null;
+  const [downloadError, setDownloadError] = useState<{
+    sessionId: string;
+    message: string;
+  } | null>(null);
+  const visibleDownloadError =
+    downloadError?.sessionId === sessionId ? downloadError.message : null;
   const requestIdRef = useRef(0);
 
   const loadDirectory = useCallback(
@@ -107,7 +160,7 @@ export function SessionFilesPanel({
       } else {
         setIsLoading(true);
       }
-      setError(null);
+      setLoadError(null);
 
       try {
         const nextEntries = await onListSessionDirectory(sessionId, path);
@@ -115,16 +168,19 @@ export function SessionFilesPanel({
           return;
         }
         setEntries(nextEntries);
-        setEntriesPath(path);
+        setEntriesPath({ sessionId, path });
       } catch (loadError) {
         if (requestId !== requestIdRef.current) {
           return;
         }
-        setError(
-          loadError instanceof Error
-            ? loadError.message
-            : t("files.loadFailed"),
-        );
+        setLoadError({
+          sessionId,
+          path,
+          message:
+            loadError instanceof Error
+              ? loadError.message
+              : t("files.loadFailed"),
+        });
       } finally {
         if (requestId === requestIdRef.current) {
           setIsLoading(false);
@@ -143,6 +199,95 @@ export function SessionFilesPanel({
     loadDirectory(currentPath, true).catch(() => undefined);
   }, [currentPath, loadDirectory]);
 
+  const handleDownload = useCallback(
+    async (
+      event: MouseEvent<HTMLAnchorElement>,
+      path: string,
+      filename: string,
+    ) => {
+      event.preventDefault();
+      if (!onGetSessionFileUrl) return;
+      setDownloadError(null);
+      try {
+        const picker = getSaveFilePicker();
+        if (picker) {
+          // Stream straight to disk via the File System Access API: a large
+          // file never has to fit in memory as a single blob. The picker is
+          // opened first, while the click's user activation is still live.
+          let handle: SaveFilePickerHandle;
+          try {
+            handle = await picker({ suggestedName: filename });
+          } catch (pickerError) {
+            // The user closing the save dialog is a choice, not a failure.
+            if (isPickerCancel(pickerError)) return;
+            throw pickerError;
+          }
+          const response = await fetch(onGetSessionFileUrl(sessionId, path), {
+            credentials: "include",
+            headers: getAuthHeader(),
+          });
+          if (!response.ok) {
+            throw new Error(
+              t("files.downloadFailedWithStatus", { status: response.status }),
+            );
+          }
+          const writable = await handle.createWritable();
+          try {
+            if (response.body) {
+              await response.body.pipeTo(
+                writable as unknown as WritableStream,
+              );
+            } else {
+              // No readable stream (e.g. an opaque response): fall back to
+              // buffering this one response.
+              await writable.write(await response.blob());
+              await writable.close();
+            }
+          } catch (streamError) {
+            // Leave no partial file behind on a mid-stream failure.
+            await writable.abort(streamError).catch(() => undefined);
+            throw streamError;
+          }
+          return;
+        }
+        // Fallback for browsers without the File System Access API: buffer
+        // the file as a blob and hand it to a temporary anchor.
+        const response = await fetch(onGetSessionFileUrl(sessionId, path), {
+          credentials: "include",
+          headers: getAuthHeader(),
+        });
+        if (!response.ok) {
+          throw new Error(
+            t("files.downloadFailedWithStatus", { status: response.status }),
+          );
+        }
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        try {
+          link.href = objectUrl;
+          link.download = filename;
+          link.style.display = "none";
+          document.body.appendChild(link);
+          link.click();
+        } finally {
+          link.remove();
+          // Some browsers only start consuming the blob URL asynchronously
+          // after click(); revoking it in the same task can cancel the
+          // download before it begins. Defer revocation so the browser gets
+          // a chance to start the download first.
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        }
+      } catch (error) {
+        setDownloadError({
+          sessionId,
+          message:
+            error instanceof Error ? error.message : t("files.downloadFailed"),
+        });
+      }
+    },
+    [onGetSessionFileUrl, sessionId, t],
+  );
+
   const handleOpenDirectory = useCallback((path: string) => {
     setCurrentPath(path);
   }, []);
@@ -150,6 +295,46 @@ export function SessionFilesPanel({
   const handleGoUp = useCallback(() => {
     setCurrentPath((path) => getParentPath(path));
   }, []);
+
+  // Action selection for a row, kept out of the JSX so the
+  // directory / downloadable-file / non-downloadable-file branches stay
+  // scannable without a chained ternary.
+  const renderEntryAction = (entry: SessionFileEntry, itemPath: string) => {
+    if (entry.type === "directory") {
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="shrink-0"
+          onClick={() => handleOpenDirectory(itemPath)}
+          aria-label={t("files.openDir", { name: entry.name })}
+        >
+          <ChevronRightIcon className="size-3.5" />
+        </Button>
+      );
+    }
+    if (!onGetSessionFileUrl) {
+      return null;
+    }
+    return (
+      <Button
+        asChild
+        variant="ghost"
+        size="icon-xs"
+        className="shrink-0"
+      >
+        <a
+          href={onGetSessionFileUrl(sessionId, itemPath)}
+          download={entry.name}
+          onClick={(event) => handleDownload(event, itemPath, entry.name)}
+          aria-label={t("files.download", { name: entry.name })}
+        >
+          <DownloadIcon className="size-3.5" />
+        </a>
+      </Button>
+    );
+  };
 
   return (
     <aside
@@ -266,6 +451,12 @@ export function SessionFilesPanel({
             </div>
           ) : null}
 
+          {visibleDownloadError ? (
+            <p className="break-words text-sm text-destructive" role="alert">
+              {visibleDownloadError}
+            </p>
+          ) : null}
+
           {!(isLoading || error) && entriesAreCurrent && entries.length === 0 ? (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed text-sm text-muted-foreground">
               <FolderIcon className="size-5" />
@@ -308,33 +499,7 @@ export function SessionFilesPanel({
                       </div>
                     </div>
 
-                    {isDirectory ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        className="shrink-0"
-                        onClick={() => handleOpenDirectory(itemPath)}
-                        aria-label={t("files.openDir", { name: entry.name })}
-                      >
-                        <ChevronRightIcon className="size-3.5" />
-                      </Button>
-                    ) : onGetSessionFileUrl ? (
-                      <Button
-                        asChild
-                        variant="ghost"
-                        size="icon-xs"
-                        className="shrink-0"
-                      >
-                        <a
-                          href={onGetSessionFileUrl(sessionId, itemPath)}
-                          download={entry.name}
-                          aria-label={t("files.download", { name: entry.name })}
-                        >
-                          <DownloadIcon className="size-3.5" />
-                        </a>
-                      </Button>
-                    ) : null}
+                    {renderEntryAction(entry, itemPath)}
                   </div>
                 );
               })

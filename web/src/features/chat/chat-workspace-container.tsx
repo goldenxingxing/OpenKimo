@@ -33,11 +33,12 @@ import SubagentAnimationPlugin from "@/plugins/builtins/SubagentAnimationPlugin"
 import SubagentClusterPlugin from "@/plugins/builtins/SubagentClusterPlugin";
 import { useQueueStore } from "./queue-store";
 import { ChatWorkspace } from "./chat";
+import { KIMO_FILE_UPLOAD_WITHOUT_MESSAGE } from "./constants";
 
-type PendingMessage = {
-  text: string;
-  targetSessionId: string;
-};
+// Bounded backoff for queued sends that keep failing (see the flush effect).
+const QUEUE_SEND_MAX_RETRIES = 5;
+const QUEUE_SEND_RETRY_BASE_MS = 500;
+const QUEUE_SEND_RETRY_MAX_MS = 8_000;
 
 type ChatWorkspaceContainerProps = {
   selectedSessionId: string;
@@ -87,10 +88,6 @@ export function ChatWorkspaceContainer({
   onDraftModelChange,
 }: ChatWorkspaceContainerProps): ReactElement {
   const [isUploadingFiles, setIsUploadingFiles] = useState(false);
-  // Pending message state for when we need to create a session first
-  const [pendingMessage, setPendingMessage] = useState<PendingMessage | null>(
-    null,
-  );
   const sessionId = selectedSessionId || null;
   const { t } = useTranslation("toasts");
 
@@ -150,7 +147,12 @@ export function ChatWorkspaceContainer({
   // sent there or it is dismissed.
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>({});
   const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
+  // Synced in an effect, not during render: a render React discards under
+  // concurrent rendering must not leave the ref pointing at a session that
+  // never committed.
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
   const handleStreamError = useCallback((error: Error) => {
     const id = sessionIdRef.current;
     if (!id) return;
@@ -168,18 +170,70 @@ export function ChatWorkspaceContainer({
 
   // Handle first turn completion for auto-rename
   // Backend reads messages from wire.jsonl automatically
+  // The stream invokes this fire-and-forget, so a throwing generateTitle
+  // must not escape as an unhandled promise rejection.
   const handleFirstTurnComplete = useCallback(async () => {
     if (!(selectedSessionId && generateTitle)) {
       return;
     }
 
-    await generateTitle(selectedSessionId);
+    try {
+      await generateTitle(selectedSessionId);
+    } catch (error) {
+      console.error("[ChatWorkspace] Failed to generate session title:", error);
+    }
   }, [selectedSessionId, generateTitle]);
 
   // The refusal arrives on this session's socket, while its queue is active.
-  const handlePromptRejected = useCallback((text: string) => {
-    useQueueStore.getState().requeueFront(text);
+  // Re-arming here is what lets the flush effect run again after a busy
+  // rejection: the effect only arms itself while streaming/submitted/error,
+  // and the rejection may leave status "ready" (see useSessionStream).
+  const queueArmedRef = useRef(false);
+  // Bounded backoff for failed queued sends: without it, a send that keeps
+  // rejecting while status stays "ready" requeues, re-arms and re-fires the
+  // flush effect immediately — a hot retry loop. After the cap the queue
+  // stays parked until a status transition re-arms it above.
+  const queueRetryCountRef = useRef(0);
+  const queueRetryTimerRef = useRef<number | null>(null);
+  const [queueRetryTick, setQueueRetryTick] = useState(0);
+  const clearQueueRetryTimer = useCallback(() => {
+    if (queueRetryTimerRef.current !== null) {
+      window.clearTimeout(queueRetryTimerRef.current);
+      queueRetryTimerRef.current = null;
+    }
   }, []);
+  // A pending backoff timer and its attempt count belong to one session:
+  // switching sessions (and unmounting) clears both, so a timer armed for
+  // session A can never fire into session B's queue.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the reset trigger, not a value the effect reads
+  useEffect(() => {
+    queueRetryCountRef.current = 0;
+    // The armed flag belongs to the previous session's queue; without this
+    // reset, arriving in a new session with items already queued flushed the
+    // first one immediately instead of waiting for a status transition.
+    queueArmedRef.current = false;
+    return () => {
+      clearQueueRetryTimer();
+      queueRetryCountRef.current = 0;
+    };
+  }, [sessionId, clearQueueRetryTimer]);
+  const handlePromptRejected = useCallback(
+    (text: string, rejectedSessionId?: string | null) => {
+      // Bind the requeue to the session whose socket refused the prompt —
+      // reported by the stream from its send-time record — not to whichever
+      // session is selected by the time the refusal is handled. The
+      // render-scoped sessionId is only a fallback for callers without it.
+      const store = useQueueStore.getState();
+      const ownerSessionId = rejectedSessionId ?? sessionId;
+      if (ownerSessionId) {
+        store.requeueFrontFor(ownerSessionId, text);
+      } else {
+        store.requeueFront(text);
+      }
+      queueArmedRef.current = true;
+    },
+    [sessionId],
+  );
 
   const sessionStream = useSessionStream({
     sessionId,
@@ -204,7 +258,6 @@ export function ChatWorkspaceContainer({
     waitingOnBackground,
     tokenUsage,
     currentStep,
-    isConnected: isStreamConnected,
     isReplayingHistory,
     isHistoryLoaded,
     planMode,
@@ -238,11 +291,13 @@ export function ChatWorkspaceContainer({
   // Send the next queued message once the turn is over — or immediately,
   // when the turn is only parked in a blocking wait on background task(s):
   // the server will replace the parked turn with this prompt.
-  const queueArmedRef = useRef(false);
   const serverState = sessionStatus?.state;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: queueRetryTick is the backoff timer's re-run signal, not a value the effect reads
   useEffect(() => {
     if (status === "streaming" || status === "submitted" || status === "error") {
       queueArmedRef.current = true;
+      // A real status transition refills the retry budget.
+      queueRetryCountRef.current = 0;
     }
     const flushable =
       waitingOnBackground || (status === "ready" && (serverState === "idle" || serverState === "stopped"));
@@ -250,49 +305,51 @@ export function ChatWorkspaceContainer({
       queueArmedRef.current = false;
       const next = dequeue();
       if (next) {
-        sendMessage(next.text);
+        // Remember which session owned this item: sendMessage is async and may
+        // reject after the item was already dequeued, by which time the active
+        // queue may belong to another session. Put it back where it came from.
+        const ownerSessionId = useQueueStore.getState().activeSessionId;
+        sendMessage(next.text).then(
+          () => {
+            queueRetryCountRef.current = 0;
+          },
+          (err) => {
+            console.error("[ChatWorkspace] Failed to send queued message; re-queueing", err);
+            useQueueStore.getState().requeueFrontFor(ownerSessionId, next.text);
+            queueRetryCountRef.current += 1;
+            if (queueRetryCountRef.current > QUEUE_SEND_MAX_RETRIES) {
+              // Stop auto-retrying: stay parked until the next status
+              // transition above re-arms the flush.
+              return;
+            }
+            const delayMs = Math.min(
+              QUEUE_SEND_RETRY_BASE_MS * 2 ** (queueRetryCountRef.current - 1),
+              QUEUE_SEND_RETRY_MAX_MS,
+            );
+            // Only one backoff timer may be pending: a newer failure
+            // supersedes whatever an older attempt scheduled.
+            clearQueueRetryTimer();
+            // The timer is bound to the session whose send failed; if the
+            // user switches away before it fires it must not re-arm the
+            // flush for another session's queue.
+            const retryOwnerSessionId = ownerSessionId;
+            queueRetryTimerRef.current = window.setTimeout(() => {
+              queueRetryTimerRef.current = null;
+              if (sessionIdRef.current !== retryOwnerSessionId) {
+                return;
+              }
+              queueArmedRef.current = true;
+              setQueueRetryTick((tick) => tick + 1);
+            }, delayMs);
+          },
+        );
       }
     }
-  }, [status, waitingOnBackground, serverState, queueLength, dequeue, sendMessage]);
+  }, [status, waitingOnBackground, serverState, queueLength, queueRetryTick, dequeue, sendMessage, clearQueueRetryTimer]);
 
   useEffect(() => {
     onStreamStatusChange?.(status);
   }, [status, onStreamStatusChange]);
-
-  useEffect(() => {
-    if (
-      !pendingMessage ||
-      pendingMessage.targetSessionId !== selectedSessionId ||
-      !isStreamConnected ||
-      (status !== "ready" && status !== "streaming")
-    ) {
-      return;
-    }
-
-    // Send only when the stream is connected to the intended session.
-    // Using state (not ref) ensures this effect re-runs even if connection
-    // happens before the pending message is set.
-    setPendingMessage(null);
-    sendMessage(pendingMessage.text);
-  }, [
-    isStreamConnected,
-    status,
-    selectedSessionId,
-    sendMessage,
-    pendingMessage,
-  ]);
-
-  useEffect(() => {
-    if (
-      !pendingMessage ||
-      pendingMessage.targetSessionId === selectedSessionId
-    ) {
-      return;
-    }
-
-    // Drop stale pending messages if the user switches away before it is sent.
-    setPendingMessage(null);
-  }, [pendingMessage, selectedSessionId]);
 
   const uploadFilesToSession = useCallback(
     async (targetSessionId: string, files: FileUIPart[]): Promise<(string | null)[]> => {
@@ -306,26 +363,59 @@ export function ChatWorkspaceContainer({
         // that did not upload: the message's markers point at them by position.
         const uploadResults = await Promise.all(
           files.map(async (filePart): Promise<string | null> => {
-            if (!filePart.url) return null;
+            // Every failure mode — network throw, blob read, upload — flows
+            // through the same per-file null as an HTTP error status, so one
+            // bad file cannot reject the whole Promise.all batch and orphan
+            // the files that did upload.
+            try {
+              if (!filePart.url) return null;
 
-            const response = await fetch(filePart.url);
-            if (!response.ok) return null;
-            const blob = await response.blob();
-            const file = new File([blob], filePart.filename ?? "unnamed_file", {
-              type: filePart.mediaType ?? blob.type,
-            });
+              const response = await fetch(filePart.url);
+              if (!response.ok) return null;
+              const blob = await response.blob();
+              const file = new File([blob], filePart.filename ?? "unnamed_file", {
+                type: filePart.mediaType ?? blob.type,
+              });
 
-            const uploadResult = await uploadSessionFile(targetSessionId, file);
-            console.log(
-              "[ChatWorkspaceContainer] File uploaded:",
-              uploadResult,
-            );
-            return uploadResult.filename;
+              const uploadResult = await uploadSessionFile(targetSessionId, file);
+              console.log(
+                "[ChatWorkspaceContainer] File uploaded:",
+                uploadResult,
+              );
+              return uploadResult.filename;
+            } catch (error) {
+              console.error(
+                "[ChatWorkspaceContainer] Failed to upload attachment:",
+                error,
+              );
+              return null;
+            }
           }),
         );
 
         const uploadedCount = uploadResults.filter(Boolean).length;
+        if (files.length > 0 && uploadedCount === 0) {
+          // Every attachment failed: abort. Sending anyway would deliver a
+          // prompt whose files silently vanished — or, for a file-only
+          // message, the bare upload sentinel.
+          const failedNames = files
+            .map((f) => f.filename ?? "unnamed_file")
+            .join(", ");
+          // Just the failed names: the catch below shows this message as the
+          // description under the same errorTitle the prefix duplicated.
+          throw new Error(failedNames);
+        }
         if (uploadedCount > 0) {
+          const failedNames = files
+            .filter((_, index) => !uploadResults[index])
+            .map((f) => f.filename ?? "unnamed_file");
+          if (failedNames.length > 0) {
+            // Partial failure: say exactly which files did not make it; the
+            // send continues with the ones that did.
+            toast.error(t("chatUpload.errorTitle"), {
+              description: failedNames.join(", "),
+            });
+          }
           toast.success(t("chatUpload.successTitle"), {
             description: t("chatUpload.successDesc", { count: uploadedCount }),
           });
@@ -342,7 +432,7 @@ export function ChatWorkspaceContainer({
               ? error.message
               : t("chatUpload.fallbackError"),
         });
-        return files.map(() => null);
+        throw error;
       } finally {
         setIsUploadingFiles(false);
       }
@@ -399,19 +489,42 @@ export function ChatWorkspaceContainer({
       const targetSessionId = selectedSessionId;
       clearSessionError(targetSessionId);
 
-      const storedNames =
-        message.files.length > 0 && targetSessionId
-          ? await uploadFilesToSession(targetSessionId, message.files)
-          : [];
-      // `<attachment index="i"/>` marks where the i-th file sits in the text;
-      // the server needs its stored name to put the file's content there.
-      const text = nameAttachments(message.text, (index) => storedNames[index] ?? undefined);
+      try {
+        const storedNames =
+          message.files.length > 0 && targetSessionId
+            ? await uploadFilesToSession(targetSessionId, message.files)
+            : [];
+        // `<attachment index="i"/>` marks where the i-th file sits in the text;
+        // the server needs its stored name to put the file's content there.
+        const text = nameAttachments(
+          message.text,
+          (index) => storedNames[index] ?? undefined,
+        );
 
-      const messageText =
-        text.trim() ||
-        (message.files.length > 0 ? "KIMO_FILE_UPLOAD_WITHOUT_MESSAGE" : "");
+        const messageText =
+          text.trim() ||
+          (message.files.length > 0 ? KIMO_FILE_UPLOAD_WITHOUT_MESSAGE : "");
 
-      await sendMessage(messageText);
+        if (sessionIdRef.current !== targetSessionId) {
+          // The user switched sessions while the upload was in flight; sending
+          // now would deliver this prompt to the newly opened session's
+          // socket. Park it on the session it was written for instead.
+          useQueueStore.getState().enqueueFor(targetSessionId, messageText);
+          toast.info(t("queue.sessionSwitchedTitle"), {
+            description: t("queue.sessionSwitchedDesc"),
+          });
+          return;
+        }
+
+        await sendMessage(messageText);
+      } catch (error) {
+        const submitError =
+          error instanceof Error ? error : new Error(String(error));
+        setSessionErrors((current) => ({
+          ...current,
+          [targetSessionId]: submitError.message,
+        }));
+      }
     },
     [status, waitingOnBackground, isUploadingFiles, selectedSessionId, uploadFilesToSession, sendMessage, enqueue, t, clearSessionError],
   );

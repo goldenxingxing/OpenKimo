@@ -3,7 +3,7 @@ import type { ChatStatus } from "ai";
 import { useTranslation } from "react-i18next";
 import { PromptInputProvider } from "@ai-elements";
 import { toast } from "sonner";
-import { PanelLeftOpen, PanelLeftClose, LogOut, ShieldCheck } from "lucide-react";
+import { PanelLeftOpen, PanelLeftClose } from "lucide-react";
 import { cn } from "./lib/utils";
 import { ResizablePanel, ResizablePanelGroup } from "./components/ui/resizable";
 import { ChatWorkspaceContainer } from "./features/chat/chat-workspace-container";
@@ -21,8 +21,7 @@ import {
 } from "./hooks/useMemory";
 import type { MemoryEvent } from "./hooks/useMemory";
 import { useTheme } from "./hooks/use-theme";
-import { ThemeToggle } from "./components/ui/theme-toggle";
-import { LanguageToggle } from "./components/ui/language-toggle";
+import { UserFooter } from "./components/user-footer";
 import i18n from "./i18n";
 import type { SessionStatus } from "./lib/api/models";
 import type { PanelSize, PanelImperativeHandle } from "react-resizable-panels";
@@ -69,6 +68,20 @@ function App() {
   const { config: brandingConfig } = useBranding();
   const collapsedLogoSrc = brandingConfig?.logo ?? "/logo.png";
   const collapsedLogoUrl = brandingConfig?.logo_url ?? "https://www.kimo.com/code";
+
+  // Consume a ?token= deep-link credential during the first render, strictly
+  // before any effect can run: useAuth issues its initial getMe() from a
+  // mount effect, and the token must already be in localStorage by then.
+  // Relying on the getAuthHeader() URL fallback or on effect registration
+  // order would race that first /me. The lazy initializer runs once per
+  // mount and is idempotent (consumeAuthTokenFromUrl strips the param), so
+  // StrictMode's double render is harmless.
+  useState(() => {
+    const token = consumeAuthTokenFromUrl();
+    if (token) {
+      setAuthToken(token);
+    }
+  });
 
   // Auth state
   const { currentUser, isLoading: isAuthLoading, isAdmin, login, logout } = useAuth();
@@ -166,13 +179,6 @@ function App() {
   // along when the session is created.
   const [draftModel, setDraftModel] = useState<string | null>(null);
 
-  useEffect(() => {
-    const token = consumeAuthTokenFromUrl();
-    if (token) {
-      setAuthToken(token);
-    }
-  }, []);
-
   // Create session dialog state (lifted to App for unified access)
   const [showCreateDialog, setShowCreateDialog] = useState(false);
 
@@ -212,31 +218,105 @@ function App() {
     setIsMobileSidebarOpen(false);
   }, []);
 
+  // The mobile sidebar is a modal dialog: Escape closes it, initial focus
+  // lands inside the drawer, and Tab/Shift+Tab cycle within it. Plain DOM
+  // APIs keep this dependency-free; the DOM structure stays as-is.
+  const mobileSidebarDialogRef = useRef<HTMLDivElement | null>(null);
+  const mobileSidebarPanelRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!isMobileSidebarOpen) {
+      return;
+    }
+    const dialog = mobileSidebarDialogRef.current;
+    const panel = mobileSidebarPanelRef.current;
+    if (!(dialog && panel)) {
+      return;
+    }
+    const FOCUSABLE_SELECTOR =
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
+    const focusablesIn = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+    const restoreFocusTo =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const initialTargets = focusablesIn(panel);
+    (initialTargets[0] ?? panel).focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        handleCloseMobileSidebar();
+        return;
+      }
+      if (event.key !== "Tab") {
+        return;
+      }
+      const targets = focusablesIn(dialog);
+      if (targets.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = targets[0];
+      const last = targets[targets.length - 1];
+      const active = document.activeElement;
+      const focusIsOutside =
+        !((active instanceof HTMLElement) && dialog.contains(active));
+      if (event.shiftKey) {
+        if (focusIsOutside || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (focusIsOutside || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      restoreFocusTo?.focus();
+    };
+  }, [isMobileSidebarOpen, handleCloseMobileSidebar]);
+
   // Sidebar state
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isSidebarAnimating, setIsSidebarAnimating] = useState(false);
+  // Kept in a ref instead of an effect on isSidebarAnimating: a second
+  // collapse/expand inside the 250 ms window does not change the boolean,
+  // so an effect-based timer would not restart and would end the new
+  // animation early. Restarting the timer here gives each toggle the full
+  // animation window.
+  const sidebarAnimationTimerRef = useRef<number | null>(null);
+  const startSidebarAnimation = useCallback(() => {
+    if (sidebarAnimationTimerRef.current !== null) {
+      window.clearTimeout(sidebarAnimationTimerRef.current);
+    }
+    setIsSidebarAnimating(true);
+    sidebarAnimationTimerRef.current = window.setTimeout(() => {
+      sidebarAnimationTimerRef.current = null;
+      setIsSidebarAnimating(false);
+    }, SIDEBAR_ANIMATION_MS);
+  }, []);
   const handleCollapseSidebar = useCallback(() => {
-    setIsSidebarAnimating(true);
+    startSidebarAnimation();
     sidebarPanelRef.current?.collapse();
-  }, []);
+  }, [startSidebarAnimation]);
   const handleExpandSidebar = useCallback(() => {
-    setIsSidebarAnimating(true);
+    startSidebarAnimation();
     sidebarPanelRef.current?.expand();
-  }, []);
+  }, [startSidebarAnimation]);
   const handleSidebarResize = useCallback((panelSize: PanelSize) => {
     const collapsed = panelSize.inPixels <= SIDEBAR_COLLAPSED_SIZE + 1;
     setIsSidebarCollapsed((prev) => (prev === collapsed ? prev : collapsed));
   }, []);
 
   useEffect(() => {
-    if (!isSidebarAnimating) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setIsSidebarAnimating(false);
-    }, SIDEBAR_ANIMATION_MS);
-    return () => window.clearTimeout(timer);
-  }, [isSidebarAnimating]);
+    return () => {
+      if (sidebarAnimationTimerRef.current !== null) {
+        window.clearTimeout(sidebarAnimationTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const current = sidebarPanelRef.current;
@@ -329,7 +409,16 @@ function App() {
       return;
     }
 
-    if (searchQuery.trim() || hasMoreSessions) {
+    // Archived sessions load asynchronously and paginated just like the
+    // active list: while that list is still loading, or has unloaded pages,
+    // a missing id proves nothing — a valid archived deep link would be
+    // wiped. Mirror the hasMoreSessions guard for the archived list.
+    if (
+      searchQuery.trim() ||
+      hasMoreSessions ||
+      isLoadingArchived ||
+      hasMoreArchivedSessions
+    ) {
       return;
     }
 
@@ -346,14 +435,22 @@ function App() {
     selectedSessionId,
     selectSession,
     hasMoreSessions,
+    hasMoreArchivedSessions,
+    isLoadingArchived,
     searchQuery,
     isExternallyOpened,
   ]);
 
-  // Update URL when selected session changes
+  // Update URL when selected session changes. This effect needs its own
+  // first-run ref: the restore effect above runs first within the same mount
+  // commit and sets hasRestoredFromUrlRef before this effect's first run, so
+  // sharing that ref would let this effect fire with the still-empty
+  // selection and strip ?session= from the address bar on mount.
+  const hasSyncedUrlRef = useRef(false);
   useEffect(() => {
-    // Skip the initial render before URL restoration
-    if (!hasRestoredFromUrlRef.current) {
+    // Skip only this effect's own first run.
+    if (!hasSyncedUrlRef.current) {
+      hasSyncedUrlRef.current = true;
       return;
     }
     updateUrlWithSession(selectedSessionId || null);
@@ -492,13 +589,24 @@ function App() {
   const memoryEventHandler = useCallback(
     (event: MemoryEvent) => {
       const sessionId = event.session_id;
+      // Membership in the started-at ref marks an archive this client
+      // launched; Map.delete returns that membership atomically, outside any
+      // setState updater. Events from other tabs sharing the SSE bus, or
+      // late events arriving after the 90s timeout already resolved the
+      // session, must not raise toasts or overwrite the local error map.
+      const startedHere = archiveStartedAtRef.current.delete(sessionId);
+      if (event.type === "archive.completed") {
+        // Refetch summaries for every completion — another tab's archive
+        // should still surface in the sidebar dot.
+        refreshRecentSummaries();
+      }
+      if (!startedHere) return;
       setArchiveInFlight((prev) => {
         if (!prev.has(sessionId)) return prev;
         const next = new Set(prev);
         next.delete(sessionId);
         return next;
       });
-      archiveStartedAtRef.current.delete(sessionId);
       if (event.type === "archive.completed") {
         setArchiveErrors((prev) => {
           if (!prev.has(sessionId)) return prev;
@@ -506,7 +614,6 @@ function App() {
           next.delete(sessionId);
           return next;
         });
-        refreshRecentSummaries();
         toast.success(t("toasts:memory.savedTitle"));
       } else {
         const message = event.error || t("toasts:memory.fallbackError");
@@ -623,6 +730,13 @@ function App() {
   );
 
   const handleRecordSessionMemory = useCallback(async (sessionId: string) => {
+    // Membership in the started-at ref marks an archive this client launched
+    // and has not yet resolved. Re-entering for the same session would start
+    // a second archive job and overwrite the first job's timestamp, so the
+    // first completion event would be dropped as "not started here".
+    if (archiveStartedAtRef.current.has(sessionId)) {
+      return;
+    }
     setArchiveErrors((prev) => {
       if (!prev.has(sessionId)) return prev;
       const next = new Map(prev);
@@ -799,40 +913,15 @@ function App() {
                     searchQuery={searchQuery}
                     onSearchQueryChange={handleSearchQueryChange}
                   />
-                  <div className="mt-auto flex flex-col gap-1 pl-2 pb-2 pr-2">
-                    {/* User info row */}
-                    <div className="flex items-center gap-1 min-w-0 px-1 py-1 rounded-md">
-                      <span className="truncate text-xs text-muted-foreground flex-1 min-w-0" title={currentUser.username}>
-                        {currentUser.username}
-                      </span>
-                      {isAdmin && (
-                        <a
-                          href="/admin"
-                          title={t("common:user.adminPanel")}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground shrink-0"
-                        >
-                          <ShieldCheck className="size-3.5" />
-                        </a>
-                      )}
-                      {/* The local owner never logged in — signing out is meaningless. */}
-                      {currentUser?.auth_mode !== "local" && (
-                        <button
-                          type="button"
-                          title={t("common:user.signOut")}
-                          aria-label={t("common:user.signOut")}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground shrink-0"
-                          onClick={handleLogout}
-                        >
-                          <LogOut className="size-3.5" />
-                        </button>
-                      )}
-                    </div>
-                    {/* Theme toggle + language toggle + collapse */}
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <ThemeToggle />
-                        <LanguageToggle />
-                      </div>
+                  <UserFooter
+                    username={currentUser.username}
+                    isAdmin={isAdmin}
+                    showSignOut={currentUser.auth_mode !== "local"}
+                    onLogout={handleLogout}
+                    className="mt-auto flex flex-col gap-1 pl-2 pb-2 pr-2"
+                    userRowClassName="flex items-center gap-1 min-w-0 px-1 py-1 rounded-md"
+                    controlsRowClassName="flex items-center justify-between"
+                    trailingControl={
                       <button
                         type="button"
                         aria-label={t("common:sidebar.collapse")}
@@ -841,8 +930,8 @@ function App() {
                       >
                         <PanelLeftClose className="size-4" />
                       </button>
-                    </div>
-                  </div>
+                    }
+                  />
                 </div>
               </ResizablePanel>
 
@@ -873,14 +962,24 @@ function App() {
 
       {/* Mobile Sessions Sidebar */}
       {isMobileSidebarOpen ? (
-        <div className="fixed inset-0 z-50 flex lg:hidden" role="dialog" aria-modal="true">
+        <div
+          ref={mobileSidebarDialogRef}
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          tabIndex={-1}
+        >
           <button
             type="button"
             className="absolute inset-0 bg-black/40"
             aria-label={t("common:sidebar.close")}
             onClick={handleCloseMobileSidebar}
           />
-          <div className="relative flex h-full w-[min(86vw,360px)] flex-col border-r border-border bg-background pt-[var(--safe-top)] shadow-2xl">
+          <div
+            ref={mobileSidebarPanelRef}
+            tabIndex={-1}
+            className="relative flex h-full w-[min(86vw,360px)] flex-col border-r border-border bg-background pt-[var(--safe-top)] shadow-2xl"
+          >
             <div className="min-h-0 flex-1">
               <SessionsSidebar
                 onDeleteSession={handleDeleteSession}
@@ -913,38 +1012,16 @@ function App() {
                 onSearchQueryChange={handleSearchQueryChange}
               />
             </div>
-            <div className="flex flex-col gap-1 border-t px-3 py-2">
-              <div className="flex items-center gap-1 min-w-0">
-                <span className="truncate text-xs text-muted-foreground flex-1 min-w-0" title={currentUser.username}>
-                  {currentUser.username}
-                </span>
-                {isAdmin && (
-                  <a
-                    href="/admin"
-                    title={t("common:user.adminPanel")}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground shrink-0"
-                  >
-                    <ShieldCheck className="size-3.5" />
-                  </a>
-                )}
-                {/* The local owner never logged in — signing out is meaningless. */}
-                {currentUser?.auth_mode !== "local" && (
-                  <button
-                    type="button"
-                    title={t("common:user.signOut")}
-                    aria-label={t("common:user.signOut")}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground shrink-0"
-                    onClick={handleLogout}
-                  >
-                    <LogOut className="size-3.5" />
-                  </button>
-                )}
-              </div>
-              <div className="flex flex-col items-center gap-2">
-                <ThemeToggle />
-                <LanguageToggle />
-              </div>
-            </div>
+            <UserFooter
+              username={currentUser.username}
+              isAdmin={isAdmin}
+              showSignOut={currentUser.auth_mode !== "local"}
+              onLogout={handleLogout}
+              className="flex flex-col gap-1 border-t px-3 py-2"
+              userRowClassName="flex items-center gap-1 min-w-0"
+              controlsRowClassName="flex flex-col items-center"
+              togglesClassName="flex flex-col items-center gap-2"
+            />
           </div>
         </div>
       ) : null}

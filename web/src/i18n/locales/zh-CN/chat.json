@@ -137,7 +137,9 @@
     "directory": "目录",
     "fileLabel": "文件",
     "openDir": "打开目录 {{name}}",
-    "download": "下载 {{name}}"
+    "download": "下载 {{name}}",
+    "downloadFailed": "下载文件失败",
+    "downloadFailedWithStatus": "下载文件失败（HTTP {{status}}）"
   },
   "mentions": {
     "pendingUploads": "待上传",

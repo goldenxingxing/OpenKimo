@@ -50,7 +50,9 @@
     "stillProcessingTitle": "Still processing",
     "stillProcessingDesc": "File attachments cannot be queued. Please wait.",
     "queuedTitle": "Message queued",
-    "queuedDesc": "It will be sent when the current response finishes."
+    "queuedDesc": "It will be sent when the current response finishes.",
+    "sessionSwitchedTitle": "Session switched",
+    "sessionSwitchedDesc": "The message was queued to the original session."
   },
   "fork": {
     "successTitle": "Session forked successfully",

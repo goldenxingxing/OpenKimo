@@ -59,6 +59,40 @@ export function withActiveQueue(
   return { activeSessionId: state.activeSessionId, queues, queue };
 }
 
+/** Append to one session's queue, whichever session is currently active. */
+export function enqueueTo(
+  state: QueueState,
+  sessionId: string,
+  item: QueuedItem,
+): QueueState {
+  const queues = {
+    ...state.queues,
+    [sessionId]: [...queueFor(state.queues, sessionId), item],
+  };
+  return {
+    activeSessionId: state.activeSessionId,
+    queues,
+    queue: queueFor(queues, state.activeSessionId),
+  };
+}
+
+/** Prepend to one session's queue, e.g. a send that must wait its turn again. */
+export function requeueFrontTo(
+  state: QueueState,
+  sessionId: string,
+  item: QueuedItem,
+): QueueState {
+  const queues = {
+    ...state.queues,
+    [sessionId]: [item, ...queueFor(state.queues, sessionId)],
+  };
+  return {
+    activeSessionId: state.activeSessionId,
+    queues,
+    queue: queueFor(queues, state.activeSessionId),
+  };
+}
+
 /** Forget one session's queue entirely, e.g. once it is deleted. */
 export function forgetSession(state: QueueState, sessionId: string): QueueState {
   if (!(sessionId in state.queues)) {

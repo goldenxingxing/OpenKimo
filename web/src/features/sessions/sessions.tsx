@@ -2,9 +2,11 @@ import type React from "react";
 import {
   memo,
   useCallback,
+  useLayoutEffect,
   useMemo,
   useRef,
   type ReactElement,
+  type ReactNode,
   useEffect,
   useState,
   type MouseEvent,
@@ -67,6 +69,12 @@ import {
   CollapsibleContent,
 } from "@/components/ui/collapsible";
 import { hasPlatformModifier, isMacOS } from "@/hooks/utils";
+import {
+  SESSION_ACTION_CREATE,
+  SESSION_ACTION_CREATE_IN_DIR,
+  SESSION_ACTION_PARAM,
+  SESSION_WORK_DIR_PARAM,
+} from "@/lib/session-action-url";
 import { cn, } from "@/lib/utils";
 
 // Top-level regex constants for performance
@@ -183,6 +191,276 @@ function MemoryStatusDot({
   );
 }
 
+type SessionRowMobileAction = {
+  label: string;
+  icon: ReactNode;
+  onClick: () => void;
+};
+
+type SessionRowProps = {
+  session: SessionSummary;
+  /**
+   * grouped: timestamp stacked under the title; list: virtualized flat row;
+   * archived: subdued title, no editing. Multi-select applies to grouped and
+   * list alike; archived rows select only in the archived multi-select mode.
+   */
+  variant: "grouped" | "list" | "archived";
+  isActive: boolean;
+  isSelected: boolean;
+  showCheckbox: boolean;
+  isEditing: boolean;
+  editingTitle: string;
+  onEditingTitleChange: (value: string) => void;
+  onSaveEdit: () => void;
+  onCancelEdit: () => void;
+  normalizeTitle: (title: string) => string;
+  onSelect: () => void;
+  onToggleSelection: () => void;
+  onContextMenu: (event: MouseEvent<HTMLButtonElement>) => void;
+  mobileAction?: SessionRowMobileAction;
+  deleteLabel: string;
+  /** The grouped row predates the others and keeps its larger touch target. */
+  deleteSizeClassName: string;
+  onDelete: () => void;
+};
+
+/** Inline rename input; identical in the grouped and flat lists. */
+function SessionRenameInput({
+  value,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}): ReactElement {
+  return (
+    <input
+      autoFocus
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onBlur={onSave}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          onSave();
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      className="w-full text-sm font-medium text-foreground bg-background border border-input rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
+    />
+  );
+}
+
+/**
+ * Resolve the outer row container class per variant. Kept as explicit
+ * branches (no nested ternaries) so the per-variant differences stay
+ * scannable.
+ */
+function getSessionRowOuterClassName(
+  variant: SessionRowProps["variant"],
+  isSelected: boolean,
+  isActive: boolean,
+): string {
+  if (variant === "grouped") {
+    return cn(
+      "flex w-full items-center gap-2",
+      isSelected && "rounded-lg bg-primary/10 ring-1 ring-primary/30",
+    );
+  }
+  if (variant === "list") {
+    let stateClassName = "hover:bg-secondary/60";
+    if (isSelected) {
+      stateClassName = "bg-primary/10 ring-1 ring-primary/30";
+    } else if (isActive) {
+      stateClassName = ACTIVE_SESSION_ROW;
+    }
+    return cn(
+      "flex w-full items-center gap-2 transition-colors rounded-lg",
+      stateClassName,
+    );
+  }
+  return cn(
+    "flex w-full items-center gap-2 rounded-lg transition-colors",
+    isSelected && "bg-primary/10 ring-1 ring-primary/30",
+  );
+}
+
+/**
+ * One session row for the grouped list, the flat virtualized list, and the
+ * archived section. The three used to be near-copies that drifted apart (the
+ * mobile actions caught unhandled rejections in one place and not the
+ * others); the per-variant differences now live in the class names and flags
+ * computed here.
+ */
+function SessionRow({
+  session,
+  variant,
+  isActive,
+  isSelected,
+  showCheckbox,
+  isEditing,
+  editingTitle,
+  onEditingTitleChange,
+  onSaveEdit,
+  onCancelEdit,
+  normalizeTitle,
+  onSelect,
+  onToggleSelection,
+  onContextMenu,
+  mobileAction,
+  deleteLabel,
+  deleteSizeClassName,
+  onDelete,
+}: SessionRowProps): ReactElement {
+  const { t } = useTranslation("sessions");
+  const subdued = variant === "archived";
+  const outerClassName = getSessionRowOuterClassName(
+    variant,
+    isSelected,
+    isActive,
+  );
+  const buttonClassName = cn(
+    "flex-1 min-w-0 cursor-pointer text-left transition-colors",
+    variant === "grouped" ? "rounded-lg px-3 py-2" : "rounded-md px-2.5 py-1.5",
+    variant === "grouped" &&
+      (isActive ? ACTIVE_SESSION_ROW : "hover:bg-secondary/60"),
+    variant === "list" &&
+      !(showCheckbox || isActive) &&
+      "hover:bg-secondary/60",
+    variant === "archived" &&
+      !showCheckbox &&
+      (isActive ? ACTIVE_SESSION_ROW : "hover:bg-secondary/60"),
+  );
+  const title = normalizeTitle(session.title);
+  return (
+    <div className={outerClassName}>
+      {showCheckbox && (
+        <button
+          type="button"
+          aria-label={
+            isSelected
+              ? t("selection.deselect", { name: title })
+              : t("selection.select", { name: title })
+          }
+          aria-pressed={isSelected}
+          className="ml-2 shrink-0 cursor-pointer"
+          onClick={onToggleSelection}
+        >
+          {isSelected ? (
+            <CheckSquare className="size-4 text-primary" />
+          ) : (
+            <Square className="size-4 text-muted-foreground" />
+          )}
+        </button>
+      )}
+      <button
+        className={buttonClassName}
+        onClick={() => {
+          if (showCheckbox) {
+            onToggleSelection();
+          } else if (!isEditing) {
+            onSelect();
+          }
+        }}
+        onContextMenu={(event) => {
+          if (isEditing || showCheckbox) return;
+          onContextMenu(event);
+        }}
+        type="button"
+      >
+        {isEditing ? (
+          <SessionRenameInput
+            value={editingTitle}
+            onChange={onEditingTitleChange}
+            onSave={onSaveEdit}
+            onCancel={onCancelEdit}
+          />
+        ) : (
+          <div className="flex items-center gap-2">
+            {!subdued && session.needsAttention ? <AttentionDot /> : null}
+            <Tooltip delayDuration={500}>
+              <TooltipTrigger asChild>
+                <p
+                  className={cn(
+                    "text-sm text-foreground truncate flex-1",
+                    subdued
+                      ? "font-medium opacity-70"
+                      : session.needsAttention
+                        ? "font-semibold"
+                        : "font-medium",
+                  )}
+                >
+                  {title}
+                </p>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="max-w-md">
+                {title}
+              </TooltipContent>
+            </Tooltip>
+            {!subdued && (
+              <BackgroundStatusBadge
+                tasks={session.backgroundTasks ?? 0}
+                interrupted={session.backgroundInterrupted ?? 0}
+              />
+            )}
+            <MemoryStatusDot
+              state={session.archiveState ?? "gray"}
+              errorMessage={session.archiveError}
+            />
+            {variant !== "grouped" && (
+              <span className="text-[10px] text-muted-foreground shrink-0">
+                {session.updatedAt}
+              </span>
+            )}
+          </div>
+        )}
+        {variant === "grouped" && !isEditing && (
+          <span className="text-[10px] text-muted-foreground mt-1 block">
+            {session.updatedAt}
+          </span>
+        )}
+      </button>
+      {/* Mobile action buttons */}
+      {!showCheckbox && mobileAction && (
+        <button
+          type="button"
+          aria-label={mobileAction.label}
+          className="md:hidden inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent"
+          onClick={(event) => {
+            event.stopPropagation();
+            mobileAction.onClick();
+          }}
+        >
+          {mobileAction.icon}
+        </button>
+      )}
+      {!showCheckbox && (
+        <button
+          type="button"
+          aria-label={deleteLabel}
+          className={cn(
+            "md:hidden inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive",
+            deleteSizeClassName,
+          )}
+          onClick={(event) => {
+            event.stopPropagation();
+            onDelete();
+          }}
+        >
+          <Trash2 className="size-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 type ViewMode = "list" | "grouped";
 
 type SessionGroup = {
@@ -198,12 +476,17 @@ const ACTIVE_SESSION_ROW =
 
 const VIEW_MODE_KEY = "kimo-sessions-view-mode";
 
+// Path segment separator for both POSIX and Windows work dirs.
+const PATH_SEPARATOR_REGEX = /[\\/]+/;
+
 /**
  * Shorten a path to fit in limited space
  */
 function shortenPath(path: string, maxLen = 30): string {
   if (path.length <= maxLen) return path;
-  const parts = path.split("/").filter(Boolean);
+  // Windows work dirs use backslashes; splitting only on "/" left the whole
+  // path as one segment and returned it unshortened.
+  const parts = path.split(PATH_SEPARATOR_REGEX).filter(Boolean);
   if (parts.length <= 2) return path;
   return ".../" + parts.slice(-2).join("/");
 }
@@ -213,7 +496,7 @@ type SessionsSidebarProps = {
   archivedSessions?: SessionSummary[];
   selectedSessionId: string;
   onSelectSession: (id: string) => void;
-  onDeleteSession: (id: string) => void;
+  onDeleteSession: (id: string) => void | Promise<void>;
   onRenameSession?: (id: string, newTitle: string) => Promise<boolean>;
   onArchiveSession?: (id: string) => Promise<boolean>;
   onUnarchiveSession?: (id: string) => Promise<boolean>;
@@ -372,16 +655,39 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
   const [isMultiSelectArchived, setIsMultiSelectArchived] = useState(false); // true when selecting archived sessions
   const [isBulkOperating, setIsBulkOperating] = useState(false);
 
+  // Inbound sync (prop → local state). Guarded against the echo of our own
+  // debounced outbound emit below: the emit is trimmed, so the parent echoes
+  // back a *different* string than what is in the input, and applying it
+  // would delete characters typed after the debounce fired. Only a value we
+  // did not just emit is an external change worth resetting local state for.
+  const lastEmittedSearchRef = useRef<string | null>(null);
   useEffect(() => {
+    if (searchQuery === lastEmittedSearchRef.current) {
+      lastEmittedSearchRef.current = null;
+      return;
+    }
+    lastEmittedSearchRef.current = null;
     setSessionSearch(searchQuery);
   }, [searchQuery]);
 
-  // Load archived sessions when the section is expanded
+  // Load archived sessions when the section is expanded. The ref guard makes
+  // this fire only on the collapsed→expanded transition: a non-memoized
+  // callback from the parent would otherwise refire the effect on every
+  // render while the section stays open. A rejected refresh is reported like
+  // every other callback failure in this file instead of escaping as an
+  // unhandled rejection.
+  const hasLoadedArchivedRef = useRef(false);
   useEffect(() => {
-    if (isArchivedExpanded && onRefreshArchivedSessions) {
-      onRefreshArchivedSessions();
+    if (!isArchivedExpanded) {
+      hasLoadedArchivedRef.current = false;
+      return;
     }
-  }, [isArchivedExpanded, onRefreshArchivedSessions]);
+    if (hasLoadedArchivedRef.current || !onRefreshArchivedSessions) {
+      return;
+    }
+    hasLoadedArchivedRef.current = true;
+    Promise.resolve(onRefreshArchivedSessions()).catch(reportFailure);
+  }, [isArchivedExpanded, onRefreshArchivedSessions, reportFailure]);
 
   // Clear the selection after a bulk action, or when the person cancels.
   const exitMultiSelectMode = useCallback(() => {
@@ -398,17 +704,6 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
         next.add(sessionId);
       }
       return next;
-    });
-  }, []);
-
-  const toggleSelectAllSessions = useCallback((sessionList: SessionSummary[]) => {
-    setSelectedSessionIds((prev) => {
-      // If all are selected, deselect all
-      if (prev.size === sessionList.length && sessionList.every((s) => prev.has(s.id))) {
-        return new Set();
-      }
-      // Otherwise select all
-      return new Set(sessionList.map((s) => s.id));
     });
   }, []);
 
@@ -459,12 +754,24 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
     }
   }, [onBulkDeleteSessions, selectedSessionIds, exitMultiSelectMode, reportFailure]);
 
+  // The debounce timer must always invoke the latest parent callback, but
+  // must not restart when the callback identity changes: a parent that
+  // passes a fresh function every render (common during streaming) would
+  // otherwise starve the 300 ms timer forever. Keep the callback in a ref
+  // and depend only on the typed query.
+  const onSearchQueryChangeRef = useRef(onSearchQueryChange);
+  useEffect(() => {
+    onSearchQueryChangeRef.current = onSearchQueryChange;
+  }, [onSearchQueryChange]);
+
   useEffect(() => {
     const handle = window.setTimeout(() => {
-      onSearchQueryChange(sessionSearch.trim());
+      const emitted = sessionSearch.trim();
+      lastEmittedSearchRef.current = emitted;
+      onSearchQueryChangeRef.current(emitted);
     }, 300);
     return () => window.clearTimeout(handle);
-  }, [sessionSearch, onSearchQueryChange]);
+  }, [sessionSearch]);
 
   const handleViewModeChange = useCallback((mode: ViewMode) => {
     setViewMode(mode);
@@ -487,6 +794,20 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
         s.workDir?.toLowerCase().includes(search)
     );
   }, [sessions, sessionSearch]);
+
+  // Hoisted so the action-bar toggle, its icon and its aria-label all share
+  // one definition of "all selected". An empty list must never read as
+  // deselect-all: `size === length` is true when both are zero.
+  const selectionList = isMultiSelectArchived ? archivedSessions : filteredSessions;
+  const allSelected =
+    selectionList.length > 0 &&
+    selectedSessionIds.size === selectionList.length &&
+    selectionList.every((session) => selectedSessionIds.has(session.id));
+  const toggleSelectAllSessions = useCallback(() => {
+    setSelectedSessionIds(
+      allSelected ? new Set() : new Set(selectionList.map((s) => s.id)),
+    );
+  }, [allSelected, selectionList]);
 
   // Group sessions by workDir
   const sessionGroups = useMemo((): SessionGroup[] => {
@@ -550,19 +871,31 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
     event.preventDefault();
     event.stopPropagation();
 
-    const menuWidth = 200;
-    const menuHeight = 150;
+    // Conservative over-estimate for the first pass only: the layout effect
+    // below measures the rendered menu and re-clamps before paint, so this
+    // just needs to be big enough never to start off-screen. A fixed 150px
+    // undercuts the real menu (up to six ~28px items plus padding) and let
+    // the bottom items fall below the viewport.
+    const menuItemCount =
+      1 + // delete is always present
+      (onRenameSession && !isArchived ? 1 : 0) +
+      (onArchiveSession && !isArchived ? 1 : 0) +
+      (onUnarchiveSession && isArchived ? 1 : 0) +
+      (onRecordSessionMemory ? 1 : 0) +
+      (onBulkArchiveSessions || onBulkUnarchiveSessions || onBulkDeleteSessions ? 1 : 0);
+    const estimatedHeight = menuItemCount * 32 + 8;
+    const estimatedWidth = 220;
     const padding = 8;
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
 
     const proposedX =
-      event.clientX + menuWidth + padding > viewportWidth
-        ? viewportWidth - menuWidth - padding
+      event.clientX + estimatedWidth + padding > viewportWidth
+        ? viewportWidth - estimatedWidth - padding
         : event.clientX;
     const proposedY =
-      event.clientY + menuHeight + padding > viewportHeight
-        ? viewportHeight - menuHeight - padding
+      event.clientY + estimatedHeight + padding > viewportHeight
+        ? viewportHeight - estimatedHeight - padding
         : event.clientY;
 
     setContextMenu({
@@ -572,6 +905,33 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
     });
     setContextMenuIsArchived(isArchived);
   };
+
+  // Measure the rendered menu and clamp it to the viewport before paint.
+  // The open-time estimate above is deliberately conservative; this corrects
+  // it against the real size so long menus never overflow the bottom edge.
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      return;
+    }
+    const menu = contextMenuRef.current;
+    if (!menu) {
+      return;
+    }
+    const rect = menu.getBoundingClientRect();
+    const padding = 8;
+    const clampedX = Math.max(
+      padding,
+      Math.min(contextMenu.x, window.innerWidth - rect.width - padding),
+    );
+    const clampedY = Math.max(
+      padding,
+      Math.min(contextMenu.y, window.innerHeight - rect.height - padding),
+    );
+    if (clampedX !== contextMenu.x || clampedY !== contextMenu.y) {
+      setContextMenu({ ...contextMenu, x: clampedX, y: clampedY });
+    }
+  }, [contextMenu]);
 
   const handleMenuAction = async (action: "delete" | "rename" | "archive" | "unarchive" | "select-multiple" | "record-memory") => {
     if (!contextMenu) {
@@ -662,10 +1022,13 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
   );
 
   const handleConfirmDelete = () => {
-    if (deleteConfirm.sessionId) {
-      onDeleteSession(deleteConfirm.sessionId);
-    }
+    const { sessionId } = deleteConfirm;
     setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" });
+    if (sessionId) {
+      // The delete handler is async: without the catch a rejected promise
+      // escapes as an unhandled rejection and the person sees nothing.
+      Promise.resolve(onDeleteSession(sessionId)).catch(reportFailure);
+    }
   };
 
   const handleCancelDelete = () => {
@@ -689,14 +1052,24 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
     }
   };
 
-  const handleLoadMore = async () => {
+  // useCallback: this doubles as Virtuoso's Footer *component type* below,
+  // and a new function identity each render would remount the footer subtree
+  // (restarting the spinner) on every sidebar render.
+  const handleLoadMore = useCallback(async () => {
     if (!onLoadMoreSessions || isLoadingMore || !hasMoreSessions) {
       return;
     }
     await Promise.resolve(onLoadMoreSessions()).catch(reportFailure);
+  }, [onLoadMoreSessions, isLoadingMore, hasMoreSessions, reportFailure]);
+
+  const handleLoadMoreArchived = async () => {
+    if (!onLoadMoreArchivedSessions || isLoadingMoreArchived || !hasMoreArchivedSessions) {
+      return;
+    }
+    await Promise.resolve(onLoadMoreArchivedSessions()).catch(reportFailure);
   };
 
-  const renderLoadMore = () => {
+  const renderLoadMore = useCallback(() => {
     if (!(hasMoreSessions || isLoadingMore)) {
       return null;
     }
@@ -715,7 +1088,18 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
         )}
       </div>
     );
-  };
+  }, [hasMoreSessions, isLoadingMore, handleLoadMore, t]);
+
+  // Stable component identities for Virtuoso: a new Footer component type
+  // each render would force a remount of the footer subtree every render.
+  const virtuosoComponents = useMemo(
+    () => ({
+      Scroller: SessionsScroller,
+      List: SessionsList,
+      Footer: renderLoadMore,
+    }),
+    [renderLoadMore],
+  );
 
   const renderContextMenu = () => {
     if (!contextMenu) {
@@ -737,6 +1121,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
 
     const menu = (
       <div
+        ref={contextMenuRef}
         className="fixed z-120 min-w-40 rounded-md border border-border bg-popover p-1 text-sm shadow-md"
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
@@ -882,7 +1267,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                     onClick={(e) => {
                       if (hasPlatformModifier(e)) {
                         const url = new URL(window.location.origin + window.location.pathname);
-                        url.searchParams.set("action", "create");
+                        url.searchParams.set(SESSION_ACTION_PARAM, SESSION_ACTION_CREATE);
                         window.open(url.toString(), "_blank");
                       } else {
                         onOpenCreateDialog?.();
@@ -920,11 +1305,12 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                 <button
                   type="button"
                   className="text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
-                  onClick={() => toggleSelectAllSessions(isMultiSelectArchived ? archivedSessions : filteredSessions)}
+                  onClick={toggleSelectAllSessions}
                   disabled={isBulkOperating}
-                  aria-label={selectedSessionIds.size === (isMultiSelectArchived ? archivedSessions : filteredSessions).length ? t("bulk.deselectAll") : t("bulk.selectAll")}
+                  aria-label={allSelected ? t("bulk.deselectAll") : t("bulk.selectAll")}
+                  aria-pressed={allSelected}
                 >
-                  {selectedSessionIds.size === (isMultiSelectArchived ? archivedSessions : filteredSessions).length && selectedSessionIds.size > 0 ? (
+                  {allSelected ? (
                     <CheckSquare className="size-4" />
                   ) : (
                     <Square className="size-4" />
@@ -1099,8 +1485,8 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                                       e.stopPropagation();
                                       if (hasPlatformModifier(e)) {
                                         const url = new URL(window.location.origin + window.location.pathname);
-                                        url.searchParams.set("action", "create-in-dir");
-                                        url.searchParams.set("workDir", group.workDir);
+                                        url.searchParams.set(SESSION_ACTION_PARAM, SESSION_ACTION_CREATE_IN_DIR);
+                                        url.searchParams.set(SESSION_WORK_DIR_PARAM, group.workDir);
                                         window.open(url.toString(), "_blank");
                                       } else {
                                         onCreateSessionInDir(group.workDir);
@@ -1122,86 +1508,43 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                               {group.sessions.map((session) => {
                                 const isActive = session.id === selectedSessionId;
                                 const isEditing = editingSessionId === session.id;
+                                // Multi-select reaches the grouped view too:
+                                // without the checkbox the row cannot be added
+                                // to the selection the action bar operates on.
+                                const isSelected = isMultiSelectMode && !isMultiSelectArchived && selectedSessionIds.has(session.id);
+                                const showCheckbox = isMultiSelectMode && !isMultiSelectArchived;
                                 return (
                                   <li key={session.id}>
-                                    <div className="flex w-full items-center gap-2">
-                                      <button
-                                        className={`flex-1 min-w-0 cursor-pointer text-left rounded-lg px-3 py-2 transition-colors ${
-                                          isActive
-                                            ? ACTIVE_SESSION_ROW
-                                            : "hover:bg-secondary/60"
-                                        }`}
-                                        onClick={() => !isEditing && onSelectSession(session.id)}
-                                        onContextMenu={(event) =>
-                                          !isEditing && handleSessionContextMenu(event, session.id)
-                                        }
-                                        type="button"
-                                      >
-                                        {isEditing ? (
-                                          <input
-                                            autoFocus
-                                            value={editingTitle}
-                                            onChange={(e) => setEditingTitle(e.target.value)}
-                                            onBlur={handleSaveEdit}
-                                            onKeyDown={(e) => {
-                                              if (e.key === "Enter") {
-                                                e.preventDefault();
-                                                handleSaveEdit();
-                                              }
-                                              if (e.key === "Escape") {
-                                                e.preventDefault();
-                                                handleCancelEdit();
-                                              }
-                                            }}
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="w-full text-sm font-medium text-foreground bg-background border border-input rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
-                                          />
-                                        ) : (
-                                          <div className="flex items-center gap-2">
-                                            {session.needsAttention ? <AttentionDot /> : null}
-                                            <Tooltip delayDuration={500}>
-                                              <TooltipTrigger asChild>
-                                                <p
-                                                  className={cn(
-                                                    "text-sm text-foreground truncate flex-1",
-                                                    session.needsAttention ? "font-semibold" : "font-medium",
-                                                  )}
-                                                >
-                                                  {normalizeTitle(session.title)}
-                                                </p>
-                                              </TooltipTrigger>
-                                              <TooltipContent side="right" className="max-w-md">
-                                                {normalizeTitle(session.title)}
-                                              </TooltipContent>
-                                            </Tooltip>
-                                            <BackgroundStatusBadge
-                                              tasks={session.backgroundTasks ?? 0}
-                                              interrupted={session.backgroundInterrupted ?? 0}
-                                            />
-                                            <MemoryStatusDot
-                                              state={session.archiveState ?? "gray"}
-                                              errorMessage={session.archiveError}
-                                            />
-                                          </div>
-                                        )}
-                                        {!isEditing && (
-                                          <span className="text-[10px] text-muted-foreground mt-1 block">
-                                            {session.updatedAt}
-                                          </span>
-                                        )}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        aria-label={t("list.deleteSession")}
-                                        className="md:hidden inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          openDeleteConfirm(session);
-                                        }}
-                                      >
-                                        <Trash2 className="size-3.5" />
-                                      </button>
-                                    </div>
+                                    <SessionRow
+                                      session={session}
+                                      variant="grouped"
+                                      isActive={isActive}
+                                      isSelected={isSelected}
+                                      showCheckbox={showCheckbox}
+                                      isEditing={isEditing}
+                                      editingTitle={editingTitle}
+                                      onEditingTitleChange={setEditingTitle}
+                                      onSaveEdit={handleSaveEdit}
+                                      onCancelEdit={handleCancelEdit}
+                                      normalizeTitle={normalizeTitle}
+                                      onSelect={() => onSelectSession(session.id)}
+                                      onToggleSelection={() => toggleSessionSelection(session.id)}
+                                      onContextMenu={(event) => handleSessionContextMenu(event, session.id)}
+                                      mobileAction={
+                                        onArchiveSession
+                                          ? {
+                                              label: t("list.archiveSession"),
+                                              icon: <Archive className="size-3.5" />,
+                                              onClick: () => {
+                                                onArchiveSession(session.id).catch(reportFailure);
+                                              },
+                                            }
+                                          : undefined
+                                      }
+                                      deleteLabel={t("list.deleteSession")}
+                                      deleteSizeClassName="h-8 w-8"
+                                      onDelete={() => openDeleteConfirm(session)}
+                                    />
                                   </li>
                                 );
                               })}
@@ -1219,11 +1562,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                 data={filteredSessions}
                 className="h-full"
                 computeItemKey={(_index, session) => session.id}
-                components={{
-                  Scroller: SessionsScroller,
-                  List: SessionsList,
-                  Footer: renderLoadMore,
-                }}
+                components={virtuosoComponents}
                 endReached={() => {
                   if (hasMoreSessions) {
                     handleLoadMore();
@@ -1235,121 +1574,36 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                   const isSelected = isMultiSelectMode && !isMultiSelectArchived && selectedSessionIds.has(session.id);
                   const showCheckbox = isMultiSelectMode && !isMultiSelectArchived;
                   return (
-                    <div className={`flex w-full items-center gap-2  transition-colors rounded-lg ${
-                          isSelected
-                            ? "bg-primary/10 ring-1 ring-primary/30"
-                            : isActive
-                            ? ACTIVE_SESSION_ROW
-                            : "hover:bg-secondary/60"
-                        }`}>
-                      {showCheckbox && (
-                        <button
-                          type="button"
-                          className="ml-2 shrink-0 cursor-pointer"
-                          onClick={() => toggleSessionSelection(session.id)}
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="size-4 text-primary" />
-                          ) : (
-                            <Square className="size-4 text-muted-foreground" />
-                          )}
-                        </button>
-                      )}
-                      <button
-                        className={`flex-1 min-w-0 cursor-pointer text-left rounded-md px-2.5 py-1.5 transition-colors ${
-                          showCheckbox || isActive ? "" : "hover:bg-secondary/60"
-                        }`}
-                        onClick={() => {
-                          if (showCheckbox) {
-                            toggleSessionSelection(session.id);
-                          } else if (!isEditing) {
-                            onSelectSession(session.id);
-                          }
-                        }}
-                        onContextMenu={(event) =>
-                          !(isEditing || showCheckbox) && handleSessionContextMenu(event, session.id)
-                        }
-                        type="button"
-                      >
-                        {isEditing ? (
-                          <input
-                            autoFocus
-                            value={editingTitle}
-                            onChange={(e) => setEditingTitle(e.target.value)}
-                            onBlur={handleSaveEdit}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                handleSaveEdit();
-                              }
-                              if (e.key === "Escape") {
-                                e.preventDefault();
-                                handleCancelEdit();
-                              }
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                            className="w-full text-sm font-medium text-foreground bg-background border border-input rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
-                          />
-                        ) : (
-                          <div className="flex items-center gap-2">
-                            {session.needsAttention ? <AttentionDot /> : null}
-                            <Tooltip delayDuration={500}>
-                              <TooltipTrigger asChild>
-                                <p
-                                  className={cn(
-                                    "text-sm text-foreground truncate flex-1",
-                                    session.needsAttention ? "font-semibold" : "font-medium",
-                                  )}
-                                >
-                                  {normalizeTitle(session.title)}
-                                </p>
-                              </TooltipTrigger>
-                              <TooltipContent side="right" className="max-w-md">
-                                {normalizeTitle(session.title)}
-                              </TooltipContent>
-                            </Tooltip>
-                            <BackgroundStatusBadge
-                              tasks={session.backgroundTasks ?? 0}
-                              interrupted={session.backgroundInterrupted ?? 0}
-                            />
-                            <MemoryStatusDot
-                              state={session.archiveState ?? "gray"}
-                              errorMessage={session.archiveError}
-                            />
-                            <span className="text-[10px] text-muted-foreground shrink-0">
-                              {session.updatedAt}
-                            </span>
-                          </div>
-                        )}
-                      </button>
-                      {/* Mobile action buttons */}
-                      {!showCheckbox && onArchiveSession && (
-                        <button
-                          type="button"
-                          aria-label={t("list.archiveSession")}
-                          className="md:hidden inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onArchiveSession(session.id);
-                          }}
-                        >
-                          <Archive className="size-3.5" />
-                        </button>
-                      )}
-                      {!showCheckbox && (
-                        <button
-                          type="button"
-                          aria-label={t("list.deleteSession")}
-                          className="md:hidden inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            openDeleteConfirm(session);
-                          }}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      )}
-                    </div>
+                    <SessionRow
+                      session={session}
+                      variant="list"
+                      isActive={isActive}
+                      isSelected={isSelected}
+                      showCheckbox={showCheckbox}
+                      isEditing={isEditing}
+                      editingTitle={editingTitle}
+                      onEditingTitleChange={setEditingTitle}
+                      onSaveEdit={handleSaveEdit}
+                      onCancelEdit={handleCancelEdit}
+                      normalizeTitle={normalizeTitle}
+                      onSelect={() => onSelectSession(session.id)}
+                      onToggleSelection={() => toggleSessionSelection(session.id)}
+                      onContextMenu={(event) => handleSessionContextMenu(event, session.id)}
+                      mobileAction={
+                        onArchiveSession
+                          ? {
+                              label: t("list.archiveSession"),
+                              icon: <Archive className="size-3.5" />,
+                              onClick: () => {
+                                onArchiveSession(session.id).catch(reportFailure);
+                              },
+                            }
+                          : undefined
+                      }
+                      deleteLabel={t("list.deleteSession")}
+                      deleteSizeClassName="h-7 w-7"
+                      onDelete={() => openDeleteConfirm(session)}
+                    />
                   );
                 }}
               />
@@ -1398,90 +1652,36 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                             const showCheckbox = isMultiSelectMode && isMultiSelectArchived;
                             return (
                               <li key={session.id}>
-                                <div className={`flex w-full items-center gap-2 rounded-lg transition-colors ${
-                                  isSelected
-                                    ? "bg-primary/10 ring-1 ring-primary/30"
-                                    : ""
-                                }`}>
-                                  {showCheckbox && (
-                                    <button
-                                      type="button"
-                                      className="ml-2 shrink-0 cursor-pointer"
-                                      onClick={() => toggleSessionSelection(session.id)}
-                                    >
-                                      {isSelected ? (
-                                        <CheckSquare className="size-4 text-primary" />
-                                      ) : (
-                                        <Square className="size-4 text-muted-foreground" />
-                                      )}
-                                    </button>
-                                  )}
-                                  <button
-                                    className={`flex-1 min-w-0 cursor-pointer text-left rounded-md px-2.5 py-1.5 transition-colors ${
-                                      showCheckbox ? "" : (isActive
-                                        ? ACTIVE_SESSION_ROW
-                                        : "hover:bg-secondary/60")
-                                    }`}
-                                    onClick={() => {
-                                      if (showCheckbox) {
-                                        toggleSessionSelection(session.id);
-                                      } else {
-                                        onSelectSession(session.id);
-                                      }
-                                    }}
-                                    onContextMenu={(event) =>
-                                      !showCheckbox && handleSessionContextMenu(event, session.id, true)
-                                    }
-                                    type="button"
-                                  >
-                                    <div className="flex items-center gap-2">
-                                      <Tooltip delayDuration={500}>
-                                        <TooltipTrigger asChild>
-                                          <p className="text-sm font-medium text-foreground truncate flex-1 opacity-70">
-                                            {normalizeTitle(session.title)}
-                                          </p>
-                                        </TooltipTrigger>
-                                        <TooltipContent side="right" className="max-w-md">
-                                          {normalizeTitle(session.title)}
-                                        </TooltipContent>
-                                      </Tooltip>
-                                      <MemoryStatusDot
-                                        state={session.archiveState ?? "gray"}
-                                        errorMessage={session.archiveError}
-                                      />
-                                      <span className="text-[10px] text-muted-foreground shrink-0">
-                                        {session.updatedAt}
-                                      </span>
-                                    </div>
-                                  </button>
-                                  {/* Mobile action buttons for archived sessions */}
-                                  {!showCheckbox && onUnarchiveSession && (
-                                    <button
-                                      type="button"
-                                      aria-label={t("list.unarchiveSession")}
-                                      className="md:hidden inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        onUnarchiveSession(session.id);
-                                      }}
-                                    >
-                                      <ArchiveRestore className="size-3.5" />
-                                    </button>
-                                  )}
-                                  {!showCheckbox && (
-                                    <button
-                                      type="button"
-                                      aria-label={t("list.deleteSession")}
-                                      className="md:hidden inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        openDeleteConfirm(session);
-                                      }}
-                                    >
-                                      <Trash2 className="size-3.5" />
-                                    </button>
-                                  )}
-                                </div>
+                                <SessionRow
+                                  session={session}
+                                  variant="archived"
+                                  isActive={isActive}
+                                  isSelected={isSelected}
+                                  showCheckbox={showCheckbox}
+                                  isEditing={false}
+                                  editingTitle={editingTitle}
+                                  onEditingTitleChange={setEditingTitle}
+                                  onSaveEdit={handleSaveEdit}
+                                  onCancelEdit={handleCancelEdit}
+                                  normalizeTitle={normalizeTitle}
+                                  onSelect={() => onSelectSession(session.id)}
+                                  onToggleSelection={() => toggleSessionSelection(session.id)}
+                                  onContextMenu={(event) => handleSessionContextMenu(event, session.id, true)}
+                                  mobileAction={
+                                    onUnarchiveSession
+                                      ? {
+                                          label: t("list.unarchiveSession"),
+                                          icon: <ArchiveRestore className="size-3.5" />,
+                                          onClick: () => {
+                                            onUnarchiveSession(session.id).catch(reportFailure);
+                                          },
+                                        }
+                                      : undefined
+                                  }
+                                  deleteLabel={t("list.deleteSession")}
+                                  deleteSizeClassName="h-7 w-7"
+                                  onDelete={() => openDeleteConfirm(session)}
+                                />
                               </li>
                             );
                           })}
@@ -1495,7 +1695,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                               <button
                                 type="button"
                                 className="text-xs text-muted-foreground hover:text-foreground"
-                                onClick={() => onLoadMoreArchivedSessions?.()}
+                                onClick={handleLoadMoreArchived}
                               >
                                 {t("list.loadMore")}
                               </button>

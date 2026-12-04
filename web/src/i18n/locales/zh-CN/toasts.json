@@ -49,7 +49,9 @@
     "stillProcessingTitle": "正在处理中",
     "stillProcessingDesc": "附件无法排队，请稍候。",
     "queuedTitle": "消息已排队",
-    "queuedDesc": "将在当前回复完成后发送。"
+    "queuedDesc": "将在当前回复完成后发送。",
+    "sessionSwitchedTitle": "已切换会话",
+    "sessionSwitchedDesc": "消息已排入原会话的队列。"
   },
   "fork": {
     "successTitle": "会话已成功复刻",

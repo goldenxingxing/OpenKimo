@@ -93,6 +93,10 @@
     "other": "Other"
   },
   "unknownSession": "Unknown Session",
+  "selection": {
+    "select": "Select {{name}}",
+    "deselect": "Deselect {{name}}"
+  },
   "list": {
     "loadMore": "Load more",
     "closeSidebar": "Close sidebar",

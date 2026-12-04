@@ -13,6 +13,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "test:unit": "node --experimental-strip-types --test \"src/**/*.test.ts\"",
+    "test:components": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -77,17 +78,21 @@
   "devDependencies": {
     "@biomejs/biome": "^2.5.3",
     "@tailwindcss/vite": "^4.1.17",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/js-md5": "^0.8.0",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.1",
+    "jsdom": "^31.0.1",
     "rollup-plugin-visualizer": "6.0.3",
     "tailwindcss": "^4.1.17",
     "typescript": "~5.9.3",
     "ultracite": "^7.1.1",
     "vite": "^7.2.4",
-    "vite-plugin-node-polyfills": "0.24.0"
+    "vite-plugin-node-polyfills": "0.24.0",
+    "vitest": "^5.1.1"
   }
 }

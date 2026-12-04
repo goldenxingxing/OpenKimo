@@ -75,12 +75,25 @@ describe("decideFollowOutput", () => {
     );
   });
 
-  it("still follows a catch-up even if the reader scrolled up earlier", () => {
+  it("does not let a replay pull the reader down after they scrolled away", () => {
+    assert.equal(
+      decideFollowOutput(
+        state({
+          readerAway: true,
+          isReplayingHistory: true,
+          gapToBottom: FOLLOW_GAP_TOLERANCE,
+        }),
+      ),
+      false,
+    );
+  });
+
+  it("does not let catch-up pull the reader down after they scrolled away", () => {
     assert.equal(
       decideFollowOutput(
         state({ readerAway: true, isCatchingUp: true, gapToBottom: 500_000 }),
       ),
-      "auto",
+      false,
     );
   });
 });

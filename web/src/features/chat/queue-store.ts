@@ -3,8 +3,10 @@ import { create } from "zustand";
 import {
   type QueueState,
   type QueuedItem,
+  enqueueTo,
   forgetSession,
   initialQueueState,
+  requeueFrontTo,
   selectSession,
   withActiveQueue,
 } from "./queue-state";
@@ -17,6 +19,10 @@ type QueueStore = QueueState & {
   enqueue: (text: string) => void;
   /** Put a message back at the head of the queue, as when the server refused it. */
   requeueFront: (text: string) => void;
+  /** Append to a specific session's queue (the active session may have moved on). */
+  enqueueFor: (sessionId: string, text: string) => void;
+  /** Put a message back at the head of a specific session's queue. */
+  requeueFrontFor: (sessionId: string, text: string) => void;
   removeFromQueue: (id: string) => void;
   editQueueItem: (id: string, text: string) => void;
   moveQueueItemUp: (id: string) => void;
@@ -36,6 +42,10 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
     set((s) =>
       withActiveQueue(s, (queue) => [{ id: crypto.randomUUID(), text }, ...queue]),
     ),
+  enqueueFor: (sessionId, text) =>
+    set((s) => enqueueTo(s, sessionId, { id: crypto.randomUUID(), text })),
+  requeueFrontFor: (sessionId, text) =>
+    set((s) => requeueFrontTo(s, sessionId, { id: crypto.randomUUID(), text })),
   removeFromQueue: (id) =>
     set((s) => withActiveQueue(s, (queue) => queue.filter((q) => q.id !== id))),
   editQueueItem: (id, text) =>

@@ -162,6 +162,7 @@ import {
   decideOnClose,
   shouldReconnectOnReturn,
   shouldReportErrorEvent,
+  type CloseDecision,
 } from "./connection-policy";
 import { startsIncomingConversation } from "./conversation-reset";
 import {
@@ -178,7 +179,6 @@ import {
 import { reconcileApprovalRequestIds } from "@/lib/approval-snapshot";
 import { classifyQuestion } from "@/lib/question-snapshot";
 import { v4 as uuidV4 } from "uuid";
-import { setMessageOutputTime } from "./message-output-time";
 import { endThinking } from "./thinking-done";
 
 // Regex patterns moved to top level for performance
@@ -253,6 +253,57 @@ const isBrowserUrl = (url: string): boolean => {
   }
 };
 
+/** Exact basename used to correlate a model media URL with its output tag. */
+const mediaUrlFilename = (url: string): string | undefined => {
+  try {
+    const filename = new URL(url).pathname.split("/").pop();
+    return filename ? decodeURIComponent(filename) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Serving URL for a session upload. Always built from the shared API base —
+ * never a hardcoded relative path, so builds that serve the API from another
+ * origin keep working.
+ *
+ * The auth token is deliberately NOT placed in the query string: the server
+ * only honours `?token=` on /events, /activity and /files/ paths (see
+ * extract_token_from_request), so on /uploads/ it authenticated nothing while
+ * leaking the credential into access logs, browser history and Referer
+ * headers. Browser-rendered uploads authenticate via the session cookie in
+ * multi-user deployments; static-token deployments without a cookie already
+ * received 401 here with or without the parameter.
+ */
+const sessionUploadUrl = (
+  baseUrl: string | undefined,
+  sessionId: string,
+  filename: string,
+): string => {
+  const basePath = baseUrl ?? getApiBaseUrl();
+  return `${basePath}/api/sessions/${encodeURIComponent(
+    sessionId,
+  )}/uploads/${encodeURIComponent(filename)}`;
+};
+
+const WS_TOKEN_PROTOCOL = "kimo-token";
+const WS_AUTH_PROTOCOL_PREFIX = "kimo-auth.";
+
+/** Encode a static token for the WebSocket subprotocol auth exchange. */
+const encodeWebSocketAuthToken = (token: string): string => {
+  const bytes = new TextEncoder().encode(token);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return window
+    .btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+};
+
 export type SlashCommandDef = {
   name: string;
   description: string;
@@ -274,9 +325,12 @@ type UseSessionStreamOptions = {
   onSessionStatus?: (status: SessionStatus) => void;
   /**
    * A prompt the server refused because the session was still busy. Its text
-   * is handed back so it can wait its turn instead of being lost.
+   * is handed back so it can wait its turn instead of being lost. The second
+   * argument is the session the prompt was actually sent to (recorded at send
+   * time), so a refusal arriving during a session switch cannot be requeued
+   * into whichever session happens to be selected when it lands.
    */
-  onPromptRejected?: (text: string) => void;
+  onPromptRejected?: (text: string, sessionId: string | null) => void;
   /** Callback when first turn is complete (for auto-renaming) */
   onFirstTurnComplete?: () => void;
   /** Callback to broadcast wire events to the plugin system */
@@ -374,11 +428,112 @@ type PendingQuestionEntry = {
   submitted?: boolean;
 };
 
+type PendingMessage = {
+  text: string;
+  resolve: () => void;
+  reject: (reason: Error) => void;
+};
+
+type SettingRpcMethod = "set_yolo" | "set_plan_mode";
+type PendingSettingRpc = {
+  method: SettingRpcMethod;
+  previousValue: boolean;
+  sequence: number;
+};
+
 /**
  * Hook for connecting to a session's WebSocket stream
  */
 /** `INVALID_STATE` from the server: a prompt sent while a turn is running. */
 const SESSION_BUSY_ERROR_CODE = -32000;
+
+/**
+ * True only for a frame whose parsed JSON-RPC method is "ping". The server
+ * keepalive probe carries no conversation content, but substring-matching
+ * the raw frame would also swallow legitimate frames whose payloads quote
+ * the literal `"method":"ping"` (e.g. a tool result echoing JSON-RPC text).
+ */
+function isPingFrame(data: string): boolean {
+  // Cheap pre-filter so regular frames never pay for the extra JSON.parse:
+  // only the rare frame mentioning "ping" is inspected here.
+  if (!data.includes('"ping"')) {
+    return false;
+  }
+  try {
+    return (JSON.parse(data) as { method?: unknown }).method === "ping";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The message-state transition shared by the cancel paths: pending approvals
+ * are denied, pending questions marked responded, and still-running tool
+ * calls interrupted — consistent with the StepInterrupted handler. Keeping
+ * one copy prevents the variants from drifting apart.
+ */
+function applyCancelTransitions(messages: LiveMessage[]): LiveMessage[] {
+  return messages.map((msg) => {
+    if (
+      msg.variant === "tool" &&
+      msg.toolCall?.state === "approval-requested"
+    ) {
+      return {
+        ...msg,
+        isStreaming: false,
+        toolCall: {
+          ...msg.toolCall,
+          state: "output-denied",
+          approval: msg.toolCall.approval
+            ? {
+                ...msg.toolCall.approval,
+                submitted: true,
+                resolved: true,
+                approved: false,
+                response: "reject",
+              }
+            : undefined,
+        },
+      };
+    }
+    if (
+      msg.variant === "tool" &&
+      msg.toolCall?.state === "question-requested"
+    ) {
+      return {
+        ...msg,
+        isStreaming: false,
+        toolCall: {
+          ...msg.toolCall,
+          state: "question-responded",
+          question: msg.toolCall.question
+            ? {
+                ...msg.toolCall.question,
+                submitted: true,
+                resolved: true,
+              }
+            : undefined,
+        },
+      };
+    }
+    // Mark still-running tool calls as interrupted
+    if (
+      msg.variant === "tool" &&
+      (msg.toolCall?.state === "input-streaming" ||
+        msg.toolCall?.state === "input-available")
+    ) {
+      return {
+        ...msg,
+        isStreaming: false,
+        toolCall: {
+          ...msg.toolCall,
+          state: "output-denied",
+        },
+      };
+    }
+    return msg;
+  });
+}
 
 export function useSessionStream(
   options: UseSessionStreamOptions,
@@ -396,10 +551,19 @@ export function useSessionStream(
   } = options;
 
   const onPromptRejectedRef = useRef(onPromptRejected);
-  onPromptRejectedRef.current = onPromptRejected;
   // Prompts sent and not yet answered, by request id, so a refusal can give
-  // the text back.
-  const sentPromptsRef = useRef(new Map<string, string>());
+  // the text back. Each entry records the session it was sent to, so the
+  // refusal is bound to that session rather than to render-time selection.
+  const sentPromptsRef = useRef(
+    new Map<string, { text: string; sessionId: string | null }>(),
+  );
+  const pendingSettingRpcsRef = useRef(
+    new Map<string | number, PendingSettingRpc>(),
+  );
+  const settingRpcSequencesRef = useRef<Record<SettingRpcMethod, number>>({
+    set_yolo: 0,
+    set_plan_mode: 0,
+  });
 
   const [messages, setMessagesInternal] = useState<LiveMessage[]>([]);
   const [status, setStatus] = useState<ChatStatus>("ready");
@@ -414,6 +578,8 @@ export function useSessionStream(
   const [tokenUsage, setTokenUsage] = useState<TokenUsage | null>(null);
   const [planMode, setPlanMode] = useState(false);
   const [yolo, setYolo] = useState(false);
+  const planModeRef = useRef(false);
+  const yoloRef = useRef(false);
   const [currentStep, setCurrentStep] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -424,7 +590,6 @@ export function useSessionStream(
   // previous session, and the new conversation was taken to be the old one.
   const [historyLoadedFor, setHistoryLoadedFor] = useState<string | null>(null);
   const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
   const isHistoryLoaded = sessionId ? historyLoadedFor === sessionId : true;
   const [slashCommands, setSlashCommands] = useState<SlashCommandDef[]>([]);
 
@@ -455,19 +620,20 @@ export function useSessionStream(
   const connectRef = useRef<() => void>(() => undefined);
   const disconnectRef = useRef<() => void>(() => undefined);
   const reconnectRef = useRef<() => void>(() => undefined);
-  const resetStateRef = useRef<(preserveSlashCommands?: boolean) => void>(() => undefined);
+  const resetStateRef = useRef<(preserveSlashCommands?: boolean, resetReplayState?: boolean) => void>(() => undefined);
   const historyCompleteTimeoutRef = useRef<number | null>(null);
   const deliveryWindowRef = useRef<DeliveryWindow>(createDeliveryWindow());
   /** A connect owes the list a reset, paid when the replacement arrives. */
   const pendingConversationResetRef = useRef(false);
   const isReplayingRef = useRef(true); // Track if we're still replaying history
-  const pendingMessageRef = useRef<string | null>(null); // Message to send after connection
+  const pendingMessagesRef = useRef<PendingMessage[]>([]); // FIFO until the socket sends each message
   const awaitingIdleRef = useRef(false); // Track pending idle after cancel
   const awaitingFirstResponseRef = useRef(false); // Track if waiting for first event of a turn
   const lastStatusSeqRef = useRef<number | null>(null);
   const lastWsMessageTimeRef = useRef<number>(0); // Last time a WS message was received
   const watchdogIntervalRef = useRef<number | null>(null); // Stale connection watchdog
   const statusRef = useRef<ChatStatus>("ready"); // Synced copy of status for watchdog
+  const serverStateRef = useRef<string | null>(null); // Synced copy of sessionStatus?.state
 
   // First turn tracking for auto-rename (simplified: backend reads from wire.jsonl)
   const hasTurnStartedRef = useRef(false); // Whether at least one turn has started
@@ -480,8 +646,19 @@ export function useSessionStream(
 
   // Plugin bridge ref — avoids stale closure in WebSocket handler chain
   const pluginBridgeRef = useRef(onWireEventForPlugin);
-  pluginBridgeRef.current = onWireEventForPlugin;
   const usingCachedCommandsRef = useRef(false); // Track if using cached slash commands
+
+  // Latest committed props/state for the async WebSocket handler chain.
+  // Synced in a layout effect rather than during render, so a render React
+  // discards (concurrent rendering, StrictMode) can never leak uncommitted
+  // values into callbacks that run between render and commit.
+  useLayoutEffect(() => {
+    onPromptRejectedRef.current = onPromptRejected;
+    planModeRef.current = planMode;
+    yoloRef.current = yolo;
+    sessionIdRef.current = sessionId;
+    pluginBridgeRef.current = onWireEventForPlugin;
+  });
   const slashCommandsLenRef = useRef(0); // Track slashCommands length without state dependency
 
   // Current state accumulators
@@ -699,6 +876,75 @@ export function useSessionStream(
     setMessages((prev) => prev.filter((msg) => msg.id !== statusMessageId));
   }, [setMessages]);
 
+  /**
+   * Fatal stream failure cleanup, shared by the JSON-RPC error paths and the
+   * server-reported "error" session status so the sequences cannot drift.
+   * Callers holding an Error also surface it (setError/onError); the session
+   * status path reports through its own payload, passes no Error here, and
+   * adds interruptStaleToolCalls on top at its call site.
+   */
+  const failStream = useCallback(
+    (err?: Error) => {
+      if (err) {
+        setError(err);
+        onError?.(err);
+      }
+      setStatus("error");
+      clearStepRetryStatus();
+      setAwaitingFirstResponse(false);
+      awaitingIdleRef.current = false;
+      resolveStaleCompaction("Compaction failed.");
+      completeStreamingMessages();
+    },
+    [
+      onError,
+      clearStepRetryStatus,
+      setAwaitingFirstResponse,
+      resolveStaleCompaction,
+      completeStreamingMessages,
+    ],
+  );
+
+  /**
+   * Shared post-decideOnClose handling for every close-ish path (socket
+   * onclose, the session_status timeout, the streaming watchdog): consume the
+   * intentional-close flag, then either schedule a budgeted reconnect or hand
+   * the report to the caller. Attempt bookkeeping, timer dedupe and the
+   * reconnect itself live here exactly once so a fix cannot land in only one
+   * of the three copies.
+   */
+  const scheduleReconnectOrReport = useCallback(
+    (
+      closeCode: number,
+      handlers: {
+        onRetry: (decision: Extract<CloseDecision, { action: "retry" }>) => void;
+        onReport: (decision: Extract<CloseDecision, { action: "report" }>) => void;
+      },
+    ): CloseDecision => {
+      const decision = decideOnClose(
+        closeCode,
+        reconnectAttemptRef.current,
+        intentionalCloseRef.current,
+      );
+      intentionalCloseRef.current = false;
+      if (decision.action === "retry") {
+        reconnectAttemptRef.current = decision.attempt;
+        handlers.onRetry(decision);
+        if (reconnectTimeoutRef.current !== null) {
+          window.clearTimeout(reconnectTimeoutRef.current);
+        }
+        reconnectTimeoutRef.current = window.setTimeout(() => {
+          reconnectTimeoutRef.current = null;
+          reconnectRef.current();
+        }, decision.delayMs);
+      } else if (decision.action === "report") {
+        handlers.onReport(decision);
+      }
+      return decision;
+    },
+    [],
+  );
+
   const applySessionStatus = useCallback(
     (payload: SessionStatusPayload) => {
       const normalized = normalizeSessionStatus(payload);
@@ -708,6 +954,7 @@ export function useSessionStream(
       }
       lastStatusSeqRef.current = normalized.seq;
       setSessionStatus(normalized);
+      serverStateRef.current = normalized.state;
       onSessionStatus?.(normalized);
       isReplayingRef.current = false;
       setIsReplayingHistory(false);
@@ -725,12 +972,9 @@ export function useSessionStream(
           break;
         }
         case "error": {
-          setStatus("error");
-          clearStepRetryStatus();
-          setAwaitingFirstResponse(false);
-          awaitingIdleRef.current = false;
-          resolveStaleCompaction("Compaction failed.");
-          completeStreamingMessages();
+          failStream();
+          // The difference from the JSON-RPC error paths: the backend
+          // confirmed the turn died, so in-flight tool calls are interrupted.
           interruptStaleToolCalls({ interrupted: true });
           break;
         }
@@ -764,6 +1008,7 @@ export function useSessionStream(
       }
     },
     [
+      failStream,
       clearStepRetryStatus,
       completeStreamingMessages,
       resolveStaleCompaction,
@@ -818,12 +1063,7 @@ export function useSessionStream(
       if (!(sessionId && filename)) {
         return undefined;
       }
-      const basePath = baseUrl ?? getApiBaseUrl();
-      const token = getAuthToken();
-      const tokenParam = token ? `?token=${encodeURIComponent(token)}` : "";
-      return `${basePath}/api/sessions/${encodeURIComponent(
-        sessionId,
-      )}/uploads/${encodeURIComponent(filename)}${tokenParam}`;
+      return sessionUploadUrl(baseUrl, sessionId, filename);
     },
     [baseUrl, sessionId],
   );
@@ -917,8 +1157,31 @@ export function useSessionStream(
             continue;
           }
 
-          // New format: </image> closing tag - skip it
+          // New format: </image> closing tag - create attachment if no image_url follows.
+          // Symmetric with </video>: a metadata tag left pending here means no
+          // image_url part arrived between the tags, so the upload would
+          // otherwise vanish — or worse, leak into a later image/video part.
           if (text.trim() === "</image>") {
+            if (pendingFilename && pendingMediaType?.startsWith("image/")) {
+              const url = getSessionUploadUrl(pendingFilename);
+              if (url) {
+                attachments.push({
+                  type: "file",
+                  mediaType: pendingMediaType,
+                  filename: pendingFilename,
+                  url,
+                });
+              } else {
+                attachments.push({
+                  kind: "nopreview",
+                  filename: pendingFilename,
+                });
+              }
+              if (pendingInline) placeInText("image", pendingFilename);
+              pendingFilename = undefined;
+              pendingMediaType = undefined;
+              pendingInline = false;
+            }
             continue;
           }
 
@@ -1077,8 +1340,10 @@ export function useSessionStream(
             filename: pendingFilename,
             url: part.video_url.url,
           });
+          if (pendingInline) placeInText("file", pendingFilename);
           pendingFilename = undefined;
           pendingMediaType = undefined;
+          pendingInline = false;
         }
       }
 
@@ -1126,7 +1391,7 @@ export function useSessionStream(
             // the next occurrence pins the path with ids in hand.
             console.warn(
               "[SessionStream] duplicate render appended:",
-              `last=${last.id} incoming=${incoming.id} variant=${incoming.variant ?? "?"} content=${(incoming.content ?? incoming.thinking ?? "").slice(0, 120)}`,
+              `last=${last.id} incoming=${incoming.id} variant=${incoming.variant ?? "?"} contentLen=${(incoming.content ?? incoming.thinking ?? "").length}`,
             );
           }
           return [...prev, incoming];
@@ -1251,14 +1516,17 @@ export function useSessionStream(
     }
   }, [resetStepState, setMessages]);
 
-  // Reset all state
-  const resetState = useCallback((preserveSlashCommands = false) => {
+  // Reset all state. `resetReplayState` stays on for reconnect/session-switch
+  // (history is about to replay); turning it off keeps the loaded session's
+  // history flags so the pane does not fall back to the loading spinner.
+  const resetState = useCallback((preserveSlashCommands = false, resetReplayState = true) => {
     resetStepState();
     stepRetryStatusMessageIdRef.current = null;
     currentToolCallsRef.current?.clear();
     currentToolCallIdRef.current = null;
     pendingApprovalRequestsRef.current?.clear();
     pendingQuestionRequestsRef.current?.clear();
+    pendingSettingRpcsRef.current.clear();
     pendingClearRef.current = false;
     // Answers to them arrive on the old socket, if at all.
     sentPromptsRef.current.clear();
@@ -1270,10 +1538,13 @@ export function useSessionStream(
     mcpStatusRef.current = null;
     setError(null);
     setSessionStatus(null);
+    serverStateRef.current = null;
     lastStatusSeqRef.current = null;
-    isReplayingRef.current = true;
-    setIsReplayingHistory(true);
-    setHistoryLoadedFor(null);
+    if (resetReplayState) {
+      isReplayingRef.current = true;
+      setIsReplayingHistory(true);
+      setHistoryLoadedFor(null);
+    }
     setAwaitingFirstResponse(false);
     setWaitingOnBackground(false);
     // Reset first turn tracking
@@ -1295,6 +1566,23 @@ export function useSessionStream(
       usingCachedCommandsRef.current = true;
     }
   }, [resetStepState, setAwaitingFirstResponse]);
+
+  // Per-turn accumulators only — the light reset behind clearMessages. The
+  // session stays connected, so server-mirrored state (plan/YOLO toggles,
+  // context/token usage, session status), the pending RPC/interaction maps
+  // and sent prompts must survive: a late settings-RPC error still has to
+  // correlate instead of falling through to the generic error branch, a busy
+  // refusal still has to hand its prompt back, and the toggles must keep
+  // matching the server until the next StatusUpdate says otherwise.
+  const resetTurnAccumulators = useCallback(() => {
+    resetStepState();
+    stepRetryStatusMessageIdRef.current = null;
+    compactionMessageIdRef.current = null;
+    mcpLoadingMessageIdRef.current = null;
+    currentToolCallsRef.current?.clear();
+    currentToolCallIdRef.current = null;
+    setCurrentStep(0);
+  }, [resetStepState]);
 
   // Process a SubagentEvent: accumulate inner events into parent Agent tool's subagentSteps
   const processSubagentEvent = useCallback(
@@ -1759,15 +2047,24 @@ export function useSessionStream(
               });
             } else {
               setMessages((prev) =>
-                setMessageOutputTime(
-                  prev.map((msg) =>
-                    msg.id === textMessageIdRef.current
-                      ? { ...msg, content: currentTextRef.current }
-                      : msg,
-                  ),
-                  textMessageIdRef.current,
-                  eventTimestamp,
-                ),
+                // One pass per chunk: appending content and stamping the
+                // output time used to scan the whole list twice.
+                prev.map((msg) => {
+                  if (msg.id !== textMessageIdRef.current) {
+                    return msg;
+                  }
+                  const updated = { ...msg, content: currentTextRef.current };
+                  // Same guard as setMessageOutputTime: only assistant text
+                  // messages carry an output timestamp.
+                  if (
+                    eventTimestamp !== undefined &&
+                    updated.role === "assistant" &&
+                    (!updated.variant || updated.variant === "text")
+                  ) {
+                    return { ...updated, completedAt: eventTimestamp };
+                  }
+                  return updated;
+                }),
               );
             }
           }
@@ -1850,13 +2147,16 @@ export function useSessionStream(
                 setMessages((prev) =>
                   prev.map((msg) => {
                     if (msg.id !== messageId || !msg.toolCall) return msg;
-                    // Never downgrade a pending approval back to
-                    // "input-available" — a late/duplicate arguments part
-                    // would otherwise silently dismiss the approval dialog
-                    // while the backend is still waiting for an answer.
+                    // Never downgrade a pending interaction or terminal state
+                    // back to "input-available" — a late/duplicate arguments
+                    // part must not dismiss a question/approval or rewrite a
+                    // denied/interrupted result.
                     if (
-                      msg.toolCall.state === "approval-requested" &&
-                      !msg.toolCall.approval?.submitted
+                      (msg.toolCall.state === "approval-requested" &&
+                        !msg.toolCall.approval?.submitted) ||
+                      msg.toolCall.state === "question-requested" ||
+                      msg.toolCall.state === "output-denied" ||
+                      msg.toolCall.state === "output-interrupted"
                     ) {
                       return msg;
                     }
@@ -1910,18 +2210,29 @@ export function useSessionStream(
                 .map((p: Record<string, unknown>) => (p.text as string) ?? "")
                 .filter(Boolean)
                 .join("");
-              // Collect all API URLs from media tags in order
-              const apiUrls: string[] = [];
+              // Collect API URLs and their exact filenames from media tags.
+              const apiUrls: Array<{ filename: string; url: string }> = [];
               for (const match of textOutput.matchAll(MEDIA_TAG_PATH_REGEX)) {
                 const [, , sid, filename] = match;
-                apiUrls.push(`/api/sessions/${sid}/uploads/${encodeURIComponent(filename)}`);
+                apiUrls.push({
+                  filename,
+                  url: sessionUploadUrl(baseUrl, sid, filename),
+                });
               }
               if (apiUrls.length > 0) {
-                let apiIdx = 0;
+                const unusedApiUrls = [...apiUrls];
                 mediaParts = mediaParts.map((p) => {
                   if (isBrowserUrl(p.url)) return p;
-                  const url = apiUrls[apiIdx] ?? apiUrls[apiUrls.length - 1];
-                  apiIdx++;
+                  const filename = mediaUrlFilename(p.url);
+                  if (!filename) return p;
+                  const apiIdx = unusedApiUrls.findIndex(
+                    (candidate) => candidate.filename === filename,
+                  );
+                  // Missing names stay untouched and extra tags are ignored.
+                  // Consuming a match also makes duplicate filenames map in
+                  // tag order instead of reusing one URL for multiple parts.
+                  if (apiIdx < 0) return p;
+                  const [{ url }] = unusedApiUrls.splice(apiIdx, 1);
                   return { ...p, url };
                 });
               }
@@ -2032,7 +2343,7 @@ export function useSessionStream(
             pendingApprovalRequestsRef.current.delete(payload.id);
             break;
           }
-          if (existingPending?.submitted && tc?.messageId) {
+          if (existingPending?.submitted) {
             break;
           }
 
@@ -2101,6 +2412,7 @@ export function useSessionStream(
                 title: payload.action,
                 type: "tool-call" as ToolUIPart["type"],
                 state: "approval-requested",
+                toolCallId: payload.tool_call_id,
                 approval: approvalState,
                 display: approvalDisplay,
                 ...(isSubagentOrigin && {
@@ -2270,6 +2582,22 @@ export function useSessionStream(
           }
           const qPayload = (event as QuestionRequestEvent).payload;
           const qtc = currentToolCallsRef.current.get(qPayload.tool_call_id);
+
+          // Reconnect snapshots and compatibility pushes can duplicate a
+          // request that the user already answered, or arrive after its
+          // resolution (the tool result). Never make either state actionable
+          // again (mirrors the ApprovalRequest guard above; dismissed
+          // questions are already handled by classifyQuestion below).
+          if (qtc?.result !== undefined) {
+            pendingQuestionRequestsRef.current.delete(qPayload.id);
+            break;
+          }
+          const existingPendingQuestion =
+            pendingQuestionRequestsRef.current.get(qPayload.id);
+          if (existingPendingQuestion?.submitted) {
+            break;
+          }
+
           const wasDismissed = dismissedQuestionsRef.current.has(qPayload.id);
           const questionKind = classifyQuestion({
             isReplay,
@@ -2313,6 +2641,7 @@ export function useSessionStream(
                 title: "AskUserQuestion",
                 type: "tool-call" as ToolUIPart["type"],
                 state: questionKind.state,
+                toolCallId: qPayload.tool_call_id,
                 question: questionState,
               },
             };
@@ -2487,7 +2816,12 @@ export function useSessionStream(
           pendingQuestionRequestsRef.current.clear();
 
           setMessages((prev) =>
-            prev.map((msg) => {
+            // The cancel transitions (pending approvals denied, pending
+            // questions responded, running tools interrupted) are shared with
+            // cancel/session-error handling; an interrupt additionally
+            // finishes every streaming message and marks subagents as no
+            // longer running.
+            applyCancelTransitions(prev).map((msg) => {
               let updated = msg;
               if (msg.isStreaming) {
                 updated = { ...updated, isStreaming: false };
@@ -2499,64 +2833,6 @@ export function useSessionStream(
                   toolCall: {
                     ...updated.toolCall!,
                     subagentRunning: false,
-                  },
-                };
-              }
-              // Update pending approval tool states to denied
-              if (
-                msg.variant === "tool" &&
-                msg.toolCall?.state === "approval-requested"
-              ) {
-                return {
-                  ...updated,
-                  toolCall: {
-                    ...msg.toolCall,
-                    ...updated.toolCall,
-                    state: "output-denied",
-                    approval: msg.toolCall.approval
-                      ? {
-                          ...msg.toolCall.approval,
-                          submitted: true,
-                          resolved: true,
-                          approved: false,
-                          response: "reject",
-                        }
-                      : undefined,
-                  },
-                };
-              }
-              // Update pending question tool states to responded
-              if (
-                msg.variant === "tool" &&
-                msg.toolCall?.state === "question-requested"
-              ) {
-                return {
-                  ...updated,
-                  toolCall: {
-                    ...msg.toolCall,
-                    ...updated.toolCall,
-                    state: "question-responded",
-                    question: msg.toolCall.question
-                      ? {
-                          ...msg.toolCall.question,
-                          submitted: true,
-                          resolved: true,
-                        }
-                      : undefined,
-                  },
-                };
-              }
-              // Mark still-running tool calls as interrupted
-              if (
-                msg.variant === "tool" &&
-                (updated.toolCall?.state === "input-streaming" ||
-                  updated.toolCall?.state === "input-available")
-              ) {
-                return {
-                  ...updated,
-                  toolCall: {
-                    ...updated.toolCall,
-                    state: "output-denied",
                   },
                 };
               }
@@ -2657,7 +2933,9 @@ export function useSessionStream(
               role: "assistant",
               variant: "status",
               content: "Connecting to MCP servers…",
-              isStreaming: true,
+              // Static during replay: if the session died between Begin and
+              // End, nothing would ever clear a live spinner here.
+              isStreaming: !isReplay,
             },
           ]);
           break;
@@ -2726,6 +3004,7 @@ export function useSessionStream(
       setAwaitingFirstResponse,
       processSubagentEvent,
       sessionId,
+      baseUrl,
       completeStreamingMessages,
       interruptStaleToolCalls,
     ],
@@ -2759,17 +3038,19 @@ export function useSessionStream(
   const handleMessage = useCallback(
     (data: string) => {
       try {
-        if (deliveryWindowRef.current.checkAndAdd(data)) {
+        const isDuplicateFrame = deliveryWindowRef.current.checkAndAdd(data);
+        const message: WireMessage = JSON.parse(data);
+        if (isDuplicateFrame) {
           // Diagnostics for the "reply rendered twice until the page is
           // revisited" bug: the identical raw frame reached the client
-          // twice. Log only — merging must stay untouched until the path
-          // that double-delivers is pinned.
+          // twice. Log ids and size only — the frame itself carries full
+          // prompt/reply content. Merging must stay untouched until the
+          // path that double-delivers is pinned.
           console.warn(
             "[SessionStream] exact duplicate frame delivered:",
-            data.slice(0, 200),
+            `id=${String(message.id ?? message.method ?? "?")} bytes=${data.length}`,
           );
         }
-        const message: WireMessage = JSON.parse(data);
 
         if (
           pendingConversationResetRef.current &&
@@ -2787,9 +3068,9 @@ export function useSessionStream(
           setMessages([]);
         }
 
-        const promptText =
+        const sentPrompt =
           typeof message.id === "string" ? sentPromptsRef.current.get(message.id) : undefined;
-        if (promptText !== undefined && (message.error || message.result)) {
+        if (sentPrompt !== undefined && (message.error || message.result)) {
           sentPromptsRef.current.delete(message.id as string);
           if (message.error?.code === SESSION_BUSY_ERROR_CODE) {
             // Refused, not failed: the session is still on an earlier turn,
@@ -2798,9 +3079,61 @@ export function useSessionStream(
             // then gone from the queue and from the conversation alike.
             console.log("[SessionStream] Prompt refused while busy; handing it back");
             setAwaitingFirstResponse(false);
-            onPromptRejectedRef.current?.(promptText);
+            // Bound to the session the prompt was sent to, not to whatever
+            // session the UI has selected by the time the refusal lands.
+            onPromptRejectedRef.current?.(sentPrompt.text, sentPrompt.sessionId);
+            // Unstick the UI only when the server is genuinely not busy (the
+            // race where a background wait ended between the client's snapshot
+            // and the prompt's arrival). If the server really is busy, leave
+            // status alone: applySessionStatus flips it to "ready" when the
+            // turn ends, which re-arms the queue flush (queueArmedRef).
+            const st = serverStateRef.current;
+            if (st === "idle" || st === "stopped" || st === null) {
+              setStatus("ready");
+            }
             return;
           }
+        }
+
+        // Optimistic setting changes are reconciled by their own RPC id. Only
+        // the newest request for a setting may roll back or apply a result, so
+        // a late response to an older toggle cannot undo a newer one.
+        const pendingSetting =
+          message.id !== undefined
+            ? pendingSettingRpcsRef.current.get(message.id)
+            : undefined;
+        if (pendingSetting && (message.error || message.result)) {
+          pendingSettingRpcsRef.current.delete(message.id!);
+          const isLatest =
+            pendingSetting.sequence ===
+            settingRpcSequencesRef.current[pendingSetting.method];
+          if (isLatest && message.error) {
+            if (pendingSetting.method === "set_yolo") {
+              yoloRef.current = pendingSetting.previousValue;
+              setYolo(pendingSetting.previousValue);
+            } else {
+              planModeRef.current = pendingSetting.previousValue;
+              setPlanMode(pendingSetting.previousValue);
+            }
+          } else if (isLatest && message.result) {
+            const authoritativeValue =
+              pendingSetting.method === "set_yolo"
+                ? message.result.yolo
+                : message.result.plan_mode;
+            if (typeof authoritativeValue === "boolean") {
+              if (pendingSetting.method === "set_yolo") {
+                yoloRef.current = authoritativeValue;
+                setYolo(authoritativeValue);
+              } else {
+                planModeRef.current = authoritativeValue;
+                setPlanMode(authoritativeValue);
+              }
+            }
+          }
+          // A settings RPC response — error, result, or stale — is fully
+          // handled above. Falling through would turn a toggle's rejection
+          // into a fatal stream error and kill the turn UI.
+          return;
         }
 
         // Check for JSON-RPC error response
@@ -2812,6 +3145,16 @@ export function useSessionStream(
             if (initializeRetryCountRef.current > MAX_INITIALIZE_RETRIES) {
               initializeIdRef.current = null;
               initializeRetryCountRef.current = 0;
+              // Retries exhausted: surface the failure instead of leaving the
+              // UI parked in submitted/streaming forever. reconnect() (or the
+              // next session_status) clears this and recovers the stream.
+              console.error(
+                "[SessionStream] Initialize failed after retries",
+              );
+              const err = new Error(
+                "Session initialization failed after multiple retries",
+              );
+              failStream(err);
               return;
             }
 
@@ -2836,16 +3179,7 @@ export function useSessionStream(
 
           // Other errors remain fatal
           console.error("[SessionStream] Received error:", message.error);
-          const err = new Error(message.error.message || "Unknown error");
-          setError(err);
-          onError?.(err);
-          setStatus("error");
-          clearStepRetryStatus();
-          setAwaitingFirstResponse(false);
-          awaitingIdleRef.current = false;
-          resolveStaleCompaction("Compaction failed.");
-          // Mark all streaming/subagent messages as complete
-          completeStreamingMessages();
+          failStream(new Error(message.error.message || "Unknown error"));
           return;
         }
 
@@ -2920,37 +3254,28 @@ export function useSessionStream(
           }
           historyCompleteTimeoutRef.current = window.setTimeout(() => {
             if (wsRef.current !== currentWs) return;
-            const decision = decideOnClose(
-              1006,
-              reconnectAttemptRef.current,
-              intentionalCloseRef.current,
-            );
-            intentionalCloseRef.current = false;
-            if (decision.action === "retry") {
-              reconnectAttemptRef.current = decision.attempt;
-              console.warn(
-                `[SessionStream] session_status timeout after history_complete, ` +
-                  `reconnecting (attempt ${decision.attempt} in ${decision.delayMs}ms)...`,
-              );
-              if (reconnectTimeoutRef.current !== null) {
-                window.clearTimeout(reconnectTimeoutRef.current);
-              }
-              reconnectTimeoutRef.current = window.setTimeout(() => {
-                reconnectTimeoutRef.current = null;
-                reconnectRef.current();
-              }, decision.delayMs);
-            } else if (decision.action === "report") {
-              setError(
-                new Error(
-                  "Lost connection to the session and could not reconnect",
-                ),
-              );
-              // Same rationale as the streaming watchdog: hand the socket to
-              // the onclose handler so status is corrected and recovery stays
-              // possible. A socket that never got session_status is not
-              // trustworthy.
-              currentWs?.close();
-            }
+            scheduleReconnectOrReport(1006, {
+              onRetry: (decision) => {
+                console.warn(
+                  `[SessionStream] session_status timeout after history_complete, ` +
+                    `reconnecting (attempt ${decision.attempt} in ${decision.delayMs}ms)...`,
+                );
+              },
+              onReport: () => {
+                setError(
+                  new Error(
+                    "Lost connection to the session and could not reconnect",
+                  ),
+                );
+                // Same rationale as the streaming watchdog: hand the socket to
+                // the onclose handler so status is corrected and recovery stays
+                // possible. A socket that never got session_status is not
+                // trustworthy. The private-use code routes onclose to "report"
+                // (the budget is spent) so status lands on "error", not the
+                // "ready" a normal 1005 close would produce.
+                currentWs?.close(4000);
+              },
+            });
           }, 15000);
           return;
         }
@@ -3129,16 +3454,17 @@ export function useSessionStream(
       } catch (err) {
         console.warn(
           "[SessionStream] Failed to parse WebSocket message:",
-          data,
+          `bytes=${data.length}`,
           err,
         );
       }
     },
     [
       processEvent,
-      onError,
       setAwaitingFirstResponse,
       applySessionStatus,
+      failStream,
+      scheduleReconnectOrReport,
       completeStreamingMessages,
       resolveStaleCompaction,
       sendInitialize,
@@ -3147,49 +3473,70 @@ export function useSessionStream(
     ],
   );
 
-  // Build WebSocket URL
+  // Build WebSocket URL. The static auth token is not placed in the query
+  // string: URLs leak into access logs, browser history and Referer headers.
+  // Browser WebSockets cannot set Authorization, so connect() offers the token
+  // in a Sec-WebSocket-Protocol exchange instead.
   const getWebSocketUrl = useCallback(
     (sid: string): string => {
-      const token = getAuthToken();
       if (baseUrl) {
         // Convert HTTP URL to WebSocket URL
         const url = baseUrl.replace(HTTP_TO_WS_REGEX, "ws");
-        const wsUrl = `${url}/api/sessions/${sid}/stream`;
-        return token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+        return `${url}/api/sessions/${sid}/stream`;
       }
 
       // Use current host
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const host = window.location.host;
-      const wsUrl = `${protocol}//${host}/api/sessions/${sid}/stream`;
-      return token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+      return `${protocol}//${host}/api/sessions/${sid}/stream`;
     },
     [baseUrl],
   );
 
-  // Helper to send pending message
+  const rejectPendingMessages = useCallback((error: Error) => {
+    const pending = pendingMessagesRef.current.splice(0);
+    for (const entry of pending) {
+      entry.reject(error);
+    }
+  }, []);
+
+  // Flush every message queued while connecting, in submission order. A queued
+  // promise settles only when its own WebSocket send succeeds or fails; callers
+  // (including the chat queue's catch/requeue path) therefore see real delivery.
   const sendPendingMessage = useCallback(
     (ws: WebSocket) => {
-      const pendingMessage = pendingMessageRef.current;
-      if (pendingMessage) {
-        pendingMessageRef.current = null;
+      let sentAny = false;
+      while (pendingMessagesRef.current.length > 0) {
+        const pending = pendingMessagesRef.current.shift()!;
         const id = uuidV4();
         const message: WireMessage = {
           jsonrpc: "2.0",
           method: "prompt",
           id,
           params: {
-            user_input: pendingMessage,
+            user_input: pending.text,
           },
         };
-        sentPromptsRef.current.set(id, pendingMessage);
-        ws.send(JSON.stringify(message));
-        setAwaitingFirstResponse(true);
+        sentPromptsRef.current.set(id, {
+          text: pending.text,
+          sessionId: sessionIdRef.current,
+        });
+        try {
+          ws.send(JSON.stringify(message));
+          sentAny = true;
+          pending.resolve();
+          console.log(
+            "[SessionStream] Sent pending message after connect:",
+            `id=${id} chars=${pending.text.length}`,
+          );
+        } catch (err) {
+          sentPromptsRef.current.delete(id);
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+      setAwaitingFirstResponse(sentAny);
+      if (sentAny) {
         setStatus("streaming");
-        console.log(
-          "[SessionStream] Sent pending message after connect:",
-          pendingMessage,
-        );
       }
     },
     [setAwaitingFirstResponse],
@@ -3247,6 +3594,12 @@ export function useSessionStream(
       const nextState = isApproved ? "input-available" : "output-denied";
       const nextStreaming = isApproved;
 
+      // After a reconnect the retained pending entry may be the only link
+      // from this request to its message (currentToolCallsRef was reset);
+      // falling back to pending.messageId keeps the dialog answerable
+      // instead of hanging in "approval-requested" forever.
+      const approvalMessageId = tc?.messageId ?? pending.messageId;
+
       if (tc) {
         const existingApproval = tc.approval ?? {
           id: requestId,
@@ -3269,8 +3622,8 @@ export function useSessionStream(
 
         tc.approval = updatedApproval;
 
-        if (tc.messageId) {
-          updateMessageById(tc.messageId, (message) => {
+        if (approvalMessageId) {
+          updateMessageById(approvalMessageId, (message) => {
             if (!message.toolCall) {
               return message;
             }
@@ -3289,6 +3642,42 @@ export function useSessionStream(
             };
           });
         }
+      } else if (approvalMessageId) {
+        updateMessageById(approvalMessageId, (message) => {
+          if (!message.toolCall) {
+            return message;
+          }
+          const existingApproval = message.toolCall.approval ?? {
+            id: requestId,
+            action: "",
+            description: "",
+            sender: "",
+            toolCallId: pending.toolCallId,
+          };
+          const updatedApproval = {
+            ...existingApproval,
+            approved: isApproved,
+            reason: isApproved
+              ? existingApproval.reason
+              : (rejectionReason ?? existingApproval.reason),
+            submitted: true,
+            resolved: isApproved ? existingApproval.resolved : true,
+            response,
+          };
+
+          return {
+            ...message,
+            isStreaming: nextStreaming,
+            toolCall: {
+              ...message.toolCall,
+              state: nextState,
+              approval: updatedApproval,
+              errorText: isApproved
+                ? message.toolCall.errorText
+                : (rejectionReason ?? message.toolCall.errorText),
+            },
+          };
+        });
       }
     },
     [updateMessageById],
@@ -3330,8 +3719,11 @@ export function useSessionStream(
 
       const tc = currentToolCallsRef.current.get(pending.toolCallId);
 
-      if (tc?.messageId) {
-        updateMessageById(tc.messageId, (message) => {
+      // Same reconnect fallback as respondToApproval: the pending entry's
+      // messageId still identifies the dialog when the tool state is gone.
+      const questionMessageId = tc?.messageId ?? pending.messageId;
+      if (questionMessageId) {
+        updateMessageById(questionMessageId, (message) => {
           if (!message.toolCall) {
             return message;
           }
@@ -3396,6 +3788,13 @@ export function useSessionStream(
   const connect = useCallback((preserveSessionState = false) => {
     if (!sessionId) return;
 
+    // A reconnect timer armed by a previous socket must not fire into (and
+    // tear down) the connection we are about to make.
+    if (reconnectTimeoutRef.current !== null) {
+      window.clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+
     initializeRetryCountRef.current = 0; // Reset retry count for new connection
 
     // Close existing connection
@@ -3432,7 +3831,7 @@ export function useSessionStream(
     pendingConversationResetRef.current = true;
     deliveryWindowRef.current.clear();
     setStatus("submitted");
-    setAwaitingFirstResponse(Boolean(pendingMessageRef.current));
+    setAwaitingFirstResponse(pendingMessagesRef.current.length > 0);
 
     const wsUrl = getWebSocketUrl(sessionId);
 
@@ -3443,7 +3842,14 @@ export function useSessionStream(
       // socket read as intentional: no reconnect, and the page showed the
       // turn as over, which sent the queue into a busy session.
       intentionalCloseRef.current = false;
-      const ws = new WebSocket(wsUrl);
+      const authToken = getAuthToken();
+      const protocols = authToken
+        ? [
+            WS_TOKEN_PROTOCOL,
+            `${WS_AUTH_PROTOCOL_PREFIX}${encodeWebSocketAuthToken(authToken)}`,
+          ]
+        : undefined;
+      const ws = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
       // Mark this socket as the "current attempt" immediately.
       // If the user switches sessions before `onopen`, `disconnect()` will clear `wsRef.current`,
       // and any late callbacks from this `ws` will be ignored by the identity guard.
@@ -3503,37 +3909,27 @@ export function useSessionStream(
             // past MAX_RECONNECT_ATTEMPTS. The 15s history_complete timeout
             // and this watchdog both used to call reconnectRef.current()
             // directly, which bypassed the attempt counter entirely.
-            const decision = decideOnClose(
-              1006,
-              reconnectAttemptRef.current,
-              intentionalCloseRef.current,
-            );
-            intentionalCloseRef.current = false;
-            if (decision.action === "retry") {
-              reconnectAttemptRef.current = decision.attempt;
-              console.warn(
-                `[SessionStream] Watchdog: no messages for ${Math.round(elapsed / 1000)}s while ${statusRef.current}, ` +
-                  `reconnecting (attempt ${decision.attempt} in ${decision.delayMs}ms)...`,
-              );
-              if (reconnectTimeoutRef.current !== null) {
-                window.clearTimeout(reconnectTimeoutRef.current);
-              }
-              reconnectTimeoutRef.current = window.setTimeout(() => {
-                reconnectTimeoutRef.current = null;
-                reconnectRef.current();
-              }, decision.delayMs);
-            } else if (decision.action === "report") {
-              setError(
-                new Error(
-                  "Lost connection to the session and could not reconnect",
-                ),
-              );
-              // Closing the socket lets the onclose handler run its cleanup:
-              // status is corrected to non-busy, the watchdog stops, and a
-              // later network-up event is allowed to reconnect. Without this
-              // the UI stayed "streaming" forever on a dead socket.
-              wsRef.current?.close();
-            }
+            scheduleReconnectOrReport(1006, {
+              onRetry: (decision) => {
+                console.warn(
+                  `[SessionStream] Watchdog: no messages for ${Math.round(elapsed / 1000)}s while ${statusRef.current}, ` +
+                    `reconnecting (attempt ${decision.attempt} in ${decision.delayMs}ms)...`,
+                );
+              },
+              onReport: () => {
+                setError(
+                  new Error(
+                    "Lost connection to the session and could not reconnect",
+                  ),
+                );
+                // Closing with a private-use code routes the onclose handler
+                // to "report" (the attempt budget is already spent), which
+                // marks the status "error". A bare close() is code 1005 — a
+                // normal close — and would downgrade the status to "ready"
+                // right after the failure was reported.
+                wsRef.current?.close(4000);
+              },
+            });
           }
         }, 10_000);
         watchdogIntervalRef.current = watchdogIntervalId;
@@ -3554,10 +3950,8 @@ export function useSessionStream(
         // Server keepalive probe: counts as connection liveness for the
         // watchdog but carries no conversation content. Skipping it here
         // keeps it out of the duplicate-delivery window and message log.
-        if (
-          typeof event.data === "string" &&
-          event.data.includes('"method":"ping"')
-        ) {
+        // Decided on the parsed method field, not a raw substring match.
+        if (typeof event.data === "string" && isPingFrame(event.data)) {
           return;
         }
         handleMessage(event.data);
@@ -3580,7 +3974,9 @@ export function useSessionStream(
         setAwaitingFirstResponse(false);
         clearStepRetryStatus();
         awaitingIdleRef.current = false;
-        pendingMessageRef.current = null; // Clear pending message on error
+        // Reject unsent prompts so the chat queue's catch/requeue path can
+        // recover every one. Busy refusals still use onPromptRejected above.
+        rejectPendingMessages(new Error("WebSocket connection error"));
       };
 
       ws.onclose = (event) => {
@@ -3603,7 +3999,9 @@ export function useSessionStream(
         console.log("[SessionStream] Disconnected:", event.code, event.reason);
         setIsConnected(false);
         wsRef.current = null;
-        pendingMessageRef.current = null; // Clear pending message on close
+        rejectPendingMessages(
+          new Error("WebSocket closed before the message was sent"),
+        );
         awaitingIdleRef.current = false;
         setAwaitingFirstResponse(false);
         setSessionStatus(null);
@@ -3613,54 +4011,52 @@ export function useSessionStream(
           watchdogIntervalRef.current = null;
         }
 
-        const decision = decideOnClose(
-          event.code,
-          reconnectAttemptRef.current,
-          intentionalCloseRef.current,
-        );
-        intentionalCloseRef.current = false;
-        if (decision.action === "retry") {
-          reconnectAttemptRef.current = decision.attempt;
-          console.log(
-            `[SessionStream] Reconnecting in ${decision.delayMs}ms ` +
-              `(attempt ${decision.attempt})`,
-          );
-          if (reconnectTimeoutRef.current !== null) {
-            window.clearTimeout(reconnectTimeoutRef.current);
-          }
-          reconnectTimeoutRef.current = window.setTimeout(() => {
-            reconnectTimeoutRef.current = null;
-            reconnectRef.current();
-          }, decision.delayMs);
-        } else if (decision.action === "report") {
-          const REASONS: Record<string, string> = {
-            sessionNotFound: "Session not found",
-            tooManySessions: "Too many concurrent sessions",
-            // Say what the server said. "Lost connection" reads as a network
-            // problem and sends people to the wrong place.
-            unauthorized: "Signed out — sign in again to continue",
-            forbidden: "The server refused this connection (origin or network policy)",
-          };
-          if (decision.reason === "unauthorized") {
-            // The socket is the first thing to notice an expired session, and
-            // reconnecting cannot fix it. Hand it to the auth layer so the
-            // login page comes up instead of a dead workspace.
-            notifySessionExpired();
-          }
-          const err = new Error(
-            REASONS[decision.reason] ??
-              "Lost connection to the session and could not reconnect",
-          );
-          setError(err);
-          onError?.(err);
-        }
+        const decision = scheduleReconnectOrReport(event.code, {
+          onRetry: (retry) => {
+            console.log(
+              `[SessionStream] Reconnecting in ${retry.delayMs}ms ` +
+                `(attempt ${retry.attempt})`,
+            );
+          },
+          onReport: (report) => {
+            const REASONS: Record<string, string> = {
+              sessionNotFound: "Session not found",
+              tooManySessions: "Too many concurrent sessions",
+              // Say what the server said. "Lost connection" reads as a network
+              // problem and sends people to the wrong place.
+              unauthorized: "Signed out — sign in again to continue",
+              forbidden: "The server refused this connection (origin or network policy)",
+            };
+            if (report.reason === "unauthorized") {
+              // The socket is the first thing to notice an expired session, and
+              // reconnecting cannot fix it. Hand it to the auth layer so the
+              // login page comes up instead of a dead workspace.
+              notifySessionExpired();
+            }
+            const err = new Error(
+              REASONS[report.reason] ??
+                "Lost connection to the session and could not reconnect",
+            );
+            setError(err);
+            onError?.(err);
+          },
+        });
 
         // Mark all streaming/subagent messages as complete
         clearStepRetryStatus();
         completeStreamingMessages();
         // A drop about to be retried says nothing about the turn: reading it
-        // as "ready" let the queue send into a session still busy.
-        setStatus(decision.action === "retry" ? "submitted" : "ready");
+        // as "ready" let the queue send into a session still busy. A fatal
+        // report is an error state, matching the other failure paths
+        // (failStream, the connect catch); "ready" contradicted the error
+        // the report just surfaced.
+        setStatus(
+          decision.action === "retry"
+            ? "submitted"
+            : decision.action === "report"
+              ? "error"
+              : "ready",
+        );
       };
     } catch (err) {
       console.error("[SessionStream] Failed to connect:", err);
@@ -3672,7 +4068,7 @@ export function useSessionStream(
       setAwaitingFirstResponse(false);
       setStatus("error");
       clearStepRetryStatus();
-      pendingMessageRef.current = null; // Clear pending message on error
+      rejectPendingMessages(connectionError);
     }
   }, [
     sessionId,
@@ -3682,10 +4078,12 @@ export function useSessionStream(
     onError,
     sendInitialize,
     sendPendingMessage,
+    rejectPendingMessages,
     setAwaitingFirstResponse,
     completeStreamingMessages,
     clearStepRetryStatus,
     interruptStaleToolCalls,
+    scheduleReconnectOrReport,
   ]);
 
   // Send cancel message to server
@@ -3710,11 +4108,14 @@ export function useSessionStream(
 
     awaitingIdleRef.current = false;
     setAwaitingFirstResponse(false);
-    pendingMessageRef.current = null;
+    rejectPendingMessages(
+      new Error("Disconnected before the message was sent"),
+    );
     clearStepRetryStatus();
     setIsConnected(false);
     setStatus("ready");
     setSessionStatus(null);
+    serverStateRef.current = null;
     lastStatusSeqRef.current = null;
     pendingApprovalRequestsRef.current.clear();
     pendingQuestionRequestsRef.current.clear();
@@ -3731,6 +4132,7 @@ export function useSessionStream(
   }, [
     clearStepRetryStatus,
     completeStreamingMessages,
+    rejectPendingMessages,
     setAwaitingFirstResponse,
     setMessages,
   ]);
@@ -3743,72 +4145,11 @@ export function useSessionStream(
         "[SessionStream] Cancel requested before stream is ready, disconnecting instead",
       );
       awaitingIdleRef.current = false;
-      pendingMessageRef.current = null;
+      rejectPendingMessages(new Error("Message cancelled before it was sent"));
       // Clear pending approval/question requests and update message states
       pendingApprovalRequestsRef.current.clear();
       pendingQuestionRequestsRef.current.clear();
-      setMessages((prev) =>
-        prev.map((msg) => {
-          if (
-            msg.variant === "tool" &&
-            msg.toolCall?.state === "approval-requested"
-          ) {
-            return {
-              ...msg,
-              isStreaming: false,
-              toolCall: {
-                ...msg.toolCall,
-                state: "output-denied",
-                approval: msg.toolCall.approval
-                  ? {
-                      ...msg.toolCall.approval,
-                      submitted: true,
-                      resolved: true,
-                      approved: false,
-                      response: "reject",
-                    }
-                  : undefined,
-              },
-            };
-          }
-          if (
-            msg.variant === "tool" &&
-            msg.toolCall?.state === "question-requested"
-          ) {
-            return {
-              ...msg,
-              isStreaming: false,
-              toolCall: {
-                ...msg.toolCall,
-                state: "question-responded",
-                question: msg.toolCall.question
-                  ? {
-                      ...msg.toolCall.question,
-                      submitted: true,
-                      resolved: true,
-                    }
-                  : undefined,
-              },
-            };
-          }
-          // Mark still-running tool calls as interrupted
-          if (
-            msg.variant === "tool" &&
-            (msg.toolCall?.state === "input-streaming" ||
-              msg.toolCall?.state === "input-available")
-          ) {
-            return {
-              ...msg,
-              isStreaming: false,
-              toolCall: {
-                ...msg.toolCall,
-                state: "output-denied",
-              },
-            };
-          }
-          return msg;
-        }),
-      );
+      setMessages((prev) => applyCancelTransitions(prev));
       disconnect();
       return;
     }
@@ -3818,68 +4159,7 @@ export function useSessionStream(
     pendingQuestionRequestsRef.current.clear();
 
     // Always update messages (consistent with StepInterrupted handler)
-    setMessages((prev) =>
-      prev.map((msg) => {
-        if (
-          msg.variant === "tool" &&
-          msg.toolCall?.state === "approval-requested"
-        ) {
-          return {
-            ...msg,
-            isStreaming: false,
-            toolCall: {
-              ...msg.toolCall,
-              state: "output-denied",
-              approval: msg.toolCall.approval
-                ? {
-                    ...msg.toolCall.approval,
-                    submitted: true,
-                    resolved: true,
-                    approved: false,
-                    response: "reject",
-                  }
-                : undefined,
-            },
-          };
-        }
-        if (
-          msg.variant === "tool" &&
-          msg.toolCall?.state === "question-requested"
-        ) {
-          return {
-            ...msg,
-            isStreaming: false,
-            toolCall: {
-              ...msg.toolCall,
-              state: "question-responded",
-              question: msg.toolCall.question
-                ? {
-                    ...msg.toolCall.question,
-                    submitted: true,
-                    resolved: true,
-                  }
-                : undefined,
-            },
-          };
-        }
-        // Mark still-running tool calls as interrupted
-        if (
-          msg.variant === "tool" &&
-          (msg.toolCall?.state === "input-streaming" ||
-            msg.toolCall?.state === "input-available")
-        ) {
-          return {
-            ...msg,
-            isStreaming: false,
-            toolCall: {
-              ...msg.toolCall,
-              state: "output-denied",
-            },
-          };
-        }
-        return msg;
-      }),
-    );
+    setMessages((prev) => applyCancelTransitions(prev));
 
     const cancelMessage: JsonRpcRequest = {
       jsonrpc: "2.0",
@@ -3899,7 +4179,13 @@ export function useSessionStream(
     } catch (err) {
       console.error("[SessionStream] Failed to send cancel request:", err);
     }
-  }, [status, disconnect, setAwaitingFirstResponse, setMessages]);
+  }, [
+    status,
+    disconnect,
+    rejectPendingMessages,
+    setAwaitingFirstResponse,
+    setMessages,
+  ]);
 
   // Reconnect
   const reconnect = useCallback(() => {
@@ -3972,33 +4258,41 @@ export function useSessionStream(
     };
   }, [sessionId]);
 
-  // Keep refs in sync so useLayoutEffect can use stable references
-  connectRef.current = connect;
-  disconnectRef.current = disconnect;
-  reconnectRef.current = reconnect;
-  resetStateRef.current = resetState;
-  statusRef.current = status;
+  // Keep refs in sync so layout effects and socket callbacks can use stable
+  // references. Synced in a layout effect rather than during render — the
+  // same invariant as the committed-props sync above — so a render React
+  // discards can never leak uncommitted callbacks or status into them.
+  useLayoutEffect(() => {
+    connectRef.current = connect;
+    disconnectRef.current = disconnect;
+    reconnectRef.current = reconnect;
+    resetStateRef.current = resetState;
+    statusRef.current = status;
+  });
 
   // Send message to session (auto-connects if not connected)
   const sendMessage = useCallback(
     async (text: string) => {
       if (!text.trim()) return;
-
-      const trimmedText = text.trim();
-      setAwaitingFirstResponse(true);
-
-      // If not connected, store the message and connect
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        if (!sessionId) {
-          throw new Error("No session selected");
-        }
-
-        pendingMessageRef.current = trimmedText;
-        connect();
-        return;
+      if (!sessionId) {
+        throw new Error("No session selected");
       }
 
-      // Send as JSON-RPC prompt message
+      const trimmedText = text.trim();
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return new Promise<void>((resolve, reject) => {
+          pendingMessagesRef.current.push({ text: trimmedText, resolve, reject });
+          setAwaitingFirstResponse(true);
+          // A second send during CONNECTING joins the same FIFO; it must not
+          // replace either the first prompt or the in-flight connection.
+          if (ws?.readyState !== WebSocket.CONNECTING) {
+            connect();
+          }
+        });
+      }
+
+      setAwaitingFirstResponse(true);
       const id = uuidV4();
       const message: WireMessage = {
         jsonrpc: "2.0",
@@ -4009,8 +4303,17 @@ export function useSessionStream(
         },
       };
 
-      sentPromptsRef.current.set(id, trimmedText);
-      wsRef.current.send(JSON.stringify(message));
+      sentPromptsRef.current.set(id, {
+        text: trimmedText,
+        sessionId: sessionIdRef.current,
+      });
+      try {
+        ws.send(JSON.stringify(message));
+      } catch (err) {
+        sentPromptsRef.current.delete(id);
+        setAwaitingFirstResponse(false);
+        throw err;
+      }
       awaitingIdleRef.current = false;
       setStatus("streaming");
     },
@@ -4020,44 +4323,82 @@ export function useSessionStream(
   // Clear messages
   const clearMessages = useCallback(() => {
     setMessages([]);
-    resetStateRef.current(true);
-  }, [setMessages]);
+    // Only the visible list and the per-turn accumulators go. The session is
+    // still connected with its history already loaded, so the replay/history
+    // flags stay (no spinner), and so do the server-mirrored toggles and the
+    // pending RPC/interaction maps — see resetTurnAccumulators.
+    resetTurnAccumulators();
+  }, [setMessages, resetTurnAccumulators]);
 
   // Set YOLO via silent RPC (no context message). The server echoes a
   // StatusUpdate, so the switch follows /yolo typed anywhere else too.
   const sendSetYolo = useCallback((enabled: boolean) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    // Flip the switch immediately and let the echo reconcile. Waiting for
-    // the worker's StatusUpdate made the toggle feel dead: mid-turn the echo
-    // queues behind the turn's streaming output, and on a slower machine
-    // that is seconds. The RPC result and any later StatusUpdate carry the
-    // authoritative state, so a rejected change corrects itself.
+    const previousValue = yoloRef.current;
+    const id = uuidV4();
+    const sequence = ++settingRpcSequencesRef.current.set_yolo;
+    pendingSettingRpcsRef.current.set(id, {
+      method: "set_yolo",
+      previousValue,
+      sequence,
+    });
+    yoloRef.current = enabled;
     setYolo(enabled);
     const message: JsonRpcRequest = {
       jsonrpc: "2.0",
       method: "set_yolo",
-      id: uuidV4(),
+      id,
       params: { enabled },
     };
-    wsRef.current.send(JSON.stringify(message));
+    try {
+      ws.send(JSON.stringify(message));
+    } catch (err) {
+      pendingSettingRpcsRef.current.delete(id);
+      yoloRef.current = previousValue;
+      setYolo(previousValue);
+      // Declared void and called fire-and-forget, so a synchronous rethrow
+      // would escape as an unhandled exception. The rollback above already
+      // restored the toggle; surface the failure through the error channel
+      // instead.
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error("[SessionStream] Failed to send set_yolo:", error);
+      setError(error);
+    }
   }, []);
 
   // Set plan mode via silent RPC (no context message)
   const sendSetPlanMode = useCallback((enabled: boolean) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    // Same optimistic flip as YOLO: the echo and the RPC result reconcile.
+    const previousValue = planModeRef.current;
+    const id = uuidV4();
+    const sequence = ++settingRpcSequencesRef.current.set_plan_mode;
+    pendingSettingRpcsRef.current.set(id, {
+      method: "set_plan_mode",
+      previousValue,
+      sequence,
+    });
+    planModeRef.current = enabled;
     setPlanMode(enabled);
     const message: JsonRpcRequest = {
       jsonrpc: "2.0",
       method: "set_plan_mode",
-      id: uuidV4(),
+      id,
       params: { enabled },
     };
-    wsRef.current.send(JSON.stringify(message));
+    try {
+      ws.send(JSON.stringify(message));
+    } catch (err) {
+      pendingSettingRpcsRef.current.delete(id);
+      planModeRef.current = previousValue;
+      setPlanMode(previousValue);
+      throw err;
+    }
   }, []);
 
   // Auto-connect when sessionId changes
@@ -4119,12 +4460,27 @@ export function useSessionStream(
     () => () => {
       if (reconnectTimeoutRef.current !== null) {
         window.clearTimeout(reconnectTimeoutRef.current);
+        reconnectTimeoutRef.current = null;
       }
       if (watchdogIntervalRef.current !== null) {
         window.clearInterval(watchdogIntervalRef.current);
+        watchdogIntervalRef.current = null;
+      }
+      if (historyCompleteTimeoutRef.current !== null) {
+        window.clearTimeout(historyCompleteTimeoutRef.current);
+        historyCompleteTimeoutRef.current = null;
+      }
+      // Reject queued sends before tearing down the socket: their callers await
+      // a promise that would otherwise never settle once the hook is gone.
+      const pending = pendingMessagesRef.current.splice(0);
+      for (const entry of pending) {
+        entry.reject(new Error("Unmounted before the message was sent"));
       }
       if (wsRef.current) {
-        wsRef.current.close();
+        const ws = wsRef.current;
+        wsRef.current = null;
+        intentionalCloseRef.current = true;
+        ws.close();
       }
     },
     [],

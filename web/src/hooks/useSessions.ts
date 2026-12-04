@@ -8,7 +8,7 @@ import type {
 import i18n from "../i18n";
 import { SessionFromJSON } from "../lib/api/models/Session";
 import { apiClient } from "../lib/apiClient";
-import { getAuthHeader, getAuthToken } from "../lib/auth";
+import { getAuthHeader } from "../lib/auth";
 import {
   isFetchError,
   retrySessionListRequest,
@@ -18,7 +18,6 @@ import { formatRelativeTime, getApiBaseUrl } from "./utils";
 // Regex patterns for path normalization
 const LEADING_DOT_SLASH_REGEX = /^\.\/+/;
 const LEADING_SLASH_REGEX = /^\/+/;
-const TRAILING_WHITESPACE_REGEX = /\s+$/;
 
 /**
  * Background-task counters the sessions API appends to SessionStatus. The
@@ -129,23 +128,19 @@ type UseSessionsReturn = {
   forkSession: (sessionId: string, turnIndex: number) => Promise<Session>;
 };
 
-const normalizeSessionPath = (value?: string): string => {
-  if (!value) {
+export const normalizeSessionPath = (value?: string): string => {
+  if (!value || value === "/" || value === ".") {
     return ".";
   }
-  const trimmed = value.trim();
-  if (trimmed === "" || trimmed === "/" || trimmed === ".") {
-    return ".";
-  }
-  const stripped = trimmed
+  const stripped = value
     .replace(LEADING_DOT_SLASH_REGEX, "")
-    .replace(LEADING_SLASH_REGEX, "")
-    .replace(TRAILING_WHITESPACE_REGEX, "");
+    .replace(LEADING_SLASH_REGEX, "");
   return stripped === "" ? "." : stripped;
 };
 
 const PAGE_SIZE = 100;
 const AUTO_REFRESH_MS = 30_000;
+const SEARCH_DEBOUNCE_MS = 300;
 
 // The generated SessionStatus mapper drops fields it does not know; read the
 // background-task counters straight from the raw status JSON instead.
@@ -166,6 +161,178 @@ const readBackgroundCounts = (
   };
 };
 
+const mapSessionWithBackground = (
+  session: Session,
+  rawStatus: unknown,
+): SessionWithBackground =>
+  session.status
+    ? {
+        ...session,
+        status: { ...session.status, ...readBackgroundCounts(rawStatus) },
+      }
+    : session;
+
+const mapSessionList = (
+  mappedSessions: Session[],
+  rawPayload: unknown,
+): SessionWithBackground[] =>
+  mappedSessions.map((session, index) =>
+    mapSessionWithBackground(
+      session,
+      Array.isArray(rawPayload)
+        ? (rawPayload[index] as Record<string, unknown> | undefined)?.status
+        : undefined,
+    ),
+  );
+
+export const mapArchivedSessionList = (
+  data: unknown,
+): SessionWithBackground[] =>
+  Array.isArray(data)
+    ? data.map((item: Record<string, unknown>) =>
+        mapSessionWithBackground(SessionFromJSON(item), item.status),
+      )
+    : [];
+
+export const mergeRuntimeStatus = (
+  session: SessionWithBackground,
+  status: SessionStatus,
+): SessionWithBackground => ({
+  ...session,
+  status: { ...session.status, ...status },
+});
+
+export const fetchSessionPages = async (
+  targetCount: number,
+  fetchPage: (limit: number, offset: number) => Promise<SessionWithBackground[]>,
+): Promise<{ sessions: SessionWithBackground[]; hasMore: boolean }> => {
+  const sessions: SessionWithBackground[] = [];
+  let hasMore = true;
+  while (sessions.length < targetCount) {
+    const limit = Math.min(500, targetCount - sessions.length);
+    const page = await fetchPage(limit, sessions.length);
+    sessions.push(...page);
+    if (page.length < limit) {
+      hasMore = false;
+      break;
+    }
+  }
+  return { sessions, hasMore };
+};
+
+/**
+ * Shared builder for `/api/sessions/{id}...` URLs. Centralises the base-URL
+ * join and the sessionId encoding so no caller can paste a raw id into a
+ * path (where `/`, `?`, `#` would corrupt the URL).
+ */
+export const buildSessionApiUrl = (
+  sessionId: string,
+  subPath: string,
+): string =>
+  `${getApiBaseUrl()}/api/sessions/${encodeURIComponent(sessionId)}${subPath}`;
+
+export const buildSessionFileUrl = (
+  sessionId: string,
+  path: string,
+): string =>
+  buildSessionApiUrl(sessionId, `/files/${encodeURIComponent(path)}`);
+
+/**
+ * Raw fetch shared by the session mutations (PATCH / DELETE / POST
+ * sub-actions) that the generated client does not cover. Sends a JSON body
+ * with its Content-Type when one is given and always carries the auth
+ * header. Callers decide how to treat `!ok`: most surface the server's
+ * detail via throwSessionMutationError, some special-case a status first.
+ */
+export const requestSessionMutation = (
+  sessionId: string,
+  method: "PATCH" | "DELETE" | "POST",
+  body?: unknown,
+  subPath = "",
+): Promise<Response> =>
+  fetch(buildSessionApiUrl(sessionId, subPath), {
+    method,
+    headers: {
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...getAuthHeader(),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+
+/**
+ * Fail a session mutation with the server's error detail when it has one,
+ * falling back to the caller's message.
+ */
+export const throwSessionMutationError = async (
+  response: Response,
+  fallbackMessage: string,
+): Promise<never> => {
+  const detail = await readMutationErrorDetail(response);
+  throw new Error(detail || fallbackMessage);
+};
+
+const selectionAfterSessionDelete = (
+  selectedSessionId: string,
+  deletedSessionId: string,
+  remainingActive: SessionWithBackground[],
+  wasArchived: boolean,
+): string => {
+  if (selectedSessionId !== deletedSessionId) {
+    return selectedSessionId;
+  }
+  return wasArchived ? "" : (remainingActive[0]?.sessionId ?? "");
+};
+
+export const mergeUniqueSessions = (
+  current: SessionWithBackground[],
+  incoming: SessionWithBackground[],
+): SessionWithBackground[] => {
+  const seen = new Set(current.map((session) => session.sessionId));
+  const next = [...current];
+  for (const session of incoming) {
+    if (!seen.has(session.sessionId)) {
+      seen.add(session.sessionId);
+      next.push(session);
+    }
+  }
+  return next;
+};
+
+/**
+ * Insert a session into a list the server returns sorted by lastUpdated
+ * descending. Prepending an arbitrary refreshed session broke that order and
+ * jumped it to the top until the next full refresh.
+ */
+export const insertSessionByLastUpdated = (
+  current: SessionWithBackground[],
+  session: SessionWithBackground,
+): SessionWithBackground[] => {
+  const index = current.findIndex(
+    (entry) => entry.lastUpdated.getTime() < session.lastUpdated.getTime(),
+  );
+  return index === -1
+    ? [...current, session]
+    : [...current.slice(0, index), session, ...current.slice(index)];
+};
+
+export const isDirectoryResponse = (response: Response): boolean =>
+  (response.headers.get("content-type") ?? "").includes("application/json") &&
+  !response.headers.has("content-disposition");
+
+export const readMutationErrorDetail = async (
+  response: Response,
+): Promise<string | null> => {
+  try {
+    const data: unknown = await response.json();
+    if (data !== null && typeof data === "object" && "detail" in data) {
+      return typeof data.detail === "string" ? data.detail : null;
+    }
+  } catch {
+    // An empty or non-JSON error body must not replace the HTTP failure.
+  }
+  return null;
+};
+
 /**
  * Custom error class for directory not found
  */
@@ -183,19 +350,48 @@ export class DirectoryNotFoundError extends Error {
 export function useSessions(): UseSessionsReturn {
   // Sessions list (using API Session type)
   const [sessions, setSessions] = useState<SessionWithBackground[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
 
   // Archived sessions list
   const [archivedSessions, setArchivedSessions] = useState<SessionWithBackground[]>([]);
+  const archivedSessionsRef = useRef(archivedSessions);
+  archivedSessionsRef.current = archivedSessions;
   //: Which refresh is the current one; see refreshSessions.
   const refreshSequenceRef = useRef(0);
   //: How many sessions are on screen, so a refresh can ask for that many.
   const loadedCountRef = useRef(0);
+  const loadMoreInFlightRef = useRef(false);
+  const archivedRefreshSequenceRef = useRef(0);
+  const archivedLoadMoreInFlightRef = useRef(false);
+  //: Bumped by every mutation that changes list membership (create/fork/
+  //: delete/archive/bulk). A list response whose snapshot predates the
+  //: mutation is discarded instead of overwriting the newer state.
+  const listMutationGenerationRef = useRef(0);
+  const archivedMutationGenerationRef = useRef(0);
+  //: Per-session request ordering for refreshSession. Deleting a session
+  //: bumps its generation so an in-flight response cannot reinsert it.
+  const sessionRefreshGenerationRef = useRef(new Map<string, number>());
 
   // Currently selected session
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
 
   // Loading and error states
   const [isLoading, setIsLoading] = useState(false);
+  // Mutations (create/delete) and the list refresh all drive the one visible
+  // isLoading flag. Count the in-flight operations so whichever finishes
+  // first cannot clear the flag while another is still running.
+  const loadingCountRef = useRef(0);
+  const beginLoading = useCallback(() => {
+    loadingCountRef.current += 1;
+    setIsLoading(true);
+  }, []);
+  const endLoading = useCallback(() => {
+    loadingCountRef.current = Math.max(0, loadingCountRef.current - 1);
+    if (loadingCountRef.current === 0) {
+      setIsLoading(false);
+    }
+  }, []);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isLoadingArchived, setIsLoadingArchived] = useState(false);
   const [isLoadingMoreArchived, setIsLoadingMoreArchived] = useState(false);
@@ -210,65 +406,44 @@ export function useSessions(): UseSessionsReturn {
    * Refresh sessions list from API
    */
   const refreshSessions = useCallback(async () => {
-    setIsLoading(true);
+    beginLoading();
+    setIsLoadingMore(false);
     setError(null);
 
-    // Only the newest refresh may write the list. Nothing sequenced these:
-    // retrySessionListRequest can stretch one call across several attempts, so
-    // searching "a" and then "ab" could land in that order — the list then
-    // showed matches for a query the reader had already moved past. The 30s
-    // poll, the visibility handler and unarchiveSession all race the same way.
     const requestId = refreshSequenceRef.current + 1;
     refreshSequenceRef.current = requestId;
-
-    // Ask for as many as are already on screen, not just the first page. A
-    // plain page-1 refresh replaced a list the reader had paged through with
-    // "Load more" — every 30 seconds, collapsing their scroll position while
-    // hasMoreSessions stayed true. 500 is the server's own ceiling.
-    const limit = Math.min(Math.max(PAGE_SIZE, loadedCountRef.current), 500);
+    const mutationGeneration = listMutationGenerationRef.current;
+    const targetCount = Math.max(PAGE_SIZE, loadedCountRef.current);
 
     try {
-      const response = await retrySessionListRequest(() =>
-        apiClient.sessions.listSessionsApiSessionsGetRaw({
-          limit,
-          offset: 0,
-          q: searchQuery.trim() || undefined,
-        }),
-      );
-      // Parse the body twice: once through the generated mapper, once raw, so
-      // the background-task counters survive into the typed sessions.
-      const rawPayload: unknown = await response.raw.clone().json();
-      const mappedSessions = await response.value();
-      const sessionsList: SessionWithBackground[] = mappedSessions.map(
-        (session, index) => {
-          const rawStatus = Array.isArray(rawPayload)
-            ? (rawPayload[index] as Record<string, unknown> | undefined)?.status
-            : undefined;
-          return session.status
-            ? {
-                ...session,
-                status: {
-                  ...session.status,
-                  ...readBackgroundCounts(rawStatus),
-                },
-              }
-            : session;
-        },
-      );
+      const result = await fetchSessionPages(targetCount, async (limit, offset) => {
+        const response = await retrySessionListRequest(() =>
+          apiClient.sessions.listSessionsApiSessionsGetRaw({
+            limit,
+            offset,
+            q: searchQuery.trim() || undefined,
+          }),
+        );
+        const rawPayload: unknown = await response.raw.clone().json();
+        return mapSessionList(await response.value(), rawPayload);
+      });
 
-      if (requestId !== refreshSequenceRef.current) {
+      if (
+        requestId !== refreshSequenceRef.current ||
+        mutationGeneration !== listMutationGenerationRef.current
+      ) {
         return;
       }
 
-      // Update sessions list
-      setSessions(sessionsList);
-      loadedCountRef.current = sessionsList.length;
-      setHasMoreSessions(sessionsList.length === limit);
+      setSessions(result.sessions);
+      loadedCountRef.current = result.sessions.length;
+      setHasMoreSessions(result.hasMore);
       lastRefreshRef.current = Date.now();
-
-      // Don't auto-select first session - user can click on one or create a new one
     } catch (err) {
-      if (requestId !== refreshSequenceRef.current) {
+      if (
+        requestId !== refreshSequenceRef.current ||
+        mutationGeneration !== listMutationGenerationRef.current
+      ) {
         return;
       }
       const message = isFetchError(err)
@@ -279,16 +454,24 @@ export function useSessions(): UseSessionsReturn {
       setError(message);
       console.error("Failed to refresh sessions:", err);
     } finally {
-      if (requestId === refreshSequenceRef.current) {
-        setIsLoading(false);
-      }
+      // Each beginLoading has exactly one endLoading; a superseding refresh
+      // still holds its own count, so the flag stays up until it finishes.
+      endLoading();
     }
-  }, [searchQuery]);
+  }, [beginLoading, endLoading, searchQuery]);
 
   const loadMoreSessions = useCallback(async () => {
-    if (isLoadingMore || isLoading || !hasMoreSessions) {
+    if (
+      loadMoreInFlightRef.current ||
+      isLoadingMore ||
+      isLoading ||
+      !hasMoreSessions
+    ) {
       return;
     }
+    loadMoreInFlightRef.current = true;
+    const generation = refreshSequenceRef.current;
+    const mutationGeneration = listMutationGenerationRef.current;
     setIsLoadingMore(true);
     setError(null);
     try {
@@ -299,59 +482,62 @@ export function useSessions(): UseSessionsReturn {
           offset,
           q: searchQuery.trim() || undefined,
         });
-      // Same double-parse as refreshSessions: the generated mapper drops the
-      // background counters, so re-attach them from the raw status JSON.
       const rawPayload: unknown = await response.raw.clone().json();
-      const mappedSessions = await response.value();
-      const moreSessions: SessionWithBackground[] = mappedSessions.map(
-        (session, index) => {
-          const rawStatus = Array.isArray(rawPayload)
-            ? (rawPayload[index] as Record<string, unknown> | undefined)?.status
-            : undefined;
-          return session.status
-            ? {
-                ...session,
-                status: {
-                  ...session.status,
-                  ...readBackgroundCounts(rawStatus),
-                },
-              }
-            : session;
-        },
-      );
-      setSessions((current) => {
-        const next = [...current, ...moreSessions];
-        // So a later refresh asks for everything that is on screen.
-        loadedCountRef.current = next.length;
-        return next;
-      });
+      const moreSessions = mapSessionList(await response.value(), rawPayload);
+      if (
+        generation !== refreshSequenceRef.current ||
+        mutationGeneration !== listMutationGenerationRef.current
+      ) {
+        return;
+      }
+      // Read the committed list via the ref instead of a setState updater:
+      // the updater also wrote loadedCountRef, a side effect React may run
+      // twice under StrictMode.
+      const next = mergeUniqueSessions(sessionsRef.current, moreSessions);
+      setSessions(next);
+      loadedCountRef.current = next.length;
       setHasMoreSessions(moreSessions.length === PAGE_SIZE);
       lastRefreshRef.current = Date.now();
     } catch (err) {
+      if (
+        generation !== refreshSequenceRef.current ||
+        mutationGeneration !== listMutationGenerationRef.current
+      ) {
+        return;
+      }
       const message =
         err instanceof Error ? err.message : "Failed to load more sessions";
       setError(message);
       console.error("Failed to load more sessions:", err);
     } finally {
-      setIsLoadingMore(false);
+      loadMoreInFlightRef.current = false;
+      if (generation === refreshSequenceRef.current) {
+        setIsLoadingMore(false);
+      }
     }
   }, [hasMoreSessions, isLoading, isLoadingMore, searchQuery, sessions.length]);
 
   const applySessionStatus = useCallback((status: SessionStatus) => {
-    setSessions((current) =>
+    const updateList = (current: SessionWithBackground[]) =>
       current.map((session) =>
         session.sessionId === status.sessionId
-          ? { ...session, status }
+          ? mergeRuntimeStatus(session, status)
           : session,
-      ),
-    );
+      );
+    setSessions(updateList);
+    setArchivedSessions(updateList);
   }, []);
 
   /**
    * Refresh archived sessions list from API
    */
   const refreshArchivedSessions = useCallback(async () => {
+    const requestId = archivedRefreshSequenceRef.current + 1;
+    archivedRefreshSequenceRef.current = requestId;
+    const mutationGeneration = archivedMutationGenerationRef.current;
     setIsLoadingArchived(true);
+    setIsLoadingMoreArchived(false);
+    setError(null);
     try {
       const basePath = getApiBaseUrl();
       const response = await fetch(
@@ -363,27 +549,29 @@ export function useSessions(): UseSessionsReturn {
       if (!response.ok) {
         throw new Error("Failed to load archived sessions");
       }
-      const data = await response.json();
-      // Convert snake_case to camelCase
-      const archivedList: Session[] = data.map(
-        (item: Record<string, unknown>) => ({
-          sessionId: item.session_id,
-          title: item.title,
-          lastUpdated: new Date(item.last_updated as string),
-          isRunning: item.is_running,
-          status: item.status,
-          workDir: item.work_dir,
-          sessionDir: item.session_dir,
-          archived: item.archived,
-          model: item.model,
-        }),
-      );
+      const data: unknown = await response.json();
+      const archivedList = mapArchivedSessionList(data);
+      if (
+        requestId !== archivedRefreshSequenceRef.current ||
+        mutationGeneration !== archivedMutationGenerationRef.current
+      ) {
+        return;
+      }
       setArchivedSessions(archivedList);
       setHasMoreArchivedSessions(archivedList.length === PAGE_SIZE);
     } catch (err) {
-      console.error("Failed to refresh archived sessions:", err);
+      if (requestId === archivedRefreshSequenceRef.current) {
+        // Surface the failure: without setError an archived-list failure was
+        // only visible in the console and the list looked simply empty.
+        const message =
+          err instanceof Error ? err.message : "Failed to load archived sessions";
+        setError(message);
+        console.error("Failed to refresh archived sessions:", err);
+      }
     } finally {
-      setIsLoadingArchived(false);
+      if (requestId === archivedRefreshSequenceRef.current) {
+        setIsLoadingArchived(false);
+      }
     }
   }, []);
 
@@ -391,10 +579,19 @@ export function useSessions(): UseSessionsReturn {
    * Load more archived sessions for pagination
    */
   const loadMoreArchivedSessions = useCallback(async () => {
-    if (isLoadingMoreArchived || isLoadingArchived || !hasMoreArchivedSessions) {
+    if (
+      archivedLoadMoreInFlightRef.current ||
+      isLoadingMoreArchived ||
+      isLoadingArchived ||
+      !hasMoreArchivedSessions
+    ) {
       return;
     }
+    archivedLoadMoreInFlightRef.current = true;
+    const generation = archivedRefreshSequenceRef.current;
+    const mutationGeneration = archivedMutationGenerationRef.current;
     setIsLoadingMoreArchived(true);
+    setError(null);
     try {
       const basePath = getApiBaseUrl();
       const offset = archivedSessions.length;
@@ -407,26 +604,32 @@ export function useSessions(): UseSessionsReturn {
       if (!response.ok) {
         throw new Error("Failed to load more archived sessions");
       }
-      const data = await response.json();
-      const moreArchived: Session[] = data.map(
-        (item: Record<string, unknown>) => ({
-          sessionId: item.session_id,
-          title: item.title,
-          lastUpdated: new Date(item.last_updated as string),
-          isRunning: item.is_running,
-          status: item.status,
-          workDir: item.work_dir,
-          sessionDir: item.session_dir,
-          archived: item.archived,
-          model: item.model,
-        }),
+      const data: unknown = await response.json();
+      const moreArchived = mapArchivedSessionList(data);
+      if (
+        generation !== archivedRefreshSequenceRef.current ||
+        mutationGeneration !== archivedMutationGenerationRef.current
+      ) {
+        return;
+      }
+      setArchivedSessions((current) =>
+        mergeUniqueSessions(current, moreArchived),
       );
-      setArchivedSessions((current) => [...current, ...moreArchived]);
       setHasMoreArchivedSessions(moreArchived.length === PAGE_SIZE);
     } catch (err) {
-      console.error("Failed to load more archived sessions:", err);
+      if (generation === archivedRefreshSequenceRef.current) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Failed to load more archived sessions";
+        setError(message);
+        console.error("Failed to load more archived sessions:", err);
+      }
     } finally {
-      setIsLoadingMoreArchived(false);
+      archivedLoadMoreInFlightRef.current = false;
+      if (generation === archivedRefreshSequenceRef.current) {
+        setIsLoadingMoreArchived(false);
+      }
     }
   }, [
     archivedSessions.length,
@@ -435,9 +638,22 @@ export function useSessions(): UseSessionsReturn {
     isLoadingMoreArchived,
   ]);
 
-  // Refresh sessions list when search changes
+  // Refresh sessions list when search changes. refreshSessions is re-created
+  // on every keystroke (it closes over searchQuery), so debounce it: without
+  // the delay each key fired its own list request. The request-sequence
+  // guard inside refreshSessions already discards stale responses; the timer
+  // just stops most of them from being sent. The initial load stays immediate.
+  const searchFirstRunRef = useRef(true);
   useEffect(() => {
-    refreshSessions();
+    if (searchFirstRunRef.current) {
+      searchFirstRunRef.current = false;
+      refreshSessions();
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      refreshSessions();
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(handle);
   }, [refreshSessions]);
 
   // Load archived sessions on initial mount (for showing the count)
@@ -486,6 +702,12 @@ export function useSessions(): UseSessionsReturn {
    */
   const refreshSession = useCallback(
     async (sessionId: string): Promise<SessionWithBackground | null> => {
+      // Order responses per session: only the latest request may commit, and
+      // deletion bumps the generation so an in-flight GET cannot reinsert a
+      // removed session or overwrite a newer rename/model state.
+      const generations = sessionRefreshGenerationRef.current;
+      const generation = (generations.get(sessionId) ?? 0) + 1;
+      generations.set(sessionId, generation);
       try {
         const response =
           await apiClient.sessions.getSessionApiSessionsSessionIdGetRaw({
@@ -495,6 +717,11 @@ export function useSessions(): UseSessionsReturn {
         // the generated SessionStatus mapper would drop.
         const rawPayload: unknown = await response.raw.clone().json();
         const session = await response.value();
+
+        if (generations.get(sessionId) !== generation) {
+          return null;
+        }
+
         let sessionWithBackground: SessionWithBackground | null = session;
         if (session?.status) {
           const rawStatus = (rawPayload as Record<string, unknown> | null)
@@ -515,7 +742,7 @@ export function useSessions(): UseSessionsReturn {
           setArchivedSessions((current) => {
             const exists = current.some((s) => s.sessionId === sessionId);
             if (!exists) {
-              return [sessionWithBackground, ...current];
+              return insertSessionByLastUpdated(current, sessionWithBackground);
             }
             return current.map((s) =>
               s.sessionId === sessionId ? sessionWithBackground : s,
@@ -529,7 +756,7 @@ export function useSessions(): UseSessionsReturn {
           setSessions((current) => {
             const exists = current.some((s) => s.sessionId === sessionId);
             if (!exists) {
-              return [sessionWithBackground, ...current];
+              return insertSessionByLastUpdated(current, sessionWithBackground);
             }
             return current.map((s) =>
               s.sessionId === sessionId ? sessionWithBackground : s,
@@ -549,6 +776,17 @@ export function useSessions(): UseSessionsReturn {
     [],
   );
 
+  // Every membership mutation (delete/archive/unarchive, single or bulk)
+  // bumps the affected sessions' refresh generations, so an in-flight
+  // single-session GET issued before the mutation cannot land afterwards
+  // and reinsert the session into the list it was just removed from.
+  const bumpSessionRefreshGenerations = useCallback((sessionIds: string[]) => {
+    const generations = sessionRefreshGenerationRef.current;
+    for (const sessionId of sessionIds) {
+      generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1);
+    }
+  }, []);
+
   /**
    * Create a new session
    * Returns: Session (API type)
@@ -565,7 +803,7 @@ export function useSessions(): UseSessionsReturn {
       agentName?: string | null,
       model?: string | null,
     ): Promise<Session> => {
-      setIsLoading(true);
+      beginLoading();
       setError(null);
       try {
         // Use fetch directly to support the work_dir parameter
@@ -592,33 +830,46 @@ export function useSessions(): UseSessionsReturn {
         if (model) {
           body.model = model;
         }
+        const hasBody = Object.keys(body).length > 0;
         const response = await fetch(`${basePath}/api/sessions/`, {
           method: "POST",
           headers: {
-            "Content-Type": "application/json",
+            // No JSON body, no JSON Content-Type: declaring one on a
+            // bodyless POST made strict proxies reject the request outright.
+            ...(hasBody ? { "Content-Type": "application/json" } : {}),
             ...getAuthHeader(),
           },
-          body: Object.keys(body).length > 0 ? JSON.stringify(body) : undefined,
+          body: hasBody ? JSON.stringify(body) : undefined,
         });
 
         if (!response.ok) {
-          const data = await response.json();
-          // Check for 404 with "Directory does not exist" message
+          const detail = await readMutationErrorDetail(response);
           if (
             response.status === 404 &&
-            typeof data.detail === "string" &&
-            data.detail.includes("Directory does not exist")
+            detail?.includes("Directory does not exist")
           ) {
-            throw new DirectoryNotFoundError(data.detail);
+            throw new DirectoryNotFoundError(detail);
           }
-          throw new Error(data.detail || "Failed to create session");
+          throw new Error(detail || "Failed to create session");
         }
 
         const sessionData = await response.json();
         const session = SessionFromJSON(sessionData);
 
-        // Update sessions list (add to beginning)
-        setSessions((current) => [session, ...current]);
+        // Invalidate any in-flight list refresh whose snapshot predates the
+        // new session, then update sessions list (add to beginning).
+        listMutationGenerationRef.current += 1;
+        // A refresh that started earlier can still land before the bump above
+        // with the new session already in its page (the server processed the
+        // list request after the create). Dedupe so that interleaving cannot
+        // produce two rows for one session.
+        setSessions((current) =>
+          current.some((s) => s.sessionId === session.sessionId)
+            ? current.map((s) =>
+                s.sessionId === session.sessionId ? session : s,
+              )
+            : [session, ...current],
+        );
 
         // Select the new session
         setSelectedSessionId(session.sessionId);
@@ -639,10 +890,10 @@ export function useSessions(): UseSessionsReturn {
         setError(message);
         throw err;
       } finally {
-        setIsLoading(false);
+        endLoading();
       }
     },
-    [],
+    [beginLoading, endLoading],
   );
 
   /**
@@ -650,7 +901,7 @@ export function useSessions(): UseSessionsReturn {
    */
   const deleteSession = useCallback(
     async (sessionId: string): Promise<boolean> => {
-      setIsLoading(true);
+      beginLoading();
       setError(null);
 
       try {
@@ -663,24 +914,42 @@ export function useSessions(): UseSessionsReturn {
         // refresh — and, because the id was never found there, the selection
         // branch below moved the reader to sessions[0], an unrelated session.
         // bulkDeleteSessions already does both.
-        setArchivedSessions((current) =>
-          current.filter((s) => s.sessionId !== sessionId),
+        const currentActive = sessionsRef.current;
+        const wasInActiveList = currentActive.some(
+          (session) => session.sessionId === sessionId,
         );
-        setSessions((current) => {
-          // Membership is read from `current` rather than from the `sessions`
-          // state, so this callback does not have to depend on the list — a
-          // dependency there gives deleteSession a new identity on every
-          // refresh, and every consumer memoised on it re-renders with it.
-          const wasInActiveList = current.some((s) => s.sessionId === sessionId);
-          const next = current.filter((s) => s.sessionId !== sessionId);
+        const wasInArchivedList = archivedSessionsRef.current.some(
+          (session) => session.sessionId === sessionId,
+        );
+        const remainingActive = currentActive.filter(
+          (session) => session.sessionId !== sessionId,
+        );
+        // Invalidate in-flight list refreshes on both sides and any in-flight
+        // single-session GET for the deleted session.
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        bumpSessionRefreshGenerations([sessionId]);
+        setArchivedSessions((current) =>
+          current.filter((session) => session.sessionId !== sessionId),
+        );
+        setSessions((current) =>
+          current.filter((session) => session.sessionId !== sessionId),
+        );
 
-          // If we deleted the selected session, select the first remaining one
-          if (sessionId === selectedSessionId && wasInActiveList) {
-            setSelectedSessionId(next.length > 0 ? next[0].sessionId : "");
-          }
-
-          return next;
-        });
+        // The updater is pure, so StrictMode replay is safe; using it also
+        // avoids the selection value captured before the delete await.
+        // Active deletion keeps the existing fallback to the first remaining
+        // active session; archived-only deletion clears it.
+        if (wasInActiveList || wasInArchivedList) {
+          setSelectedSessionId((current) =>
+            selectionAfterSessionDelete(
+              current,
+              sessionId,
+              remainingActive,
+              !wasInActiveList,
+            ),
+          );
+        }
 
         return true;
       } catch (err) {
@@ -689,10 +958,10 @@ export function useSessions(): UseSessionsReturn {
         setError(message);
         return false;
       } finally {
-        setIsLoading(false);
+        endLoading();
       }
     },
-    [selectedSessionId],
+    [beginLoading, endLoading, bumpSessionRefreshGenerations],
   );
 
   /**
@@ -762,9 +1031,7 @@ export function useSessions(): UseSessionsReturn {
             path: normalizeSessionPath(path),
           },
         );
-      const contentType =
-        response.raw.headers.get("content-type") ?? "application/octet-stream";
-      if (!contentType.includes("application/json")) {
+      if (!isDirectoryResponse(response.raw)) {
         throw new Error("Requested path is not a directory");
       }
       const entries = (await response.value()) as SessionFileEntry[];
@@ -788,10 +1055,7 @@ export function useSessions(): UseSessionsReturn {
               path: normalizeSessionPath(path),
             },
           );
-        const contentType =
-          response.raw.headers.get("content-type") ??
-          "application/octet-stream";
-        if (contentType.includes("application/json")) {
+        if (isDirectoryResponse(response.raw)) {
           throw new Error("Requested path is a directory, not a file");
         }
         return await response.raw.blob();
@@ -809,15 +1073,8 @@ export function useSessions(): UseSessionsReturn {
    * Get the URL for a session file (for direct access/download)
    */
   const getSessionFileUrl = useCallback(
-    (sessionId: string, path: string): string => {
-      const base = `${getApiBaseUrl()}/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(path)}`;
-      // A logged-in user has the session cookie, so the token must stay out
-      // of the URL (history / access logs). A static-token deployment has no
-      // cookie and still needs it for a plain <a href> download.
-      const token = getAuthToken();
-      const hasSessionCookie = document.cookie.includes("kimo_session=");
-      return hasSessionCookie || !token ? base : `${base}?token=${encodeURIComponent(token)}`;
-    },
+    (sessionId: string, path: string): string =>
+      buildSessionFileUrl(sessionId, path),
     [],
   );
 
@@ -861,28 +1118,21 @@ export function useSessions(): UseSessionsReturn {
   const updateSessionModel = useCallback(
     async (sessionId: string, model: string): Promise<boolean> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({ model }),
-          },
-        );
+        const response = await requestSessionMutation(sessionId, "PATCH", {
+          model,
+        });
 
         if (!response.ok) {
-          const data = await response.json();
           if (response.status === 409) {
             toast.error(i18n.t("toasts:sessionModel.busyTitle"), {
               description: i18n.t("toasts:sessionModel.busyDesc"),
             });
             return false;
           }
-          throw new Error(data.detail || "Failed to update session model");
+          await throwSessionMutationError(
+            response,
+            "Failed to update session model",
+          );
         }
 
         // Refresh the session so list state picks up the new model override
@@ -905,22 +1155,12 @@ export function useSessions(): UseSessionsReturn {
   const renameSession = useCallback(
     async (sessionId: string, title: string): Promise<boolean> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({ title }),
-          },
-        );
+        const response = await requestSessionMutation(sessionId, "PATCH", {
+          title,
+        });
 
         if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.detail || "Failed to rename session");
+          await throwSessionMutationError(response, "Failed to rename session");
         }
 
         // Refresh the session to get updated data
@@ -944,28 +1184,31 @@ export function useSessions(): UseSessionsReturn {
   const generateTitle = useCallback(
     async (sessionId: string): Promise<string | null> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}/generate-title`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({}),
-          },
+        const response = await requestSessionMutation(
+          sessionId,
+          "POST",
+          {},
+          "/generate-title",
         );
 
         if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.detail || "Failed to generate title");
+          await throwSessionMutationError(response, "Failed to generate title");
         }
 
-        const result = await response.json();
+        const result: unknown = await response.json();
+        // Shape-check the body: a proxy error page or drifted backend could
+        // return anything, and an unchecked `result.title` would leak a
+        // non-string (or undefined) into state typed as string.
+        const title =
+          result && typeof result === "object" && "title" in result
+            ? (result as { title: unknown }).title
+            : undefined;
+        if (typeof title !== "string") {
+          throw new Error("Generate title returned an unexpected response");
+        }
         // Refresh the session to get updated data
         await refreshSession(sessionId);
-        return result.title;
+        return title;
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to generate title";
@@ -983,37 +1226,31 @@ export function useSessions(): UseSessionsReturn {
   const archiveSession = useCallback(
     async (sessionId: string): Promise<boolean> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({ archived: true }),
-          },
-        );
+        const response = await requestSessionMutation(sessionId, "PATCH", {
+          archived: true,
+        });
 
         if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.detail || "Failed to archive session");
+          await throwSessionMutationError(response, "Failed to archive session");
         }
 
-        // Move session from active to archived list
-        setSessions((current) => {
-          const next = current.filter((s) => s.sessionId !== sessionId);
-          // If we archived the selected session, select another one
-          if (sessionId === selectedSessionId) {
-            if (next.length > 0) {
-              setSelectedSessionId(next[0].sessionId);
-            } else {
-              setSelectedSessionId("");
-            }
-          }
-          return next;
-        });
+        // Move session from active to archived list. The pure selection
+        // updater reads the latest value, so a selection change made while
+        // the archive request was in flight is respected.
+        const next = sessionsRef.current.filter(
+          (session) => session.sessionId !== sessionId,
+        );
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        // An in-flight GET from before the archive must not put the session
+        // back into the active list when it lands.
+        bumpSessionRefreshGenerations([sessionId]);
+        setSessions((current) =>
+          current.filter((session) => session.sessionId !== sessionId),
+        );
+        setSelectedSessionId((current) =>
+          current === sessionId ? (next[0]?.sessionId ?? "") : current,
+        );
 
         // Refresh archived sessions to get the updated list
         await refreshArchivedSessions();
@@ -1027,7 +1264,7 @@ export function useSessions(): UseSessionsReturn {
         return false;
       }
     },
-    [refreshArchivedSessions, selectedSessionId],
+    [refreshArchivedSessions, bumpSessionRefreshGenerations],
   );
 
   /**
@@ -1036,25 +1273,23 @@ export function useSessions(): UseSessionsReturn {
   const unarchiveSession = useCallback(
     async (sessionId: string): Promise<boolean> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({ archived: false }),
-          },
-        );
+        const response = await requestSessionMutation(sessionId, "PATCH", {
+          archived: false,
+        });
 
         if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.detail || "Failed to unarchive session");
+          await throwSessionMutationError(
+            response,
+            "Failed to unarchive session",
+          );
         }
 
-        // Remove from archived list
+        // Remove from archived list and invalidate in-flight refreshes
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        // An in-flight GET from before the unarchive must not reinsert the
+        // session into the archived list when it lands.
+        bumpSessionRefreshGenerations([sessionId]);
         setArchivedSessions((current) =>
           current.filter((s) => s.sessionId !== sessionId),
         );
@@ -1071,7 +1306,7 @@ export function useSessions(): UseSessionsReturn {
         return false;
       }
     },
-    [refreshSessions],
+    [refreshSessions, bumpSessionRefreshGenerations],
   );
 
   /**
@@ -1080,23 +1315,14 @@ export function useSessions(): UseSessionsReturn {
    */
   const bulkArchiveSessions = useCallback(
     async (sessionIds: string[]): Promise<number> => {
-      const basePath = getApiBaseUrl();
       let successCount = 0;
 
       // Process in parallel with Promise.allSettled
       const results = await Promise.allSettled(
         sessionIds.map(async (sessionId) => {
-          const response = await fetch(
-            `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-            {
-              method: "PATCH",
-              headers: {
-                "Content-Type": "application/json",
-                ...getAuthHeader(),
-              },
-              body: JSON.stringify({ archived: true }),
-            },
-          );
+          const response = await requestSessionMutation(sessionId, "PATCH", {
+            archived: true,
+          });
           if (!response.ok) {
             throw new Error("Failed to archive");
           }
@@ -1114,26 +1340,27 @@ export function useSessions(): UseSessionsReturn {
 
       // Update state
       if (successfulIds.length > 0) {
-        setSessions((current) => {
-          const next = current.filter(
-            (s) => !successfulIds.includes(s.sessionId),
-          );
-          // If we archived the selected session, select another one
-          if (successfulIds.includes(selectedSessionId)) {
-            if (next.length > 0) {
-              setSelectedSessionId(next[0].sessionId);
-            } else {
-              setSelectedSessionId("");
-            }
-          }
-          return next;
-        });
+        const next = sessionsRef.current.filter(
+          (session) => !successfulIds.includes(session.sessionId),
+        );
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        // Same guard as archiveSession, per affected session.
+        bumpSessionRefreshGenerations(successfulIds);
+        setSessions((current) =>
+          current.filter(
+            (session) => !successfulIds.includes(session.sessionId),
+          ),
+        );
+        setSelectedSessionId((current) =>
+          successfulIds.includes(current) ? (next[0]?.sessionId ?? "") : current,
+        );
         await refreshArchivedSessions();
       }
 
       return successCount;
     },
-    [refreshArchivedSessions, selectedSessionId],
+    [refreshArchivedSessions, bumpSessionRefreshGenerations],
   );
 
   /**
@@ -1142,22 +1369,13 @@ export function useSessions(): UseSessionsReturn {
    */
   const bulkUnarchiveSessions = useCallback(
     async (sessionIds: string[]): Promise<number> => {
-      const basePath = getApiBaseUrl();
       let successCount = 0;
 
       const results = await Promise.allSettled(
         sessionIds.map(async (sessionId) => {
-          const response = await fetch(
-            `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-            {
-              method: "PATCH",
-              headers: {
-                "Content-Type": "application/json",
-                ...getAuthHeader(),
-              },
-              body: JSON.stringify({ archived: false }),
-            },
-          );
+          const response = await requestSessionMutation(sessionId, "PATCH", {
+            archived: false,
+          });
           if (!response.ok) {
             throw new Error("Failed to unarchive");
           }
@@ -1174,6 +1392,10 @@ export function useSessions(): UseSessionsReturn {
       }
 
       if (successfulIds.length > 0) {
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        // Same guard as unarchiveSession, per affected session.
+        bumpSessionRefreshGenerations(successfulIds);
         setArchivedSessions((current) =>
           current.filter((s) => !successfulIds.includes(s.sessionId)),
         );
@@ -1182,7 +1404,7 @@ export function useSessions(): UseSessionsReturn {
 
       return successCount;
     },
-    [refreshSessions],
+    [refreshSessions, bumpSessionRefreshGenerations],
   );
 
   /**
@@ -1191,18 +1413,11 @@ export function useSessions(): UseSessionsReturn {
    */
   const bulkDeleteSessions = useCallback(
     async (sessionIds: string[]): Promise<number> => {
-      const basePath = getApiBaseUrl();
       let successCount = 0;
 
       const results = await Promise.allSettled(
         sessionIds.map(async (sessionId) => {
-          const response = await fetch(
-            `${basePath}/api/sessions/${encodeURIComponent(sessionId)}`,
-            {
-              method: "DELETE",
-              headers: getAuthHeader(),
-            },
-          );
+          const response = await requestSessionMutation(sessionId, "DELETE");
           if (!response.ok) {
             throw new Error("Failed to delete");
           }
@@ -1219,18 +1434,39 @@ export function useSessions(): UseSessionsReturn {
       }
 
       if (successfulIds.length > 0) {
-        setSessions((current) => {
-          const next = current.filter(
-            (s) => !successfulIds.includes(s.sessionId),
-          );
-          if (successfulIds.includes(selectedSessionId)) {
-            if (next.length > 0) {
-              setSelectedSessionId(next[0].sessionId);
-            } else {
-              setSelectedSessionId("");
-            }
+        const next = sessionsRef.current.filter(
+          (session) => !successfulIds.includes(session.sessionId),
+        );
+        // Pre-delete active ids, snapshotted from the same pre-delete
+        // snapshot as `next` and before any dispatch: reading sessionsRef
+        // inside the selection updater would race React's evaluation
+        // timing (the ref is re-synced to the filtered list once the
+        // component re-renders).
+        const activeIdsBeforeDelete = new Set(
+          sessionsRef.current.map((session) => session.sessionId),
+        );
+        listMutationGenerationRef.current += 1;
+        archivedMutationGenerationRef.current += 1;
+        bumpSessionRefreshGenerations(successfulIds);
+        setSessions((current) =>
+          current.filter(
+            (session) => !successfulIds.includes(session.sessionId),
+          ),
+        );
+        // Same active-vs-archived semantics as deleteSession: deleting an
+        // archived-only selected session clears the selection instead of
+        // jumping to an unrelated active session. The pure updater reads
+        // the latest selection, not the one captured before the await.
+        setSelectedSessionId((current) => {
+          if (!successfulIds.includes(current)) {
+            return current;
           }
-          return next;
+          return selectionAfterSessionDelete(
+            current,
+            current,
+            next,
+            !activeIdsBeforeDelete.has(current),
+          );
         });
         setArchivedSessions((current) =>
           current.filter((s) => !successfulIds.includes(s.sessionId)),
@@ -1239,7 +1475,7 @@ export function useSessions(): UseSessionsReturn {
 
       return successCount;
     },
-    [selectedSessionId],
+    [bumpSessionRefreshGenerations],
   );
 
   /**
@@ -1249,28 +1485,22 @@ export function useSessions(): UseSessionsReturn {
   const forkSession = useCallback(
     async (sessionId: string, turnIndex: number): Promise<Session> => {
       try {
-        const basePath = getApiBaseUrl();
-        const response = await fetch(
-          `${basePath}/api/sessions/${encodeURIComponent(sessionId)}/fork`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...getAuthHeader(),
-            },
-            body: JSON.stringify({ turn_index: turnIndex }),
-          },
+        const response = await requestSessionMutation(
+          sessionId,
+          "POST",
+          { turn_index: turnIndex },
+          "/fork",
         );
 
         if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.detail || "Failed to fork session");
+          await throwSessionMutationError(response, "Failed to fork session");
         }
 
         const sessionData = await response.json();
         const session = SessionFromJSON(sessionData);
 
-        // Add to sessions list
+        // Invalidate in-flight list refreshes, then add to sessions list
+        listMutationGenerationRef.current += 1;
         setSessions((current) => [session, ...current]);
 
         // Auto-select the new session

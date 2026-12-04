@@ -4,8 +4,10 @@ import { describe, it } from "node:test";
 import {
   type QueueState,
   type QueuedItem,
+  enqueueTo,
   forgetSession,
   initialQueueState,
+  requeueFrontTo,
   selectSession,
   withActiveQueue,
 } from "./queue-state.ts";
@@ -67,5 +69,39 @@ describe("per-session message queue", () => {
     const inA = queued("a", "1");
 
     assert.equal(selectSession(inA, "a"), inA);
+  });
+
+  it("enqueueTo targets the given session, not the active one", () => {
+    const inB = selectSession(queued("a", "1"), "b");
+
+    const after = enqueueTo(inB, "a", item("2"));
+
+    // The open session's view is untouched ...
+    assert.deepEqual(after.queue, []);
+    // ... and the message waits in the session it was sent from.
+    assert.deepEqual(
+      selectSession(after, "a").queue.map((q) => q.id),
+      ["1", "2"],
+    );
+  });
+
+  it("requeueFrontTo returns the message to its own session's head", () => {
+    const inB = selectSession(queued("a", "1"), "b");
+
+    const after = requeueFrontTo(inB, "a", item("0"));
+
+    assert.deepEqual(
+      selectSession(after, "a").queue.map((q) => q.id),
+      ["0", "1"],
+    );
+  });
+
+  it("enqueueTo keeps the active queue in sync when targeting it", () => {
+    const after = enqueueTo(queued("a", "1"), "a", item("2"));
+
+    assert.deepEqual(
+      after.queue.map((q) => q.id),
+      ["1", "2"],
+    );
   });
 });
