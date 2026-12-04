@@ -53,6 +53,8 @@ class TaskSpec(BaseModel):
     cwd: str | None = None
     timeout_s: int | None = None
     kind_payload: dict[str, Any] | None = None
+    notify_on_terminal: bool = True
+    """Whether terminal completion should publish a background-task notification."""
 
 
 class TaskRuntime(BaseModel):
@@ -70,6 +72,7 @@ class TaskRuntime(BaseModel):
     interrupted: bool = False
     timed_out: bool = False
     failure_reason: str | None = None
+    failure_brief: str | None = None
 
 
 class TaskControl(BaseModel):

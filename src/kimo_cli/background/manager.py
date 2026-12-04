@@ -292,6 +292,7 @@ class BackgroundTaskManager:
         model_override: str | None,
         timeout_s: int | None = None,
         resumed: bool = False,
+        notify_on_terminal: bool = True,
     ) -> TaskView:
         from .agent_runner import BackgroundAgentRunner
 
@@ -329,6 +330,7 @@ class BackgroundTaskManager:
                 "model_override": model_override,
                 "launch_mode": "background",
             },
+            notify_on_terminal=notify_on_terminal,
         )
         self._store.create_task(spec)
         runtime = self._store.read_runtime(task_id)
@@ -372,6 +374,13 @@ class BackgroundTaskManager:
 
         task.add_done_callback(_on_runner_done)
         return self._store.merged_view(task_id)
+
+    def set_terminal_notification(self, task_id: str, *, enabled: bool) -> None:
+        """Enable/disable terminal notification for a task without changing runtime state."""
+        spec = self._store.read_spec(task_id)
+        if spec.notify_on_terminal == enabled:
+            return
+        self._store.write_spec(spec.model_copy(update={"notify_on_terminal": enabled}))
 
     def list_tasks(
         self,
@@ -688,6 +697,8 @@ class BackgroundTaskManager:
         for view in self._store.list_views():
             if not is_terminal_status(view.runtime.status):
                 continue
+            if not view.spec.notify_on_terminal:
+                continue
 
             status = view.runtime.status
             terminal_reason = "timed_out" if view.runtime.timed_out else status
@@ -860,7 +871,7 @@ class BackgroundTaskManager:
             duration = runtime.finished_at - runtime.started_at
             track("background_task_completed", success=True, duration_s=duration)
 
-    def _mark_task_failed(self, task_id: str, reason: str) -> None:
+    def _mark_task_failed(self, task_id: str, reason: str, *, brief: str | None = None) -> None:
         runtime = self._store.read_runtime(task_id)
         if is_terminal_status(runtime.status):
             return
@@ -868,6 +879,7 @@ class BackgroundTaskManager:
         runtime.updated_at = time.time()
         runtime.finished_at = runtime.updated_at
         runtime.failure_reason = reason
+        runtime.failure_brief = brief
         self._store.write_runtime(task_id, runtime)
         from kimo_cli.telemetry import track
 

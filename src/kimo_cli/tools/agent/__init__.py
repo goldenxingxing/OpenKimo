@@ -1,28 +1,31 @@
+from __future__ import annotations
+
 import asyncio
-import contextlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
-from kosong.tooling import CallableTool2, ToolError, ToolReturnValue
+from kaos.path import KaosPath
+from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from pydantic import BaseModel, Field
 
+from kimo_cli.background.models import TaskView, is_terminal_status
 from kimo_cli.soul.agent import Runtime
 from kimo_cli.soul.toolset import get_current_tool_call_or_none
 from kimo_cli.subagents.models import AgentLaunchSpec, AgentTypeDefinition
-from kimo_cli.subagents.runner import ForegroundRunRequest, ForegroundSubagentRunner
 from kimo_cli.tools.utils import load_desc
 from kimo_cli.utils.logging import logger
 
-NAME = "Agent"
-
-#: Both foreground and background agent runs share this cap, so one constant
-#: describes the ``timeout`` field below.
-MAX_AGENT_TIMEOUT = 60 * 60  # 1 hour
+MAX_AGENT_TIMEOUT = 60 * 60  # 1 hour — shared cap for foreground and background.
 
 
 class Params(BaseModel):
-    description: str = Field(description="A short (3-5 word) description of the task")
-    prompt: str = Field(description="The task for the agent to perform")
+    description: str = Field(
+        description="A short (3-5 word) description of the task",
+    )
+    prompt: str = Field(
+        description="The task for the agent to perform",
+    )
     subagent_type: str = Field(
         default="coder",
         description="The built-in agent type to use. Defaults to `coder`.",
@@ -64,17 +67,30 @@ class Params(BaseModel):
         return self.timeout
 
 
+class _LaunchError(Exception):
+    def __init__(self, message: str, brief: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.brief = brief
+
+
+@dataclass(frozen=True)
+class _LaunchedAgentTask:
+    view: TaskView
+    agent_id: str
+    actual_type: str
+    resumed: bool
+
+
 class AgentTool(CallableTool2[Params]):
-    name: str = NAME
+    name: str = "Agent"
     params: type[Params] = Params
 
     def __init__(self, runtime: Runtime):
         super().__init__(
             description=load_desc(
                 Path(__file__).parent / "description.md",
-                {
-                    "BUILTIN_AGENT_TYPES_MD": self._builtin_type_lines(runtime),
-                },
+                {"BUILTIN_AGENT_TYPES_MD": self._builtin_type_lines(runtime)},
             )
         )
         self._runtime = runtime
@@ -120,167 +136,267 @@ class AgentTool(CallableTool2[Params]):
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
+        # Subagents cannot launch other subagents.
         if self._runtime.role != "root":
             return ToolError(
                 message="Subagents cannot launch other subagents.",
                 brief="Agent unavailable",
             )
-        if params.model is not None and params.model not in self._runtime.config.models:
+
+        # Reject non-coder subagent types with model overrides.
+        # Built-in types other than "coder" should use their default model.
+        # NOTE: this restriction was wrong — explore (and other types) legitimately
+        # accept a model override (e.g. an e2e config maps a distinct provider).
+        # Removed; model override is allowed for any type, validated below.
+
+        # Validate model alias against configured models
+        if params.model and params.model not in self._runtime.config.models:
             return ToolError(
                 message=f"Unknown model alias: {params.model}",
                 brief="Invalid model alias",
             )
+
+        # Validate path-like resume values before dispatching to foreground/background paths.
+        if params.resume:
+            resume_path = KaosPath(params.resume)
+            if resume_path.is_absolute() or ".." in resume_path._path.parts:
+                return ToolError(
+                    message=(
+                        f"Invalid agent id: {params.resume}. "
+                        "Expected a short id like `a1b2c3d4`, not a path."
+                    ),
+                    brief="Invalid agent id",
+                )
+
         if params.run_in_background:
             return await self._run_in_background(params)
-        timeout = params.effective_timeout
-        try:
-            runner = ForegroundSubagentRunner(self._runtime)
-            req = ForegroundRunRequest(
-                description=params.description,
-                prompt=params.prompt,
-                requested_type=params.subagent_type or "coder",
-                model=params.model,
-                resume=params.resume,
-            )
-            if timeout is not None:
-                # Use asyncio.wait rather than wait_for so a task-level deadline
-                # can be distinguished from an internal TimeoutError raised by
-                # the runner itself. wait_for loses that distinction because its
-                # own TimeoutError has no reliable __cause__/__context__ marker.
-                task = asyncio.create_task(runner.run(req))
-                try:
-                    done, _ = await asyncio.wait({task}, timeout=timeout)
-                except asyncio.CancelledError:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-                    raise
-                if not done:
-                    if task.done():
-                        return await task
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-                    logger.warning("Foreground agent timed out after {t}s", t=timeout)
-                    return ToolError(
-                        message=f"Agent timed out after {timeout}s.",
-                        brief=f"Agent timed out ({timeout}s)",
+        return await self._run_foreground(params)
+
+    def _launch_agent_task(
+        self,
+        params: Params,
+        *,
+        notify_on_terminal: bool,
+        require_tool_call_context: bool = True,
+    ) -> _LaunchedAgentTask:
+        """Launch an agent through the background task manager.
+
+        Both explicit background agents and interruptible foreground agents use
+        this path so the task store, approval source, output format, timeout,
+        and resume semantics stay identical.
+        """
+        assert self._runtime.subagent_store is not None
+        tool_call = get_current_tool_call_or_none()
+        if tool_call is None:
+            if require_tool_call_context:
+                raise _LaunchError(
+                    "Background agent requires a tool call context.",
+                    "No tool call context",
+                )
+            import uuid
+
+            tool_call_id = f"foreground-{uuid.uuid4().hex[:12]}"
+        else:
+            tool_call_id = tool_call.id
+
+        requested_type = params.subagent_type or "coder"
+        resumed = params.resume is not None
+        if params.resume:
+            record = self._runtime.subagent_store.require_instance(params.resume)
+            if record.status in {"running_foreground", "running_background"}:
+                raise _LaunchError(
+                    f"Agent instance {record.agent_id} is still {record.status} and cannot "
+                    "be resumed concurrently.",
+                    "Agent already running",
+                )
+            actual_type = record.subagent_type
+            agent_id = record.agent_id
+            # Validate the effective model for resumed instances — the model
+            # stored in the launch spec may have been removed from config since
+            # the instance was created.  params.model is already validated in
+            # __call__, so only check the stored effective_model fallback here.
+            if params.model is None:
+                type_def = self._runtime.labor_market.require_builtin_type(actual_type)
+                effective = record.launch_spec.effective_model or type_def.default_model
+                if effective is not None and effective not in self._runtime.config.models:
+                    raise _LaunchError(
+                        f"Unknown model alias: {effective}",
+                        "Invalid model alias",
                     )
-                return await task
-            return await runner.run(req)
-        except TimeoutError as exc:
-            # Internal timeout (e.g. aiohttp request) — treat as generic failure.
-            logger.exception("Foreground agent run failed")
-            return ToolError(message=f"Failed to run agent: {exc}", brief="Agent failed")
-        except Exception as exc:
-            logger.exception("Foreground agent run failed")
-            return ToolError(message=f"Failed to run agent: {exc}", brief="Agent failed")
+        else:
+            actual_type = requested_type
+            import uuid
+
+            agent_id = f"a{uuid.uuid4().hex[:8]}"
+            record = None
+
+        bg_type_def = self._runtime.labor_market.require_builtin_type(actual_type)
+        if not bg_type_def.supports_background:
+            raise _LaunchError(
+                f"Subagent type `{actual_type}` does not support background execution.",
+                "Background not supported",
+            )
+
+        created_instance = False
+        if record is None:
+            type_def = self._runtime.labor_market.require_builtin_type(actual_type)
+            self._runtime.subagent_store.create_instance(
+                agent_id=agent_id,
+                description=params.description.strip(),
+                launch_spec=AgentLaunchSpec(
+                    agent_id=agent_id,
+                    subagent_type=actual_type,
+                    model_override=params.model,
+                    effective_model=params.model or type_def.default_model,
+                ),
+            )
+            created_instance = True
+
+        # Mark running_background synchronously before dispatching the
+        # async task so that concurrent resume attempts see the guard
+        # immediately (asyncio.create_task only queues the coroutine).
+        self._runtime.subagent_store.update_instance(
+            agent_id,
+            status="running_background",
+        )
+        try:
+            view = self._runtime.background_tasks.create_agent_task(
+                agent_id=agent_id,
+                subagent_type=actual_type,
+                prompt=params.prompt,
+                description=params.description.strip(),
+                tool_call_id=tool_call_id,
+                model_override=params.model,
+                timeout_s=params.effective_timeout,
+                resumed=resumed,
+                notify_on_terminal=notify_on_terminal,
+            )
+        except Exception:
+            self._runtime.subagent_store.update_instance(
+                agent_id,
+                status="idle",
+            )
+            if created_instance:
+                self._runtime.subagent_store.delete_instance(agent_id)
+            raise
+        return _LaunchedAgentTask(
+            view=view,
+            agent_id=agent_id,
+            actual_type=actual_type,
+            resumed=resumed,
+        )
+
+    async def _run_foreground(self, params: Params) -> ToolReturnValue:
+        """Run an agent synchronously while remaining interruptible.
+
+        The subagent itself is a background task, but this tool call parks in
+        ``BackgroundTaskManager.wait()``.  That makes WireServer advertise
+        ``waiting_on_background=True``; a user prompt can then replace the
+        parked parent turn while the subagent keeps running.
+        """
+        try:
+            launched = self._launch_agent_task(
+                params,
+                notify_on_terminal=False,
+                require_tool_call_context=False,
+            )
+        except _LaunchError as exc:
+            return ToolError(message=exc.message, brief="Agent failed")
+        except FileNotFoundError as exc:
+            return ToolError(message=str(exc), brief="Agent not found")
+        except KeyError as exc:
+            return ToolError(message=str(exc), brief="Invalid subagent type")
+        except RuntimeError as exc:
+            logger.exception("Foreground agent launch failed")
+            return ToolError(message=str(exc), brief="Agent start failed")
+
+        manager = self._runtime.background_tasks
+        task_id = launched.view.spec.id
+        try:
+            while True:
+                view = await manager.wait(task_id, timeout_s=30)
+                if is_terminal_status(view.runtime.status):
+                    break
+        except asyncio.CancelledError:
+            # The parent turn is being replaced, but the subagent should keep
+            # running. Re-enable the terminal notification so its eventual
+            # result still reaches the user.
+            try:
+                current = manager.get_task(task_id)
+                if current is None or not is_terminal_status(current.runtime.status):
+                    manager.set_terminal_notification(task_id, enabled=True)
+            except Exception:
+                logger.warning(
+                    "Failed to re-enable terminal notification for {task_id}",
+                    task_id=task_id,
+                )
+            raise
+
+        output = self._read_task_output(task_id)
+        summary = self._extract_summary(output)
+        if view.runtime.status != "completed":
+            reason = (
+                view.runtime.failure_reason
+                or f"Agent task ended with status {view.runtime.status}."
+            )
+            brief = view.runtime.failure_brief
+            if brief is None:
+                brief = "Agent timed out" if view.runtime.timed_out else "Agent failed"
+                if view.runtime.status == "killed":
+                    brief = "Agent killed"
+                elif view.runtime.status == "lost":
+                    brief = "Agent lost"
+            return ToolError(message=reason, brief=brief)
+
+        if not summary:
+            return ToolError(
+                message="Agent completed but produced no output.",
+                brief="Empty agent output",
+            )
+
+        lines = [
+            f"agent_id: {launched.agent_id}",
+            "resumed: true" if launched.resumed else "resumed: false",
+        ]
+        if (
+            launched.resumed
+            and params.subagent_type
+            and params.subagent_type != launched.actual_type
+        ):
+            lines.append(f"requested_subagent_type: {params.subagent_type}")
+        lines.extend(
+            [
+                f"actual_subagent_type: {launched.actual_type}",
+                "status: completed",
+                "",
+                "[summary]",
+                summary,
+            ]
+        )
+        checkpoint_block = await manager.checkpoint_block_for_task(task_id)
+        if checkpoint_block:
+            lines.extend(["", checkpoint_block])
+        return ToolOk(output="\n".join(lines))
 
     async def _run_in_background(self, params: Params) -> ToolReturnValue:
         assert self._runtime.subagent_store is not None
         try:
-            tool_call = get_current_tool_call_or_none()
-            if tool_call is None:
-                return ToolError(
-                    message="Background agent requires a tool call context.",
-                    brief="No tool call context",
-                )
-
-            requested_type = params.subagent_type or "coder"
-            if params.resume:
-                record = self._runtime.subagent_store.require_instance(params.resume)
-                if record.status in {"running_foreground", "running_background"}:
-                    return ToolError(
-                        message=(
-                            f"Agent instance {record.agent_id} is still {record.status} and cannot "
-                            "be resumed concurrently."
-                        ),
-                        brief="Agent already running",
-                    )
-                actual_type = record.subagent_type
-                agent_id = record.agent_id
-                # Validate the effective model for resumed instances — the model
-                # stored in the launch spec may have been removed from config since
-                # the instance was created.  params.model is already validated in
-                # __call__, so only check the stored effective_model fallback here.
-                if params.model is None:
-                    type_def = self._runtime.labor_market.require_builtin_type(actual_type)
-                    effective = record.launch_spec.effective_model or type_def.default_model
-                    if effective is not None and effective not in self._runtime.config.models:
-                        return ToolError(
-                            message=f"Unknown model alias: {effective}",
-                            brief="Invalid model alias",
-                        )
-            else:
-                actual_type = requested_type
-                import uuid
-
-                agent_id = f"a{uuid.uuid4().hex[:8]}"
-                record = None
-
-            bg_type_def = self._runtime.labor_market.require_builtin_type(actual_type)
-            if not bg_type_def.supports_background:
-                return ToolError(
-                    message=f"Subagent type `{actual_type}` does not support background execution.",
-                    brief="Background not supported",
-                )
-
-            created_instance = False
-            if not params.resume:
-                type_def = self._runtime.labor_market.require_builtin_type(actual_type)
-                self._runtime.subagent_store.create_instance(
-                    agent_id=agent_id,
-                    description=params.description.strip(),
-                    launch_spec=AgentLaunchSpec(
-                        agent_id=agent_id,
-                        subagent_type=actual_type,
-                        model_override=params.model,
-                        effective_model=params.model or type_def.default_model,
-                    ),
-                )
-                created_instance = True
-
-            # Mark running_background synchronously before dispatching the
-            # async task so that concurrent resume attempts see the guard
-            # immediately (asyncio.create_task only queues the coroutine).
-            self._runtime.subagent_store.update_instance(
-                agent_id,
-                status="running_background",
-            )
-            try:
-                view = self._runtime.background_tasks.create_agent_task(
-                    agent_id=agent_id,
-                    subagent_type=actual_type,
-                    prompt=params.prompt,
-                    description=params.description.strip(),
-                    tool_call_id=tool_call.id,
-                    model_override=params.model,
-                    timeout_s=params.effective_timeout,
-                    resumed=params.resume is not None,
-                )
-            except Exception:
-                self._runtime.subagent_store.update_instance(
-                    agent_id,
-                    status="idle",
-                )
-                if created_instance:
-                    self._runtime.subagent_store.delete_instance(agent_id)
-                raise
+            launched = self._launch_agent_task(params, notify_on_terminal=True)
             lines = [
-                f"task_id: {view.spec.id}",
-                f"kind: {view.spec.kind}",
-                f"status: {view.runtime.status}",
-                f"description: {view.spec.description}",
-                f"agent_id: {agent_id}",
-                f"actual_subagent_type: {actual_type}",
+                f"task_id: {launched.view.spec.id}",
+                f"kind: {launched.view.spec.kind}",
+                f"status: {launched.view.runtime.status}",
+                f"description: {launched.view.spec.description}",
+                f"agent_id: {launched.agent_id}",
+                f"actual_subagent_type: {launched.actual_type}",
                 "automatic_notification: true",
                 "next_step: You will be automatically notified when it completes.",
                 (
                     "next_step: Use TaskOutput with this task_id for a non-blocking status/output "
                     "snapshot. Only set block=true when you intentionally want to wait."
                 ),
-                f'resume_hint: Use Agent(resume="{agent_id}", prompt="...") to continue this '
-                "instance later.",
+                f'resume_hint: Use Agent(resume="{launched.agent_id}", prompt="...") to '
+                "continue this instance later.",
             ]
             return ToolReturnValue(
                 is_error=False,
@@ -288,6 +404,8 @@ class AgentTool(CallableTool2[Params]):
                 message="Background task started.",
                 display=[],
             )
+        except _LaunchError as exc:
+            return ToolError(message=exc.message, brief=exc.brief)
         except FileNotFoundError as exc:
             return ToolError(message=str(exc), brief="Agent not found")
         except KeyError as exc:
@@ -295,6 +413,23 @@ class AgentTool(CallableTool2[Params]):
         except RuntimeError as exc:
             logger.exception("Background agent launch failed")
             return ToolError(message=str(exc), brief="Background start failed")
+
+    def _read_task_output(self, task_id: str) -> str:
+        output_path = self._runtime.background_tasks.resolve_output_path(task_id)
+        try:
+            return output_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _extract_summary(output: str) -> str:
+        marker = "\n[summary]\n"
+        idx = output.rfind(marker)
+        if idx >= 0:
+            return output[idx + len(marker) :].strip()
+        if output.startswith("[summary]\n"):
+            return output[len("[summary]\n") :].strip()
+        return ""
 
 
 Agent = AgentTool

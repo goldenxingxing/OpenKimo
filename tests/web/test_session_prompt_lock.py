@@ -99,3 +99,50 @@ async def test_second_websocket_prompt_waits_for_handoff_then_sees_busy() -> Non
     error = json.loads(second_socket.messages[0])
     assert error["id"] == "second"
     assert error["error"]["message"].startswith("Session is busy")
+
+
+@pytest.mark.anyio
+async def test_busy_with_waiting_on_background_allows_prompt() -> None:
+    """A turn parked on a background task accepts a new prompt (interrupt)."""
+    process = _Process()
+    process.status = SimpleNamespace(state="busy")
+    process.in_flight.add("current")
+    process.waiting_on_background = True
+    process.release_first_send.set()
+    socket = _Socket()
+    message, raw = _prompt("p1")
+
+    result = await sessions_api._send_session_prompt(
+        process,
+        cast("WebSocket", socket),
+        message,
+        raw,
+    )
+
+    assert result is True
+    assert process.sent == [raw]
+    assert socket.messages == []
+
+
+@pytest.mark.anyio
+async def test_busy_without_waiting_on_background_refuses() -> None:
+    """A busy turn doing substantive work refuses a new prompt."""
+    process = _Process()
+    process.status = SimpleNamespace(state="busy")
+    process.in_flight.add("current")
+    process.waiting_on_background = False
+    socket = _Socket()
+    message, raw = _prompt("p1")
+
+    result = await sessions_api._send_session_prompt(
+        process,
+        cast("WebSocket", socket),
+        message,
+        raw,
+    )
+
+    assert result is False
+    assert process.sent == []
+    assert len(socket.messages) == 1
+    error = json.loads(socket.messages[0])
+    assert error["error"]["message"].startswith("Session is busy")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kimo_cli.approval_runtime import (
@@ -94,7 +95,7 @@ class BackgroundAgentRunner:
                 # Internal timeout (e.g. aiohttp request) — treat as generic failure
                 logger.exception("Background agent runner failed")
                 self._runtime.subagent_store.update_instance(self._agent_id, status="failed")
-                self._manager._mark_task_failed(self._task_id, str(exc))
+                self._manager._mark_task_failed(self._task_id, str(exc), brief="Agent run error")
                 output.error(str(exc))
         except asyncio.CancelledError:
             self._runtime.subagent_store.update_instance(self._agent_id, status="killed")
@@ -111,7 +112,7 @@ class BackgroundAgentRunner:
         except Exception as exc:
             logger.exception("Background agent runner failed")
             self._runtime.subagent_store.update_instance(self._agent_id, status="failed")
-            self._manager._mark_task_failed(self._task_id, str(exc))
+            self._manager._mark_task_failed(self._task_id, str(exc), brief="Agent run error")
             output.error(str(exc))
         finally:
             # Whatever happens in approval cleanup below, the dict pop must
@@ -164,11 +165,30 @@ class BackgroundAgentRunner:
             on_stage=output.stage,
         )
 
+        # Propagate the parent hook engine to the subagent so SubagentStart /
+        # SubagentStop hooks fire for foreground and background runs alike.
+        if self._runtime.hook_engine is not None:
+            soul.set_hook_engine(self._runtime.hook_engine)
+
         async def _ui_loop_fn(wire: Wire) -> None:
             wire_ui = wire.ui_side(merge=True)
             while True:
                 msg = await wire_ui.receive()
                 output.write_wire_message(msg)
+
+        hook_engine = soul.hook_engine
+        from kimo_cli.hooks import events as hook_events
+
+        await hook_engine.trigger(
+            "SubagentStart",
+            matcher_value=self._subagent_type,
+            input_data=hook_events.subagent_start(
+                session_id=self._runtime.session.id,
+                cwd=str(Path.cwd()),
+                agent_name=self._subagent_type,
+                prompt=self._prompt[:500],
+            ),
+        )
 
         output.stage("run_soul_start")
         final_response, failure = await run_with_summary_continuation(
@@ -178,7 +198,7 @@ class BackgroundAgentRunner:
             self._runtime.subagent_store.wire_path(self._agent_id),
         )
         if failure is not None:
-            self._manager._mark_task_failed(self._task_id, failure.message)
+            self._manager._mark_task_failed(self._task_id, failure.message, brief=failure.brief)
             self._runtime.subagent_store.update_instance(self._agent_id, status="failed")
             output.stage(f"failed: {failure.brief}")
             self._manager.store.delete_wiki_evidence_manifest(self._task_id)
@@ -187,12 +207,22 @@ class BackgroundAgentRunner:
 
         if final_response is None:
             self._manager._mark_task_failed(
-                self._task_id, "Agent completed but produced no output."
+                self._task_id, "Agent completed but produced no output.", brief="Empty agent output"
             )
             self._runtime.subagent_store.update_instance(self._agent_id, status="failed")
             output.stage("failed: empty output")
             self._manager.store.delete_wiki_evidence_manifest(self._task_id)
             return
+        hook_engine.fire_and_forget_trigger(
+            "SubagentStop",
+            matcher_value=self._subagent_type,
+            input_data=hook_events.subagent_stop(
+                session_id=self._runtime.session.id,
+                cwd=str(Path.cwd()),
+                agent_name=self._subagent_type,
+                response=(final_response or "")[:500],
+            ),
+        )
         output.summary(final_response)
         self._runtime.subagent_store.update_instance(self._agent_id, status="idle")
         # Seal before the task turns terminal: a manifest must never be

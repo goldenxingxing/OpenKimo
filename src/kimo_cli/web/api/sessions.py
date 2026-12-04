@@ -9,8 +9,9 @@ import json
 import mimetypes
 import os
 import shutil
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -32,7 +33,12 @@ from kimo_cli.metadata import load_metadata, save_metadata
 from kimo_cli.session import Session as KimoCLISession
 from kimo_cli.share import get_share_dir
 from kimo_cli.utils.subprocess_env import get_clean_env
-from kimo_cli.web.auth import is_origin_allowed, is_private_ip, verify_token
+from kimo_cli.web.auth import (
+    is_origin_allowed,
+    is_private_ip,
+    parse_bearer_token,
+    verify_token,
+)
 from kimo_cli.web.models import (
     GenerateTitleRequest,
     GenerateTitleResponse,
@@ -68,7 +74,9 @@ work_dirs_router = APIRouter(prefix="/api/work-dirs", tags=["work-dirs"])
 agents_router = APIRouter(prefix="/api/agents", tags=["agents"])
 
 # Constants
-MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100MB
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB
+MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB, enforced inside the container too
+CONTAINER_FILE_CHUNK_SIZE = 1024 * 1024
 DEFAULT_MAX_PUBLIC_PATH_DEPTH = 6
 SENSITIVE_PATH_PARTS = {
     "id_rsa",
@@ -427,7 +435,8 @@ async def list_sessions(
 
         owner_filter = _ownerless_filter
 
-    sessions = load_sessions_page(
+    sessions = await asyncio.to_thread(
+        load_sessions_page,
         limit=limit,
         offset=offset,
         query=q,
@@ -539,7 +548,7 @@ async def get_session(
     runner: KimoCLIRunner = Depends(get_runner),
 ) -> Session | None:
     """Get a session by ID."""
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is not None:
         ensure_session_access(session, http_request)
         session_process = runner.get_session(session_id)
@@ -567,12 +576,14 @@ async def create_session(
     if request and request.work_dir:
         work_dir_path = Path(request.work_dir).expanduser().resolve()
         _ensure_work_dir_allowed(work_dir_path, current_user)
-        # Validate the directory exists
-        if not work_dir_path.exists():
+        # Validate the directory exists. Stat/mkdir are blocking syscalls;
+        # keep them off the event loop so one slow filesystem cannot stall
+        # every other session on this server.
+        if not await asyncio.to_thread(work_dir_path.exists):
             if request.create_dir:
                 # Auto-create the directory
                 try:
-                    work_dir_path.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(work_dir_path.mkdir, parents=True, exist_ok=True)
                 except PermissionError as e:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
@@ -589,7 +600,7 @@ async def create_session(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Directory does not exist: {request.work_dir}",
                 )
-        if not work_dir_path.is_dir():
+        if not await asyncio.to_thread(work_dir_path.is_dir):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Path is not a directory: {request.work_dir}",
@@ -603,14 +614,14 @@ async def create_session(
                 default_path = _allowed_work_dir_roots(current_user)[0]
             else:
                 default_path = Path(default_dir).expanduser().resolve()
-            default_path.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(default_path.mkdir, parents=True, exist_ok=True)
             work_dir = KaosPath.unsafe_from_local_path(default_path)
         elif multi_user:
             # Never default a multi-user caller to the service account's home:
             # doing so would make every service-readable dotfile selectable.
             assert current_user is not None
             default_path = _allowed_work_dir_roots(current_user)[0]
-            default_path.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(default_path.mkdir, parents=True, exist_ok=True)
             work_dir = KaosPath.unsafe_from_local_path(default_path)
         else:
             work_dir = KaosPath.unsafe_from_local_path(Path.home())
@@ -618,7 +629,8 @@ async def create_session(
     # can reject early if the name is unknown.
     agent_spec_path: Path | None = None
     if request is not None and request.agent_name:
-        discovered = discover_user_agent_specs(Path(str(work_dir)))
+        # Discovery walks the filesystem looking for agent specs.
+        discovered = await asyncio.to_thread(discover_user_agent_specs, Path(str(work_dir)))
         match = next((d for d in discovered if d.name == request.agent_name), None)
         if match is None:
             raise HTTPException(
@@ -653,9 +665,9 @@ async def create_session(
             save_session_state as _save_state,
         )
 
-        _state = _load_state(kimo_cli_session.dir)
+        _state = await asyncio.to_thread(_load_state, kimo_cli_session.dir)
         _state.approval.yolo = request.yolo
-        _save_state(_state, kimo_cli_session.dir)
+        await asyncio.to_thread(_save_state, _state, kimo_cli_session.dir)
     context_file = kimo_cli_session.dir / "context.jsonl"
 
     # Persist per-session config (thinking override + model override + agent spec path)
@@ -667,24 +679,28 @@ async def create_session(
     if agent_spec_path is not None:
         _cfg["agent_spec_path"] = str(agent_spec_path)
     if _cfg:
-        (kimo_cli_session.dir / "session_config.json").write_text(
-            json.dumps(_cfg), encoding="utf-8"
+        await asyncio.to_thread(
+            (kimo_cli_session.dir / "session_config.json").write_text,
+            json.dumps(_cfg),
+            encoding="utf-8",
         )
 
     # Persist owner_id so session list filtering works correctly
     if current_user is not None:
         from kimo_cli.session_state import load_session_state, save_session_state
 
-        _state = load_session_state(kimo_cli_session.dir)
+        _state = await asyncio.to_thread(load_session_state, kimo_cli_session.dir)
         _state.owner_id = current_user["id"]
-        save_session_state(_state, kimo_cli_session.dir)
+        await asyncio.to_thread(save_session_state, _state, kimo_cli_session.dir)
 
     invalidate_sessions_cache()
     invalidate_work_dirs_cache()
     return Session(
         session_id=UUID(kimo_cli_session.id),
         title=kimo_cli_session.title,
-        last_updated=session_last_activity(kimo_cli_session.dir, context_file),
+        last_updated=await asyncio.to_thread(
+            session_last_activity, kimo_cli_session.dir, context_file
+        ),
         is_running=False,
         status=SessionStatus(
             session_id=UUID(kimo_cli_session.id),
@@ -735,10 +751,10 @@ async def upload_session_file(
     runner: KimoCLIRunner = Depends(get_runner),
 ) -> UploadSessionFileResponse:
     """Upload a file to a session."""
-    session = get_editable_session(session_id, runner, http_request)
+    session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     session_dir = session.kimo_cli_session.dir
     upload_dir = session_dir / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(upload_dir.mkdir, parents=True, exist_ok=True)
 
     # Read at most the limit plus one byte, so an oversized upload is rejected
     # before the whole body is buffered in memory.
@@ -757,7 +773,8 @@ async def upload_session_file(
         file_name = f"{name}_{file_name[:6]}{ext}"
 
     upload_path = upload_dir / file_name
-    upload_path.write_bytes(content)
+    # A 100 MiB synchronous write can stall every session on this event loop.
+    await asyncio.to_thread(upload_path.write_bytes, content)
 
     return UploadSessionFileResponse(
         path=str(upload_path),
@@ -781,7 +798,7 @@ async def append_ui_diagnostic(
     removed together with the session, and deliberately bypasses the busy check —
     the interesting state is exactly while a turn is streaming.
     """
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -803,6 +820,11 @@ async def append_ui_diagnostic(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+# Upload media types a browser would execute as active content in the
+# application's own origin; these are served as attachments instead of inline.
+_ACTIVE_UPLOAD_MEDIA_TYPES = frozenset({"text/html", "image/svg+xml", "application/xhtml+xml"})
+
+
 @router.get(
     "/{session_id}/uploads/{path:path}",
     summary="Get uploaded file from session uploads",
@@ -813,7 +835,7 @@ async def get_session_upload_file(
     http_request: Request,
 ) -> Response:
     """Get a file from a session's uploads directory."""
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -822,7 +844,8 @@ async def get_session_upload_file(
     ensure_session_access(session, http_request)
 
     uploads_dir = (session.kimo_cli_session.dir / "uploads").resolve()
-    if not uploads_dir.exists():
+    uploads_dir_exists = await asyncio.to_thread(uploads_dir.exists)
+    if not uploads_dir_exists:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Uploads directory not found",
@@ -835,7 +858,8 @@ async def get_session_upload_file(
             detail="Invalid path: path traversal not allowed",
         )
 
-    if not file_path.exists() or not file_path.is_file():
+    file_path_is_file = await asyncio.to_thread(file_path.is_file)
+    if not file_path_is_file:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found",
@@ -843,11 +867,19 @@ async def get_session_upload_file(
 
     media_type, _ = mimetypes.guess_type(file_path.name)
     encoded_filename = quote(file_path.name, safe="")
+    # Uploads are user-controlled bytes served from the application's own
+    # origin. Active content (HTML/SVG/XHTML) rendered inline would execute
+    # script with the viewer's credentials — the sibling get_session_file
+    # route already forces a download everywhere; here it is enough to force
+    # one for the active types and keep previews inline for the rest.
+    disposition = (
+        "attachment" if (media_type or "").lower() in _ACTIVE_UPLOAD_MEDIA_TYPES else "inline"
+    )
     return FileResponse(
         file_path,
         media_type=media_type or "application/octet-stream",
         headers={
-            "Content-Disposition": f"inline; filename*=UTF-8''{encoded_filename}",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{encoded_filename}",
         },
     )
 
@@ -877,7 +909,7 @@ async def _get_file_from_container(
             detail="Session container is not running",
         )
 
-    script = b"""import json, os, sys, base64
+    script = b"""import json, os, sys
 from pathlib import Path
 
 work_dir = Path(os.environ["_WORK_DIR"]).resolve()
@@ -893,6 +925,7 @@ except ValueError:
 
 restrict = os.environ.get("_RESTRICT") == "true"
 max_depth = int(os.environ.get("_MAX_DEPTH", "6"))
+max_file_size = int(os.environ["_MAX_FILE_SIZE"])
 sensitive_parts = set(json.loads(os.environ["_SENSITIVE_PARTS"]))
 sensitive_exts = set(json.loads(os.environ["_SENSITIVE_EXTS"]))
 
@@ -947,9 +980,19 @@ if file_path.is_dir():
     entries.sort(key=lambda x: (x["type"], x["name"]))
     print(json.dumps({"type": "directory", "entries": entries}))
 else:
-    data = file_path.read_bytes()
-    encoded = base64.b64encode(data).decode()
-    print(json.dumps({"type": "file", "name": file_path.name, "data": encoded}))
+    size = file_path.stat().st_size
+    if size > max_file_size:
+        print(json.dumps({"error": "toolarge"}))
+        sys.exit(0)
+    # A flushed JSON line carries metadata; the file itself follows as raw
+    # bytes. This avoids whole-file read/base64/JSON copies in the container.
+    header = json.dumps({"type": "file", "name": file_path.name, "size": size})
+    sys.stdout.buffer.write(header.encode() + b"\n")
+    sys.stdout.buffer.flush()
+    with file_path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
 """
 
     proc = await asyncio.create_subprocess_exec(
@@ -965,6 +1008,8 @@ else:
         "-e",
         f"_MAX_DEPTH={max_path_depth}",
         "-e",
+        f"_MAX_FILE_SIZE={MAX_DOWNLOAD_SIZE}",
+        "-e",
         f"_SENSITIVE_PARTS={json.dumps(list(SENSITIVE_PATH_PARTS))}",
         "-e",
         f"_SENSITIVE_EXTS={json.dumps(list(SENSITIVE_PATH_EXTENSIONS))}",
@@ -975,22 +1020,88 @@ else:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate(script)
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    stdin = proc.stdin
+    stdout = proc.stdout
+    stderr = proc.stderr
+    stdin.write(script)
+    await stdin.drain()
+    stdin.close()
+    # Drain stderr concurrently so a failing Docker command cannot deadlock.
+    stderr_task = asyncio.create_task(stderr.read())
 
-    if proc.returncode != 0:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to read from container: {stderr.decode()}",
-        )
+    async def finish_process() -> None:
+        returncode = await proc.wait()
+        stderr = await stderr_task
+        if returncode != 0:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to read from container: {stderr.decode()}",
+            )
 
+    async def abort_process() -> None:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        await proc.wait()
+        await stderr_task
+
+    header = await stdout.readline()
     try:
-        result = json.loads(stdout.decode())
-    except json.JSONDecodeError as e:
+        result = json.loads(header)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        await abort_process()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Invalid response from container: {e}",
         ) from e
 
+    if result.get("type") == "file":
+        name = result.get("name")
+        size = result.get("size")
+        if not isinstance(name, str) or not isinstance(size, int) or size < 0:
+            await abort_process()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Invalid file response from container",
+            )
+        if size > MAX_DOWNLOAD_SIZE:
+            await abort_process()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File too large (max {MAX_DOWNLOAD_SIZE // 1024 // 1024}MB)",
+            )
+
+        async def stream_file() -> AsyncIterator[bytes]:
+            remaining = size
+            try:
+                while chunk := await stdout.read(CONTAINER_FILE_CHUNK_SIZE):
+                    if len(chunk) > remaining:
+                        raise RuntimeError("Container file exceeded its declared size")
+                    remaining -= len(chunk)
+                    yield chunk
+                await finish_process()
+                if remaining:
+                    raise RuntimeError("Container file was truncated")
+            finally:
+                # A disconnected client cancels the stream; never leave docker
+                # exec running in that case.
+                await abort_process()
+
+        media_type, _ = mimetypes.guess_type(name)
+        encoded_filename = quote(name, safe="")
+        return StreamingResponse(
+            stream_file(),
+            media_type=media_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
+                "Content-Length": str(size),
+            },
+        )
+
+    await finish_process()
     error = result.get("error")
     if error == "traversal":
         raise HTTPException(
@@ -1017,17 +1128,18 @@ else:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Symbolic links are not allowed in public mode.",
         )
+    if error == "toolarge":
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File too large (max {MAX_DOWNLOAD_SIZE // 1024 // 1024}MB)",
+        )
 
     if result.get("type") == "directory":
         return Response(content=json.dumps(result["entries"]), media_type="application/json")
 
-    content = base64.b64decode(result["data"])
-    media_type, _ = mimetypes.guess_type(result["name"])
-    encoded_filename = quote(result["name"], safe="")
-    return Response(
-        content=content,
-        media_type=media_type or "application/octet-stream",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}"},
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Invalid response from container: missing file or directory result",
     )
 
 
@@ -1041,7 +1153,7 @@ async def get_session_file(
     request: Request,
 ) -> Response:
     """Get a file or list directory from session work directory."""
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1088,7 +1200,8 @@ async def get_session_file(
     # Additional security checks when restricting sensitive APIs
     if restrict_sensitive_apis:
         # Check for symlinks in the path
-        if _contains_symlink(requested_path, work_dir):
+        contains_symlink = await asyncio.to_thread(_contains_symlink, requested_path, work_dir)
+        if contains_symlink:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Symbolic links are not allowed in public mode.",
@@ -1103,53 +1216,94 @@ async def get_session_file(
 
     _ensure_public_file_access_allowed(rel_path, restrict_sensitive_apis, max_path_depth)
 
-    if not file_path.exists():
+    file_path_exists = await asyncio.to_thread(file_path.exists)
+    if not file_path_exists:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found",
         )
 
-    if file_path.is_dir():
-        result: list[dict[str, str | int]] = []
-        for subpath in file_path.iterdir():
-            if restrict_sensitive_apis:
-                rel_subpath = rel_path / subpath.name
-                if _is_sensitive_relative_path(rel_subpath):
-                    continue
-            if subpath.is_dir():
-                result.append({"name": subpath.name, "type": "directory"})
-            else:
-                try:
-                    size = subpath.stat().st_size
-                except OSError:
-                    size = 0
-                result.append({"name": subpath.name, "type": "file", "size": size})
-        result.sort(key=lambda x: (cast(str, x["type"]), cast(str, x["name"])))
+    file_path_is_dir = await asyncio.to_thread(file_path.is_dir)
+    if file_path_is_dir:
+        result = await asyncio.to_thread(
+            _list_directory_entries, file_path, rel_path, restrict_sensitive_apis
+        )
         return Response(content=json.dumps(result), media_type="application/json")
 
-    content = file_path.read_bytes()
     media_type, _ = mimetypes.guess_type(file_path.name)
     encoded_filename = quote(file_path.name, safe="")
-    return Response(
-        content=content,
+    return FileResponse(
+        file_path,
         media_type=media_type or "application/octet-stream",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}"},
     )
 
 
+def _list_directory_entries(
+    file_path: Path, rel_path: Path, restrict_sensitive_apis: bool
+) -> list[dict[str, str | int]]:
+    """Build one directory listing. Runs in a thread-pool worker: a large
+    directory is many blocking stat calls."""
+    result: list[dict[str, str | int]] = []
+    for subpath in file_path.iterdir():
+        if restrict_sensitive_apis:
+            rel_subpath = rel_path / subpath.name
+            if _is_sensitive_relative_path(rel_subpath):
+                continue
+        if subpath.is_dir():
+            result.append({"name": subpath.name, "type": "directory"})
+        else:
+            try:
+                size = subpath.stat().st_size
+            except OSError:
+                size = 0
+            result.append({"name": subpath.name, "type": "file", "size": size})
+    result.sort(key=lambda x: (cast(str, x["type"]), cast(str, x["name"])))
+    return result
+
+
 def _update_last_session_id(session: JointSession) -> None:
-    """Update last_session_id for the session's work directory."""
+    """Update last_session_id for the session's work directory.
+
+    Runs in a thread-pool worker (``asyncio.to_thread``), so the
+    read-modify-write of metadata.json needs its own lock: without one two
+    concurrent calls interleave load/save and the second save silently
+    drops the first call's update.
+    """
     kimo_session = session.kimo_cli_session
     work_dir = kimo_session.work_dir
 
-    metadata = load_metadata()
-    work_dir_meta = metadata.get_work_dir_meta(work_dir)
+    with _metadata_rmw_lock:
+        metadata = load_metadata()
+        work_dir_meta = metadata.get_work_dir_meta(work_dir)
 
-    if work_dir_meta is None:
-        work_dir_meta = metadata.new_work_dir_meta(work_dir)
+        if work_dir_meta is None:
+            work_dir_meta = metadata.new_work_dir_meta(work_dir)
 
-    work_dir_meta.last_session_id = kimo_session.id
-    save_metadata(metadata)
+        work_dir_meta.last_session_id = kimo_session.id
+        save_metadata(metadata)
+
+
+# Serializes every metadata.json read-modify-write done off the event loop
+# (``asyncio.to_thread`` in the websocket handler and in delete_session).
+_metadata_rmw_lock = threading.Lock()
+
+
+def _clear_last_session_id(work_dir_path: str) -> None:
+    """Clear last_session_id for a work dir in metadata.json.
+
+    Runs in a thread-pool worker (``asyncio.to_thread`` in delete_session):
+    the read-modify-write of metadata.json is blocking disk I/O, and the lock
+    stays here, inside the worker, where it serializes against the other
+    metadata RMW writers.
+    """
+    with _metadata_rmw_lock:
+        metadata = load_metadata()
+        for wd in metadata.work_dirs:
+            if wd.path == work_dir_path:
+                wd.last_session_id = None
+                break
+        save_metadata(metadata)
 
 
 @router.delete("/{session_id}", summary="Delete a session")
@@ -1159,23 +1313,49 @@ async def delete_session(
     runner: KimoCLIRunner = Depends(get_runner),
 ) -> None:
     """Delete a session."""
-    session = get_editable_session(session_id, runner, http_request)
+    session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     session_process = runner.get_session(session_id)
     if session_process is not None:
         await session_process.stop()
     await runner.forget_session(session_id)
     wd_meta = session.kimo_cli_session.work_dir_meta
     if wd_meta.last_session_id == str(session_id):
-        metadata = load_metadata()
-        for wd in metadata.work_dirs:
-            if wd.path == wd_meta.path:
-                wd.last_session_id = None
-                break
-        save_metadata(metadata)
+        # The metadata read-modify-write is blocking disk I/O; keep it (and
+        # its lock) off the event loop.
+        await asyncio.to_thread(_clear_last_session_id, wd_meta.path)
     session_dir = session.kimo_cli_session.dir
-    if session_dir.exists():
-        shutil.rmtree(session_dir)
+    context_file = session.kimo_cli_session.context_file
+
+    def _remove_session_dir() -> None:
+        if session_dir.exists():
+            shutil.rmtree(session_dir)
+        # The oldest layout kept the context file directly below the
+        # sessions root, outside session_dir. Deleting only the directory
+        # left that file behind, and the next index scan resurrected the
+        # "deleted" session from it.
+        if context_file.parent != session_dir:
+            with contextlib.suppress(OSError):
+                context_file.unlink()
+
+    # Recursive deletion can be slow; keep it off the event loop.
+    await asyncio.to_thread(_remove_session_dir)
     invalidate_sessions_cache()
+
+
+def _write_model_override(session_dir: Path, model: str) -> None:
+    """Persist the per-session model override. Runs in a thread-pool worker:
+    read-modify-write of session_config.json is blocking file I/O."""
+    cfg_file = session_dir / "session_config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_file.exists():
+        try:
+            loaded_cfg: Any = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_cfg, dict):
+                cfg = cast("dict[str, Any]", loaded_cfg)
+        except Exception:
+            cfg = {}
+    cfg["model"] = model
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
 
 
 @router.patch("/{session_id}", summary="Update session")
@@ -1193,7 +1373,7 @@ async def update_session(
     # keep the existing get_editable_session 400 behaviour.
     session_process = runner.get_session(session_id)
     if request.model is not None:
-        session = load_session_by_id(session_id)
+        session = await asyncio.to_thread(load_session_by_id, session_id)
         if session is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1215,51 +1395,69 @@ async def update_session(
                 detail=f"Model '{request.model}' not found in config",
             )
     else:
-        session = get_editable_session(session_id, runner, http_request)
+        session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     session_dir = session.kimo_cli_session.dir
-    state = load_session_state(session_dir)
+    state = await asyncio.to_thread(load_session_state, session_dir)
 
-    # Update title if provided
-    if request.title is not None:
-        state.custom_title = request.title
-        state.title_generated = True
+    async def _persist_updates() -> None:
+        """Persist title/archive and the model override.
 
-    # Update archived status if provided
-    if request.archived is not None:
-        state.archived = request.archived
-        if request.archived:
-            state.archived_at = time.time()
-            state.auto_archive_exempt = False
-        else:
-            state.archived_at = None
-            state.auto_archive_exempt = True
+        Only called once the update is known to be allowed (after the
+        in-lock busy re-check on the restart path), so a 409 never leaves
+        part of the PATCH on disk while the response says it failed.
+        """
+        # Update title if provided
+        if request.title is not None:
+            state.custom_title = request.title
+            state.title_generated = True
 
-    save_session_state(state, session_dir)
+        # Update archived status if provided
+        if request.archived is not None:
+            state.archived = request.archived
+            if request.archived:
+                state.archived_at = time.time()
+                state.auto_archive_exempt = False
+            else:
+                state.archived_at = None
+                state.auto_archive_exempt = True
 
-    # Update per-session model override if provided
-    if request.model is not None:
-        cfg_file = session_dir / "session_config.json"
-        cfg: dict[str, Any] = {}
-        if cfg_file.exists():
-            try:
-                loaded_cfg: Any = json.loads(cfg_file.read_text(encoding="utf-8"))
-                if isinstance(loaded_cfg, dict):
-                    cfg = cast("dict[str, Any]", loaded_cfg)
-            except Exception:
-                cfg = {}
-        cfg["model"] = request.model
-        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        await asyncio.to_thread(save_session_state, state, session_dir)
 
-        # Restart only this session's worker (when running and idle) so the
-        # new model takes effect; other sessions are untouched.
-        if session_process is not None and session_process.is_running:
+        # Update per-session model override if provided
+        if request.model is not None:
+            await asyncio.to_thread(_write_model_override, session_dir, request.model)
+
+    # A model override on a running worker needs a restart, and the restart
+    # path must first re-check busy under the prompt lock. Persist only after
+    # that re-check passes: writing title/archive/model first and then
+    # answering 409 would leave the "failed" switch half-applied on disk.
+    needs_restart = (
+        request.model is not None and session_process is not None and session_process.is_running
+    )
+    if needs_restart:
+        assert session_process is not None
+        # Serialize with the WebSocket prompt path: _send_session_prompt's
+        # busy check + send is indivisible under this per-session lock, so
+        # re-checking busy and restarting while holding it means no prompt
+        # can start a turn in the window between the idle check above and
+        # the restart killing the worker.
+        async with _prompt_lock_for(session_process):
+            if session_process.is_busy and session_process.status.state != "error":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Session is busy generating a response. "
+                    "Please wait for it to complete before switching model.",
+                )
+            await _persist_updates()
             await session_process.restart_worker(reason="model_update")
+    else:
+        await _persist_updates()
 
     # Invalidate cache to force reload
     invalidate_sessions_cache()
 
     # Return updated session
-    updated_session = load_session_by_id(session_id)
+    updated_session = await asyncio.to_thread(load_session_by_id, session_id)
     if updated_session is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1340,7 +1538,7 @@ async def fork_session_endpoint(
     """
     from kimo_cli.session_fork import fork_session as do_fork
 
-    source_session = get_editable_session(session_id, runner, http_request)
+    source_session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     source_dir = source_session.kimo_cli_session.dir
     work_dir = source_session.kimo_cli_session.work_dir
 
@@ -1363,21 +1561,31 @@ async def fork_session_endpoint(
     invalidate_sessions_cache()
     invalidate_work_dirs_cache()
 
-    from kimo_cli.metadata import load_metadata
-    from kimo_cli.session_state import load_session_state
+    def _load_forked_session_info() -> tuple[Path, str]:
+        """Runs in a thread-pool worker: metadata + session state reads."""
+        from kimo_cli.metadata import load_metadata
+        from kimo_cli.session_state import load_session_state
 
-    metadata = load_metadata()
-    work_dir_meta = metadata.get_work_dir_meta(work_dir)
-    assert work_dir_meta is not None
-    new_session_dir = work_dir_meta.sessions_dir / new_session_id
-    new_state = load_session_state(new_session_dir)
-    fork_title = new_state.custom_title or f"Fork: {source_title}"
+        metadata = load_metadata()
+        work_dir_meta = metadata.get_work_dir_meta(work_dir)
+        if work_dir_meta is None:
+            # An explicit HTTP error behaves identically under python -O; an
+            # assert would disappear and turn this into an AttributeError.
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Work directory metadata not found for the forked session",
+            )
+        new_session_dir = work_dir_meta.sessions_dir / new_session_id
+        new_state = load_session_state(new_session_dir)
+        return new_session_dir, new_state.custom_title or f"Fork: {source_title}"
+
+    new_session_dir, fork_title = await asyncio.to_thread(_load_forked_session_info)
 
     context_file = new_session_dir / "context.jsonl"
     return Session(
         session_id=UUID(new_session_id),
         title=fork_title,
-        last_updated=session_last_activity(new_session_dir, context_file),
+        last_updated=await asyncio.to_thread(session_last_activity, new_session_dir, context_file),
         is_running=False,
         status=SessionStatus(
             session_id=UUID(new_session_id),
@@ -1405,12 +1613,12 @@ async def generate_session_title(
     If request body is empty or parameters are missing, the backend will
     automatically read the first turn from wire.jsonl.
     """
-    session = get_editable_session(session_id, runner, http_request)
+    session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     session_dir = session.kimo_cli_session.dir
 
     from kimo_cli.session_state import load_session_state, save_session_state
 
-    state = load_session_state(session_dir)
+    state = await asyncio.to_thread(load_session_state, session_dir)
 
     # Check if title was already generated (avoid duplicate calls)
     if state.title_generated:
@@ -1421,7 +1629,7 @@ async def generate_session_title(
     assistant_response = request.assistant_response if request else None
 
     if not user_message or not assistant_response:
-        first_turn = extract_first_turn_from_wire(session_dir)
+        first_turn = await asyncio.to_thread(extract_first_turn_from_wire, session_dir)
         if first_turn:
             user_message, assistant_response = first_turn
 
@@ -1440,7 +1648,7 @@ async def generate_session_title(
 
     # If AI generation failed too many times, use fallback and mark as generated
     if state.title_generate_attempts >= 3:
-        fresh = load_session_state(session_dir)
+        fresh = await asyncio.to_thread(load_session_state, session_dir)
         # Respect a title finalized by another request/user action while we
         # were preparing a fallback.
         if fresh.title_generated:
@@ -1448,7 +1656,7 @@ async def generate_session_title(
             return GenerateTitleResponse(title=fresh.custom_title or "Untitled")
         fresh.custom_title = fallback_title
         fresh.title_generated = True
-        save_session_state(fresh, session_dir)
+        await asyncio.to_thread(save_session_state, fresh, session_dir)
         invalidate_sessions_cache()
         return GenerateTitleResponse(title=fallback_title)
 
@@ -1514,7 +1722,7 @@ Title:"""
 
     # Read-modify-write: reload fresh state to avoid overwriting
     # worker changes made during the LLM call
-    fresh = load_session_state(session_dir)
+    fresh = await asyncio.to_thread(load_session_state, session_dir)
     # Another request or manual rename may have finalized the title while the
     # LLM call was in flight. Preserve that newer title instead of clobbering it.
     if fresh.title_generated:
@@ -1525,7 +1733,7 @@ Title:"""
         fresh.title_generated = True
     else:
         fresh.title_generate_attempts = fresh.title_generate_attempts + 1
-    save_session_state(fresh, session_dir)
+    await asyncio.to_thread(save_session_state, fresh, session_dir)
 
     # Invalidate cache
     invalidate_sessions_cache()
@@ -1556,7 +1764,11 @@ async def _send_session_prompt(
 ) -> bool:
     """Check idle and hand one prompt to the runner as an indivisible API step."""
     async with _prompt_lock_for(session_process):
-        if session_process.is_busy and session_process.status.state != "error":
+        if (
+            session_process.is_busy
+            and session_process.status.state != "error"
+            and not getattr(session_process, "waiting_on_background", False)
+        ):
             await websocket.send_text(
                 JSONRPCErrorResponse(
                     id=in_message.id,
@@ -1579,6 +1791,42 @@ async def _send_session_prompt(
 
         await session_process.send_message(message)
         return True
+
+
+_WS_TOKEN_PROTOCOL = "kimo-token"
+_WS_AUTH_PROTOCOL_PREFIX = "kimo-auth."
+
+
+def _websocket_offered_protocols(websocket: WebSocket) -> list[str]:
+    offered = websocket.headers.get("sec-websocket-protocol")
+    if not offered:
+        return []
+    return [part.strip() for part in offered.split(",") if part.strip()]
+
+
+def _websocket_auth_token(websocket: WebSocket) -> str | None:
+    """Extract a static session token from non-URL WebSocket transports.
+
+    Browser WebSockets cannot set an Authorization header, so the frontend
+    offers a ``kimo-auth.<base64url-token>`` subprotocol next to the public
+    ``kimo-token`` marker. Non-browser clients may use the ordinary Bearer
+    header. The long-lived token is never read from the query string: URLs
+    leak into access logs, browser history and Referer headers.
+    """
+    bearer = parse_bearer_token(websocket.headers.get("authorization"))
+    if bearer:
+        return bearer
+    for protocol in _websocket_offered_protocols(websocket):
+        if not protocol.startswith(_WS_AUTH_PROTOCOL_PREFIX):
+            continue
+        encoded = protocol[len(_WS_AUTH_PROTOCOL_PREFIX) :]
+        try:
+            padding = "=" * (-len(encoded) % 4)
+            return base64.urlsafe_b64decode(f"{encoded}{padding}").decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            # A malformed kimo-auth offer must not hide a later valid one.
+            continue
+    return None
 
 
 def _websocket_user(websocket: WebSocket) -> dict[str, Any] | None:
@@ -1633,13 +1881,21 @@ async def session_stream(
         # cookie; requiring only the token here meant that on any install with
         # a session token configured, a logged-in browser got 200 on every API
         # call and a rejected handshake on every socket — which the UI could
-        # only report as "lost connection to the session".
-        token = websocket.query_params.get("token")
+        # only report as "lost connection to the session". The static token is
+        # carried in a WebSocket subprotocol/Bearer header, never in the URL.
+        token = _websocket_auth_token(websocket)
         if not verify_token(token, expected_token) and not _websocket_user(websocket):
             await websocket.close(code=4401, reason="Auth required")
             return
 
-    await websocket.accept()
+    selected_subprotocol = (
+        _WS_TOKEN_PROTOCOL
+        if expected_token
+        and _WS_TOKEN_PROTOCOL in _websocket_offered_protocols(websocket)
+        and verify_token(_websocket_auth_token(websocket), expected_token)
+        else None
+    )
+    await websocket.accept(subprotocol=selected_subprotocol)
 
     # Check if session exists
     session = await asyncio.to_thread(load_session_by_id, session_id)
@@ -1762,17 +2018,26 @@ async def session_stream(
             await session_process.remove_websocket(websocket)
 
 
-# Work dirs cache
-_work_dirs_cache: list[str] | None = None
-_work_dirs_cache_time: float = 0.0
+# Work dirs cache, keyed per caller identity: the list is filtered by each
+# user's allowed roots, so one shared entry would leak (or hide) directories
+# across users. The lock guards mutation from thread-pool workers.
+_work_dirs_cache: dict[str, tuple[list[str], float]] = {}
+_work_dirs_cache_lock = threading.Lock()
 _WORK_DIRS_CACHE_TTL = 30.0  # seconds
+_WORK_DIRS_FULL_ACCESS_KEY = "__full_access__"
 
 
 def invalidate_work_dirs_cache() -> None:
     """Clear the work dirs cache."""
-    global _work_dirs_cache, _work_dirs_cache_time
-    _work_dirs_cache = None
-    _work_dirs_cache_time = 0.0
+    with _work_dirs_cache_lock:
+        _work_dirs_cache.clear()
+
+
+def _work_dirs_cache_key(user: dict[str, Any] | None) -> str:
+    """The cache partition for one caller, mirroring may_access_work_dir."""
+    if user is None or user.get("auth_mode") == "local" or user.get("role") == "admin":
+        return _WORK_DIRS_FULL_ACCESS_KEY
+    return str(user.get("id"))
 
 
 def _is_evolution_dir(path: str) -> bool:
@@ -1798,23 +2063,68 @@ def _is_im_bridge_dir(path: str) -> bool:
     return path == root or path.startswith(root + os.sep)
 
 
-def _get_work_dirs_sync() -> list[str]:
-    """Synchronous helper for get_work_dirs (runs in thread pool)."""
-    import time
+#: POSIX temp roots, matched only as anchored prefixes. A bare ``/tmp``
+#: substring match also filtered ``/home/user/tmp_project`` and
+#: ``/data/tmpfiles`` out of the picker — real temp locations are recognised
+#: by whole path components, not substrings.
+_POSIX_TEMP_ROOTS = (
+    "/tmp",
+    "/var/tmp",
+    "/private/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+)
 
-    global _work_dirs_cache, _work_dirs_cache_time
+
+def _is_temp_work_dir(path: str) -> bool:
+    """True for throwaway directories that must not surface in the picker.
+
+    Matching is component/anchor based: ``/tmp/abc123`` is temp, but
+    ``/home/user/tmp_project``, ``/data/tmpfiles`` and ``C:\\tmp2\repo`` are
+    legitimate directories that merely contain a ``tmp`` substring.
+    """
+    normalized = path.replace("\\", "/")
+    for root in _POSIX_TEMP_ROOTS:
+        if normalized == root or normalized.startswith(root + "/"):
+            return True
+    parts = [part for part in normalized.split("/") if part and part != "."]
+    # A "C:"-style drive root followed by a ``Temp`` directory
+    # (case-insensitive on Windows), e.g. ``C:\Temp\repo``.
+    if len(parts) > 1 and len(parts[0]) == 2 and parts[0][1] == ":" and parts[1].lower() == "temp":
+        return True
+    # Per-user Windows temp: ``.../AppData/Local/Temp[/...]``.
+    lowered = [part.lower() for part in parts]
+    for idx in range(len(lowered) - 2):
+        if lowered[idx : idx + 3] == ["appdata", "local", "temp"]:
+            return True
+    # Per-user cache directories (``~/.cache/...``).
+    return ".cache" in parts
+
+
+def _get_work_dirs_sync(user: dict[str, Any] | None = None) -> list[str]:
+    """Synchronous helper for get_work_dirs (runs in thread pool).
+
+    Filtered by the caller's allowed work-dir roots: in a multi-user
+    deployment the picker must not offer one user another user's (or the
+    host's) directories.
+    """
+    import time
 
     # Check cache
     now = time.time()
-    if _work_dirs_cache is not None and (now - _work_dirs_cache_time) < _WORK_DIRS_CACHE_TTL:
-        return _work_dirs_cache
+    cache_key = _work_dirs_cache_key(user)
+    with _work_dirs_cache_lock:
+        cached = _work_dirs_cache.get(cache_key)
+    if cached is not None and (now - cached[1]) < _WORK_DIRS_CACHE_TTL:
+        return cached[0]
 
     # Build fresh list
     metadata = load_metadata()
     work_dirs: list[str] = []
     for wd in metadata.work_dirs:
         # Filter out temporary directories
-        if "/tmp" in wd.path or "/var/folders" in wd.path or "/.cache/" in wd.path:
+        if _is_temp_work_dir(wd.path):
             continue
         # Filter out internal self-evolution artifact directories
         # (verify_runs, proposals, ...) that leaked into metadata.
@@ -1823,35 +2133,57 @@ def _get_work_dirs_sync() -> list[str]:
         # Filter out IM-bridge managed workspaces (per-sender internal dirs).
         if _is_im_bridge_dir(wd.path):
             continue
+        # Filter out directories the caller may not select.
+        if not may_access_work_dir(wd.path, user):
+            continue
         # Verify directory exists
         if Path(wd.path).exists():
             work_dirs.append(wd.path)
 
     # Update cache
     result = work_dirs[:20]
-    _work_dirs_cache = result
-    _work_dirs_cache_time = now
+    with _work_dirs_cache_lock:
+        _work_dirs_cache[cache_key] = (result, now)
     return result
 
 
 @work_dirs_router.get("/", summary="List available work directories")
-async def get_work_dirs() -> list[str]:
+async def get_work_dirs(request: Request) -> list[str]:
     """Get a list of available work directories from metadata."""
-    return await asyncio.to_thread(_get_work_dirs_sync)
+    from kimo_cli.web.user_auth import user_from_connection
+
+    try:
+        user = user_from_connection(request)
+    except Exception:  # pragma: no cover - defensive
+        user = None
+    return await asyncio.to_thread(_get_work_dirs_sync, user)
 
 
 @work_dirs_router.get("/startup", summary="Get the startup directory")
 async def get_startup_dir(request: Request) -> str:
     """Get the last selected directory, falling back to the app default."""
-    last_work_dir = load_metadata().last_work_dir
-    if (
-        last_work_dir
-        and not _is_evolution_dir(last_work_dir)
-        and not _is_im_bridge_dir(last_work_dir)
-        and Path(last_work_dir).is_dir()
-    ):
-        return last_work_dir
-    return request.app.state.startup_dir
+    from kimo_cli.web.user_auth import get_current_user as _get_current_user
+
+    # last_work_dir is global metadata: in a multi-user deployment it may name
+    # another user's directory, so it is filtered by the caller's work-dir
+    # roots exactly like the work-dirs listing, and an unauthorized caller
+    # falls back to the app default instead of learning that path.
+    user = _get_current_user(request)
+
+    def _startup_dir() -> str:
+        # metadata.json read + is_dir() stat: blocking I/O, runs in a worker.
+        last_work_dir = load_metadata().last_work_dir
+        if (
+            last_work_dir
+            and not _is_evolution_dir(last_work_dir)
+            and not _is_im_bridge_dir(last_work_dir)
+            and may_access_work_dir(last_work_dir, user)
+            and Path(last_work_dir).is_dir()
+        ):
+            return last_work_dir
+        return cast(str, request.app.state.startup_dir)
+
+    return await asyncio.to_thread(_startup_dir)
 
 
 class DiscoveredAgent(BaseModel):
@@ -1871,8 +2203,22 @@ def _discover_agents_sync(work_dir: str | None) -> list[DiscoveredAgent]:
 
 
 @agents_router.get("/discovered", summary="List discovered agent specs")
-async def get_discovered_agents(work_dir: str | None = None) -> list[DiscoveredAgent]:
+async def get_discovered_agents(
+    request: Request, work_dir: str | None = None
+) -> list[DiscoveredAgent]:
     """List discovered agent specs from ~/.kimo/agents and optional project dir."""
+    from kimo_cli.web.user_auth import user_from_connection
+
+    try:
+        user = user_from_connection(request)
+    except Exception:  # pragma: no cover - defensive
+        user = None
+    if work_dir is not None:
+        # The scan reads whatever directory the caller names; in a multi-user
+        # deployment it must stay inside that caller's allowed roots.
+        # Anonymous/static-token, local_owner and admin callers keep the
+        # single-user behaviour (may_access_work_dir returns True for them).
+        _ensure_work_dir_allowed(Path(work_dir).expanduser(), user)
     return await asyncio.to_thread(_discover_agents_sync, work_dir)
 
 
@@ -1976,7 +2322,7 @@ def _parse_numstat_z(output: bytes) -> dict[str, tuple[int, int]]:
 @router.get("/{session_id}/git-diff", summary="Get git diff stats")
 async def get_session_git_diff(session_id: UUID, http_request: Request) -> GitDiffStats:
     """Get git diff stats for the session's work directory."""
-    session = load_session_by_id(session_id)
+    session = await asyncio.to_thread(load_session_by_id, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     ensure_session_access(session, http_request)

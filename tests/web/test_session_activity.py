@@ -14,6 +14,7 @@ from kimo_cli.web.api import sessions as sessions_api
 from kimo_cli.web.runner.activity import ActivityHub, SessionActivity
 from kimo_cli.web.runner.process import KimoCLIRunner, SessionProcess
 from kimo_cli.wire.jsonrpc import (
+    JSONRPCErrorResponse,
     JSONRPCEventMessage,
     JSONRPCRequestMessage,
     JSONRPCSuccessResponse,
@@ -24,6 +25,7 @@ from kimo_cli.wire.types import (
     QuestionItem,
     QuestionOption,
     QuestionRequest,
+    StatusUpdate,
     StepRetry,
 )
 
@@ -130,6 +132,76 @@ async def test_nothing_is_published_when_nothing_a_page_shows_changed(recorded) 
     process._note_answered("unknown")
 
     assert [(a.state, a.awaiting_input) for a in seen] == [("busy", False), ("busy", True)]
+
+
+async def test_status_update_waiting_on_background_is_tracked(recorded) -> None:
+    """A StatusUpdate from the worker flips the parked-on-background state."""
+    process, _seen = recorded
+    assert process.waiting_on_background is False
+
+    await process._handle_out_message(
+        JSONRPCEventMessage(
+            method="event",
+            params=StatusUpdate(waiting_on_background=True),
+        )
+    )
+    assert process.waiting_on_background is True
+
+    await process._handle_out_message(
+        JSONRPCEventMessage(
+            method="event",
+            params=StatusUpdate(waiting_on_background=False),
+        )
+    )
+    assert process.waiting_on_background is False
+
+
+async def test_waiting_on_background_reset_when_prompt_success(recorded) -> None:
+    """A prompt completion clears the parked-on-background flag."""
+    process, seen = recorded
+    await process._emit_status("busy", reason="prompt")
+    process._waiting_on_background = True
+    process._in_flight_prompt_ids.add("rpc-1")
+
+    await process._handle_out_message(JSONRPCSuccessResponse(id="rpc-1", result={}))
+
+    assert process.waiting_on_background is False
+    assert seen[-1].state == "idle"
+
+
+async def test_waiting_on_background_reset_when_prompt_error(recorded) -> None:
+    """A prompt failure clears the parked-on-background flag."""
+    process, seen = recorded
+    await process._emit_status("busy", reason="prompt")
+    process._waiting_on_background = True
+    process._in_flight_prompt_ids.add("rpc-1")
+
+    await process._handle_out_message(
+        JSONRPCErrorResponse(id="rpc-1", error={"code": -32000, "message": "boom"})
+    )
+
+    assert process.waiting_on_background is False
+    assert seen[-1].state == "idle"
+
+
+async def test_end_replay_sends_waiting_snapshot(recorded, monkeypatch) -> None:
+    """Replay delivery must re-emit the live waiting_on_background snapshot."""
+    process, _seen = recorded
+    process._waiting_on_background = True
+
+    ws = object()
+    sent: list[dict] = []
+
+    async def _fake_send_to(_target, message: str) -> None:
+        sent.append(json.loads(message))
+
+    monkeypatch.setattr(process, "_send_to", _fake_send_to)
+    await process.add_websocket_and_begin_replay(ws)
+    await process.end_replay(ws)
+
+    assert any(
+        m.get("params", {}).get("payload", {}).get("waiting_on_background") is True for m in sent
+    )
 
 
 async def test_idle_is_emitted_when_busy_status_outlived_its_in_flight_set(recorded) -> None:

@@ -291,14 +291,18 @@ async def test_agent_tool_marks_instance_killed_when_summary_continuation_is_can
     monkeypatch.setattr("kimo_cli.subagents.builder.load_agent", fake_load_agent)
     monkeypatch.setattr("kimo_cli.subagents.runner.run_soul", fake_run_soul)
 
-    with pytest.raises(asyncio.CancelledError):
-        await agent_tool(
-            agent_tool.params(
-                description="cancelled summary continuation",
-                prompt="look into parser issue",
-            )
+    # Under the interruptible design the subagent runs as a detached background
+    # task: an internal CancelledError surfaces to the waiting parent as an
+    # error result (brief "Agent killed") instead of cancelling the parent turn.
+    result = await agent_tool(
+        agent_tool.params(
+            description="cancelled summary continuation",
+            prompt="look into parser issue",
         )
+    )
 
+    assert result.is_error
+    assert result.brief == "Agent killed"
     records = [
         record
         for record in runtime.subagent_store.list_instances()
@@ -383,14 +387,18 @@ async def test_agent_tool_marks_instance_killed_when_initial_run_is_cancelled(
     monkeypatch.setattr("kimo_cli.subagents.builder.load_agent", fake_load_agent)
     monkeypatch.setattr("kimo_cli.subagents.runner.run_soul", fake_run_soul)
 
-    with pytest.raises(asyncio.CancelledError):
-        await agent_tool(
-            agent_tool.params(
-                description="cancelled run",
-                prompt="look into parser issue",
-            )
+    # Under the interruptible design the subagent runs as a detached background
+    # task: an internal CancelledError surfaces to the waiting parent as an
+    # error result (brief "Agent killed") instead of cancelling the parent turn.
+    result = await agent_tool(
+        agent_tool.params(
+            description="cancelled run",
+            prompt="look into parser issue",
         )
+    )
 
+    assert result.is_error
+    assert result.brief == "Agent killed"
     records = [
         record
         for record in runtime.subagent_store.list_instances()
@@ -1300,13 +1308,14 @@ async def test_agent_tool_returns_error_when_final_response_is_none(
 
     monkeypatch.setattr("kimo_cli.subagents.builder.load_agent", fake_load_agent)
 
-    # Patch run_with_summary_continuation to return (None, None) — simulating
-    # the defensive scenario where final_response is None but failure is also None.
+    # Patch the background runner's call site: foreground agents now run as
+    # detached background tasks, so the defensive (None, None) scenario is
+    # handled by BackgroundAgentRunner.
     async def fake_run_with_summary(soul, prompt, ui_loop_fn, wire_path):
         return None, None
 
     monkeypatch.setattr(
-        "kimo_cli.subagents.runner.run_with_summary_continuation",
+        "kimo_cli.background.agent_runner.run_with_summary_continuation",
         fake_run_with_summary,
     )
 
@@ -1607,9 +1616,80 @@ async def test_background_agent_marks_killed_when_run_cancelled(agent_tool, runt
 
     assert view is not None
     assert view.runtime.status == "killed"
+    assert runtime.subagent_store.require_instance(agent_id).status == "killed"
 
-    record = runtime.subagent_store.require_instance(agent_id)
-    assert record.status == "killed"
+
+async def test_foreground_parent_cancel_keeps_subagent_running(agent_tool, runtime, monkeypatch):
+    """Cancelling the parent turn (a user interrupt) must not kill the subagent:
+    it keeps running in the background and the terminal notification is
+    re-enabled so its eventual result still reaches the user."""
+    runtime.labor_market.add_builtin_type(
+        AgentTypeDefinition(
+            name="coder",
+            description="Good at general software engineering tasks.",
+            agent_file=runtime.subagent_store.root / "coder.yaml",
+            tool_policy=ToolPolicy(mode="inherit"),
+        )
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_load_agent(agent_file, runtime, *, mcp_configs, start_mcp_loading=True):
+        return SoulAgent(
+            name=agent_file.stem,
+            system_prompt="Subagent system prompt",
+            toolset=EmptyToolset(),
+            runtime=runtime,
+        )
+
+    async def fake_run_soul(
+        soul, user_input, ui_loop_fn, cancel_event, wire_file=None, runtime=None
+    ):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr("kimo_cli.subagents.builder.load_agent", fake_load_agent)
+    monkeypatch.setattr("kimo_cli.subagents.runner.run_soul", fake_run_soul)
+
+    call = asyncio.create_task(
+        agent_tool(
+            agent_tool.params(
+                description="parent cancel keeps subagent",
+                prompt="investigate bug",
+            )
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    # Interrupt the parent turn.
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    # The subagent must NOT have been killed — it is still running.
+    records = [
+        r
+        for r in runtime.subagent_store.list_instances()
+        if r.description == "parent cancel keeps subagent"
+    ]
+    assert len(records) == 1
+    assert records[0].status == "running_background"
+
+    # Terminal notification must have been re-enabled so the result is delivered.
+    tasks = runtime.background_tasks.list_tasks()
+    agent_tasks = [t for t in tasks if t.spec.kind == "agent"]
+    assert agent_tasks
+    assert any(t.spec.notify_on_terminal for t in agent_tasks)
+
+    # Let the subagent finish cleanly.
+    release.set()
+    for _ in range(100):
+        current = runtime.subagent_store.require_instance(records[0].agent_id)
+        if current.status not in ("running_background",):
+            break
+        await asyncio.sleep(0.05)
+    assert current.status in ("idle", "failed")
 
 
 def _wiki_root_runtime(runtime, tmp_path):

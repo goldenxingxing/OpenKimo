@@ -64,6 +64,7 @@ from kimo_cli.wire.types import (
     ApprovalRequest,
     ApprovalResponse,
     QuestionRequest,
+    StatusUpdate,
     StepBegin,
     StepInterrupted,
     StepRetry,
@@ -174,7 +175,7 @@ class _WebSocketChannel:
             self.dead = True
             return False
         self._queue.append(message)
-        self._queued_bytes += len(message)
+        self._queued_bytes += len(message.encode("utf-8"))
         self._wakeup.set()
         return True
 
@@ -189,7 +190,7 @@ class _WebSocketChannel:
             while True:
                 if self._queue:
                     message = self._queue.popleft()
-                    self._queued_bytes -= len(message)
+                    self._queued_bytes -= len(message.encode("utf-8"))
                 else:
                     self._wakeup.clear()
                     if not self._queue:
@@ -281,6 +282,10 @@ class SessionProcess:
         """Initialize a session process."""
         self.session_id = session_id
         self._in_flight_prompt_ids: set[str] = set()
+        # Mirrors the worker's last StatusUpdate(waiting_on_background=...).
+        # Web API uses this to let a prompt replace a turn parked in a
+        # blocking background wait, and replay sends it to reconnecting tabs.
+        self._waiting_on_background = False
         #: Approvals and questions sent to the client and not yet answered:
         #: JSON-RPC request id -> the request's own id, which is what an
         #: ``ApprovalRequestResolved`` event names.
@@ -317,6 +322,10 @@ class SessionProcess:
         # replacement. Kept separate from `_lock` so subclass start/stop hooks
         # (notably container cleanup) remain polymorphic and deadlock-free.
         self._prompt_lock = asyncio.Lock()
+        # Attachment selection, `.sent` reservation and delivery are one
+        # transaction. Otherwise a concurrent prompt can consume another
+        # prompt's reservation or clear its rollback receipt.
+        self._attachment_lock = asyncio.Lock()
         # Incremented synchronously by deliberate stops and worker replacements.
         # Delayed restarts capture it and revalidate under `_lock` before they
         # are allowed to touch a worker.
@@ -340,6 +349,17 @@ class SessionProcess:
         process = self._process
         return process is not None and process.returncode is None
 
+    def _reader_running(self) -> bool:
+        """Whether a live read loop is draining the worker's stdout.
+
+        A worker whose read loop died is *not* healthy even while the
+        subprocess is alive: nothing consumes its stdout, so it blocks on a
+        full pipe mid-turn, and its exit goes unnoticed. Recovery paths must
+        check this, not just :attr:`is_alive`.
+        """
+        task = self._read_task
+        return task is not None and not task.done()
+
     @property
     def is_running(self) -> bool:
         """Backward-compatible name: indicates worker liveness."""
@@ -353,6 +373,12 @@ class SessionProcess:
     def clear_in_flight(self) -> None:
         """Clear stale in-flight prompt IDs (e.g. after an error)."""
         self._in_flight_prompt_ids.clear()
+        self._waiting_on_background = False
+
+    @property
+    def waiting_on_background(self) -> bool:
+        """Whether the worker says the current turn is parked on background tasks."""
+        return self._waiting_on_background
 
     @property
     def status(self) -> SessionStatus:
@@ -565,6 +591,7 @@ class SessionProcess:
 
         self._lifecycle_generation += 1
         self._in_flight_prompt_ids.clear()
+        self._waiting_on_background = False
         self._expecting_exit = False
         self._worker_id = str(uuid4())
 
@@ -653,6 +680,7 @@ class SessionProcess:
             self._read_task = None
 
         self._in_flight_prompt_ids.clear()
+        self._waiting_on_background = False
         self._worker_id = None
         self._expecting_exit = False
         if emit_status:
@@ -703,24 +731,28 @@ class SessionProcess:
         reason: str | None = None,
         force: bool = False,
         expected_generation: int | None = None,
-    ) -> None:
-        """Restart without racing prompt registration or a deliberate stop."""
+    ) -> bool:
+        """Restart and report whether a replacement was actually started."""
         started_at = time.perf_counter()
-        await self._emit_status("restarting", reason=reason or "restart")
         async with self._prompt_lock:
             if (
                 expected_generation is not None
                 and expected_generation != self._lifecycle_generation
             ):
-                return
+                return False
             if self.is_busy and not force:
                 # The busy check and termination share `_prompt_lock` with
-                # prompt registration. A prompt that arrived while the status
-                # broadcast awaited is deferred around, never killed after a
-                # stale idle observation.
+                # prompt registration. A prompt registered before this check
+                # is deferred around, never killed after a stale idle
+                # observation.
                 self._deferred_restart_reason = reason or "restart"
                 await self._emit_status("busy", reason="prompt")
-                return
+                return False
+
+            # Only a restart that will actually run may clear awaiting/retry
+            # state. Broadcasting before the busy/defer decision wiped a live
+            # turn's state and caused a spurious restarting -> busy flip.
+            await self._emit_status("restarting", reason=reason or "restart")
 
             # Any restart loads the current config, so it settles the debt
             # whatever asked for it.
@@ -732,11 +764,12 @@ class SessionProcess:
             ):
                 # A deliberate stop slipped between the two lifecycle calls.
                 # It owns the stopped state; do not start a replacement.
-                return
+                return False
             await self.start(
                 reason=reason or "restart",
                 restart_started_at=started_at,
             )
+            return True
 
     def _schedule_auto_restart(self) -> None:
         """Recover from an unexpected worker exit by restarting it, unless the
@@ -752,7 +785,13 @@ class SessionProcess:
         # deliberate stop may have happened while we waited — never kill a
         # healthy fresh worker. The generation is checked again under `_lock`
         # by restart_worker immediately before termination and again before start.
-        if generation != self._lifecycle_generation or self.is_alive or self._expecting_exit:
+        # A user-triggered start (send_message auto-starts the worker) or a
+        # deliberate stop may have happened while we waited — never kill a
+        # healthy fresh worker. The generation is checked again under `_lock`
+        # by restart_worker immediately before termination and again before start.
+        if generation != self._lifecycle_generation or self._expecting_exit:
+            return
+        if self.is_alive and self._reader_running():
             return
         now = time.monotonic()
         if (
@@ -846,6 +885,9 @@ class SessionProcess:
                         # Call wait() explicitly to ensure it is populated.
                         if self._process.returncode is None:
                             await self._process.wait()
+                        exit_code = (
+                            self._process.returncode if self._process.returncode is not None else -1
+                        )
                         if not stderr:
                             log_path = worker_log_path()
                             where = (
@@ -856,7 +898,7 @@ class SessionProcess:
                             )
                             err_msg = (
                                 "Worker process exited unexpectedly"
-                                f" (exit code {self._process.returncode}). "
+                                f" (exit code {exit_code}). "
                                 f"{where}"
                             )
                             stderr = err_msg.encode()
@@ -864,11 +906,12 @@ class SessionProcess:
                         # is_busy is already False when the frontend reacts
                         # to the error and sends a new prompt.
                         self._in_flight_prompt_ids.clear()
+                        self._waiting_on_background = False
                         await self._broadcast(
                             JSONRPCErrorResponse(
                                 id=str(uuid4()),
                                 error=JSONRPCErrorObject(
-                                    code=self._process.returncode or -1,
+                                    code=exit_code,
                                     message=stderr.decode("utf-8"),
                                 ),
                             ).model_dump_json()
@@ -889,50 +932,90 @@ class SessionProcess:
 
                 await self._broadcast(line.decode("utf-8").rstrip("\n"))
 
-                # Handle out message
+                # Handle out message. Keep structural/serde failures separate
+                # from dispatch: a valid message whose handler fails must still
+                # reach the outer read-loop error path, while any malformed
+                # JSON value (including null, arrays, or missing params) is
+                # logged and skipped without killing the reader.
                 try:
                     msg = json.loads(line)
+                    if not isinstance(msg, dict):
+                        raise TypeError("JSONRPC message must be an object")
+                    out_message: JSONRPCOutMessage
                     match msg.get("method"):
                         case "event":
                             msg["params"] = deserialize_wire_message(msg["params"])
-                            await self._handle_out_message(JSONRPCEventMessage.model_validate(msg))
+                            out_message = JSONRPCEventMessage.model_validate(msg)
                         case "request":
                             msg["params"] = deserialize_wire_message(msg["params"])
-                            await self._handle_out_message(
-                                JSONRPCRequestMessage.model_validate(msg)
-                            )
+                            out_message = JSONRPCRequestMessage.model_validate(msg)
                         case _:
                             if msg.get("error"):
-                                await self._handle_out_message(
-                                    JSONRPCErrorResponse.model_validate(msg)
-                                )
+                                out_message = JSONRPCErrorResponse.model_validate(msg)
                             else:
-                                await self._handle_out_message(
-                                    JSONRPCSuccessResponse.model_validate(msg)
-                                )
+                                out_message = JSONRPCSuccessResponse.model_validate(msg)
                 except json.JSONDecodeError:
                     logger.error(f"Invalid JSONRPC out message: {line}")
-                except ValidationError:
+                    continue
+                except (ValidationError, KeyError, TypeError, ValueError):
                     # One malformed line must not kill the session: log it,
                     # skip it, and keep reading. A worker bug that emits an
                     # unwrapped wire message (see the bare-StatusUpdate
                     # regression) would otherwise end the turn for every
                     # attached client and mark the session "error".
                     logger.error(f"Malformed JSONRPC out message (skipped): {line}")
+                    continue
+                await self._handle_out_message(out_message)
 
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.warning(f"Unexpected error in read loop: {e.__class__.__name__} {e}")
             self._in_flight_prompt_ids.clear()
+            self._waiting_on_background = False
             await self._emit_status("error", reason="read_loop_error", detail=str(e))
+            # The read loop was the only consumer of the worker's stdout.
+            # Leaving the subprocess running would strand it: alive but
+            # unread, blocked on a full pipe, with its exit unnoticed. Tear
+            # it down so auto-restart recovers a worker that is actually
+            # being read.
+            await self._abandon_worker_after_read_error()
             self._schedule_auto_restart()
+
+    async def _abandon_worker_after_read_error(self) -> None:
+        """Terminate the worker the dying read loop leaves behind.
+
+        Runs on the read task itself, so it must not go through
+        ``stop_worker`` (which cancels and awaits ``_read_task``).
+        ``_worker_started_at`` is kept on purpose: the crash-loop guard in
+        the auto-restart path still needs the real lifetime.
+        """
+        self._expecting_exit = True
+        process = self._process
+        if process is not None:
+            if process.returncode is None:
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10.0)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+            if process is self._process:
+                self._process = None
+        self._worker_id = None
+        self._expecting_exit = False
 
     async def _handle_out_message(self, message: JSONRPCOutMessage) -> None:
         """Handle outbound message from worker."""
         self._track_awaiting(message)
         self._track_retrying(message)
         match message:
+            case JSONRPCEventMessage() as event:
+                if (
+                    isinstance(event.params, StatusUpdate)
+                    and event.params.waiting_on_background is not None
+                ):
+                    self._waiting_on_background = event.params.waiting_on_background
             case JSONRPCSuccessResponse():
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
@@ -945,12 +1028,14 @@ class SessionProcess:
                 # spun "thinking" with nothing running. _emit_status dedups
                 # identical states, so the extra check is free when healthy.
                 if not self.is_busy and self._status.state == "busy":
+                    self._waiting_on_background = False
                     await self._emit_status("idle", reason="prompt_complete")
                     self._settle_deferred_restart()
             case JSONRPCErrorResponse():
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
                 if not self.is_busy and self._status.state == "busy":
+                    self._waiting_on_background = False
                     await self._emit_status("idle", reason="prompt_error")
                     self._settle_deferred_restart()
             case _:
@@ -1251,6 +1336,18 @@ class SessionProcess:
         if channel is None:
             return
         channel.start_writing(self._on_channel_dead)
+        # Re-emit the live waiting snapshot only when a blocking background
+        # wait is actually in progress: that is the one state a (re)connecting
+        # socket could not otherwise learn before it may send a prompt. When
+        # idle the next status broadcast already carries the false value.
+        if self._waiting_on_background:
+            await self._send_to(
+                ws,
+                JSONRPCEventMessage(
+                    method="event",
+                    params=StatusUpdate(waiting_on_background=self._waiting_on_background),
+                ).model_dump_json(),
+            )
 
     async def _on_channel_dead(self, ws: WebSocket) -> None:
         """A connection's writer gave up: forget it and close the socket."""
@@ -1350,6 +1447,7 @@ class SessionProcess:
         """Send a message to the subprocess stdin."""
         await self.start()
         prompt_id: str | None = None
+        attachment_locked = False
         try:
             in_message = JSONRPCInMessageAdapter.validate_json(message)
             async with self._prompt_lock:
@@ -1377,6 +1475,13 @@ class SessionProcess:
                     )
                     return
 
+            if isinstance(in_message, JSONRPCPromptMessage):
+                # Hold this through rollback/commit, not just encoding: the
+                # next prompt must not observe files reserved by a send whose
+                # stdin write can still fail.
+                await self._attachment_lock.acquire()
+                attachment_locked = True
+
             new_message = await self._handle_in_message(in_message)
             if new_message is not None:
                 message = new_message
@@ -1387,7 +1492,8 @@ class SessionProcess:
             process.stdin.write((message + "\n").encode("utf-8"))
             await process.stdin.drain()
         except ValueError as e:
-            self._rollback_pending_sent_files()
+            if attachment_locked:
+                self._rollback_pending_sent_files()
             if prompt_id is not None:
                 await self._rollback_failed_prompt(prompt_id)
             logger.error(f"{e.__class__.__name__} {e}: Invalid JSONRPC in message: {message}")
@@ -1395,12 +1501,17 @@ class SessionProcess:
         except BaseException:
             # Encoding and stdin failures both mean this prompt was not
             # delivered. Remove only its ID: another prompt may still be live.
-            self._rollback_pending_sent_files()
+            if attachment_locked:
+                self._rollback_pending_sent_files()
             if prompt_id is not None:
                 await self._rollback_failed_prompt(prompt_id)
             raise
         else:
-            self._pending_sent = None
+            if attachment_locked:
+                self._pending_sent = None
+        finally:
+            if attachment_locked:
+                self._attachment_lock.release()
 
         # A forwarded cancel arms the watchdog: whatever the worker does with
         # it, the session must go non-busy within a bounded time.
@@ -1452,17 +1563,35 @@ class KimoCLIRunner:
         pass
 
     async def stop(self) -> None:
-        """Stop all running sessions."""
-        tasks: list[asyncio.Task[None]] = []
-        for session in self._sessions.values():
-            if session.is_running:
-                tasks.append(asyncio.create_task(session.stop()))
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=5.0)
-            for t in pending:
-                t.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await t
+        """Stop every session, running or not.
+
+        A session without a live worker can still hold delayed restarts
+        (auto-restart sleepers, deferred restarts, the cancel watchdog).
+        Stopping only ``is_running`` sessions left those timers armed past
+        shutdown, free to resurrect a worker while the server goes away.
+        ``SessionProcess.stop`` invalidates the whole lifecycle, so call it
+        for every entry. Exceptions of completed stop tasks are harvested
+        here — otherwise asyncio reports them as "never retrieved".
+        """
+        tasks: list[asyncio.Task[None]] = [
+            asyncio.create_task(session.stop()) for session in self._sessions.values()
+        ]
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=5.0)
+        for t in pending:
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+        for t in tasks:
+            if t.cancelled():
+                continue
+            exc = t.exception()
+            if exc is not None:
+                logger.warning(
+                    "Session stop during runner shutdown failed: {}",
+                    exc,
+                )
 
     async def get_or_create_session(self, session_id: UUID) -> SessionProcess:
         """Get or create a session process."""
@@ -1559,11 +1688,14 @@ class KimoCLIRunner:
 
         restarted: list[UUID] = []
         skipped_busy: list[UUID] = []
-        tasks: list[asyncio.Task[None]] = []
+        tasks: list[asyncio.Task[bool]] = []
+        running_restart_candidates: list[tuple[UUID, SessionProcess]] = []
 
         for session_id, proc in running:
             if skip_model_override:
-                joint = load_session_by_id(session_id)
+                # Session lookup walks and parses on-disk state; do not stall
+                # every websocket on the event loop during a global reload.
+                joint = await asyncio.to_thread(load_session_by_id, session_id)
                 if joint is not None and joint.model:
                     continue
             if proc.is_busy and not force:
@@ -1572,14 +1704,27 @@ class KimoCLIRunner:
                 proc.defer_restart(reason)
                 skipped_busy.append(session_id)
                 continue
-            restarted.append(session_id)
+            running_restart_candidates.append((session_id, proc))
             if force:
                 tasks.append(asyncio.create_task(proc.restart_worker(reason=reason, force=True)))
             else:
                 tasks.append(asyncio.create_task(proc.restart_worker(reason=reason)))
 
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            # Wait for every restart, then surface failures instead of
+            # reporting a successful restart summary with the exception lost.
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            for (session_id, proc), did_restart in zip(
+                running_restart_candidates, results, strict=True
+            ):
+                if did_restart:
+                    restarted.append(session_id)
+                elif proc.is_busy:
+                    # A prompt won the race after the initial idle snapshot.
+                    skipped_busy.append(session_id)
 
         return RestartWorkersSummary(
             restarted_session_ids=restarted,
