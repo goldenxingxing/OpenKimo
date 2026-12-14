@@ -2016,7 +2016,14 @@ export function useSessionStream(
                 role: "assistant",
                 variant: "thinking",
                 thinking: currentThinkingRef.current,
-                isStreaming: !isReplay,
+                // Always start the block as still-thinking. During a history
+                // replay `isReplay` is true and the old `!isReplay` forced
+                // isStreaming to false, so a reasoning block that was still in
+                // flight when the user switched sessions came back labelled
+                // "已思考" instead of "思考中". A later text/tool-call/StepBegin
+                // ends it via endThinking regardless of replay; if the replay
+                // ends on this block it genuinely is still thinking.
+                isStreaming: true,
               };
               if (textMessageIdRef.current) {
                 // Text message already exists, insert thinking before it
@@ -2779,7 +2786,9 @@ export function useSessionStream(
                 variant: "thinking",
                 thinking: "",
                 thinkingSuppressed: true,
-                isStreaming: !isReplay,
+                // Same reasoning as above: a suppressed-thinking placeholder
+                // must also read as still-thinking until output ends it.
+                isStreaming: true,
               };
               if (textMessageIdRef.current) {
                 // Text message already exists, insert thinking before it
