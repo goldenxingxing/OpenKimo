@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import ipaddress
 import json
+import socket
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -78,8 +79,32 @@ class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _reject_internal_resolved_host(hostname: str) -> None:
+    """Resolve a hostname and reject private/internal addresses (SSRF)."""
+    try:
+        infos = socket.getaddrinfo(hostname.strip("[]"), None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve skill source host: {hostname}") from exc
+    if not infos:
+        raise ValueError(f"Could not resolve skill source host: {hostname}")
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if (
+            address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+            or address.is_multicast
+            or address.is_unspecified
+        ):
+            raise ValueError(f"Skill source address is not allowed: {hostname}")
+
+
 def download_skill_archive(url: str) -> bytes:
     validate_skill_url(url)
+    hostname = urlparse(url).hostname or ""
+    if not hostname.replace(".", "").isdigit():
+        _reject_internal_resolved_host(hostname)
     opener = urllib.request.build_opener(_HTTPSRedirectHandler())
     request = urllib.request.Request(url, headers={"User-Agent": "OpenKimo/skill-installer"})
     maximum = ArchiveLimits().max_archive_bytes

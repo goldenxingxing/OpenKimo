@@ -131,6 +131,9 @@ def main() -> None:
     print("-" * 78)
 
     rows = ours_on(asked)
+    if not rows:
+        print("没有可比较的已判分样本，跳过。")
+        return
     cells = "".join(f"{statistics.mean(r[k] for r in rows) * 100:>10.1f}%" for k in TOP_K)
     print(f"{'OpenKimo（同题集重算）':<32}{cells}")
 

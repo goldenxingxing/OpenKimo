@@ -70,6 +70,7 @@ export function QuestionDialog({
   // Escape has to be pressed twice to dismiss; see the key handler below.
   const [dismissArmed, setDismissArmed] = useState(false);
   const dismissTimerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
   const otherInputRef = useRef<HTMLInputElement>(null);
   const savedSelectionsRef = useRef<
     Map<number, { selectedIndex: number; multiSelected: Set<number>; otherText: string }>
@@ -225,10 +226,14 @@ export function QuestionDialog({
 
       const allAnswered = questions.every((q) => q.question in newAnswers);
       if (allAnswered) {
+        if (submittingRef.current) return;
+        submittingRef.current = true;
         try {
           await onQuestionResponse!(pendingQuestion.question.id, newAnswers);
         } catch (error) {
           console.error("[QuestionDialog] Failed to respond", error);
+        } finally {
+          submittingRef.current = false;
         }
       } else {
         for (let offset = 1; offset <= totalQuestions; offset++) {
@@ -281,11 +286,14 @@ export function QuestionDialog({
   );
 
   const handleDismiss = useCallback(async () => {
-    if (!(pendingQuestion && canDismiss)) return;
+    if (!(pendingQuestion && canDismiss) || submittingRef.current) return;
+    submittingRef.current = true;
     try {
       await onQuestionDismiss!(pendingQuestion.question.id);
     } catch (error) {
       console.error("[QuestionDialog] Failed to stop the turn", error);
+    } finally {
+      submittingRef.current = false;
     }
   }, [pendingQuestion, canDismiss, onQuestionDismiss]);
 

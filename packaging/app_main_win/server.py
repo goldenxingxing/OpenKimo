@@ -2,7 +2,8 @@
 
 The supervisor is platform-neutral (subprocess + threading + signal.SIGTERM)
 so we import it from the sibling ``app_main`` package. Importing through
-``from . import server`` keeps the Windows entry-point's import graph local.
+``from packaging.app_main.server import ...`` keeps the import unambiguous
+(the relative form would resolve back to this very module).
 """
 
 from __future__ import annotations

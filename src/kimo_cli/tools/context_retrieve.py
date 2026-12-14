@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 from typing import Literal, override
 
-from kosong.message import Message
+from kosong.message import Message, ThinkPart
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from pydantic import BaseModel, Field, ValidationError
 
@@ -153,6 +153,15 @@ class ContextRetrieve(CallableTool2[Params]):
                     text = getattr(part, "text", None)
                     if text:
                         out.append(text)
+                        continue
+                    # The compaction summary strips ThinkPart, so this archive
+                    # is the only surviving record of that reasoning. Render
+                    # it (and mark non-text media) instead of dropping it.
+                    if isinstance(part, ThinkPart):
+                        if part.think:
+                            out.append(f"[reasoning] {part.think}")
+                    else:
+                        out.append(f"[{getattr(part, 'type', 'unknown')} part omitted]\n")
                 for tc in msg.tool_calls or ():
                     out.append(f"[tool_call] {tc.function.name}({tc.function.arguments})")
                 out.append("")

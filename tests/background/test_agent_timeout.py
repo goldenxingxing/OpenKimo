@@ -153,3 +153,110 @@ async def test_background_agent_internal_timeout_with_deadline_set(runtime):
     assert rt.status == "failed"
     assert rt.timed_out is not True
     assert "aiohttp" in (rt.failure_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_background_agent_watchdog_kills_stalled_output(runtime):
+    """A subagent whose output/wire files stop growing is warned on, then killed."""
+    manager = runtime.background_tasks
+    manager._runtime = runtime
+    manager._config.worker_heartbeat_interval_ms = 50
+    manager._config.agent_stall_warn_s = 0.15
+    manager._config.agent_stall_kill_s = 0.35
+
+    task_id = "agent-stall01"
+    store = manager.store
+    store.create_task(
+        TaskSpec(
+            id=task_id,
+            kind="agent",
+            session_id=runtime.session.id,
+            description="stalled subagent",
+            tool_call_id="tool-s",
+            owner_role="root",
+        )
+    )
+    out_path = store._root / "sub_out.txt"
+    wire_path = store._root / "sub_wire.jsonl"
+    runtime.subagent_store = MagicMock()
+    runtime.subagent_store.output_path.return_value = out_path
+    runtime.subagent_store.wire_path.return_value = wire_path
+
+    runner = BackgroundAgentRunner(
+        runtime=runtime,
+        manager=manager,
+        task_id=task_id,
+        agent_id="a_stall",
+        subagent_type="mocker",
+        prompt="test",
+        model_override=None,
+        timeout_s=None,
+    )
+
+    hang = asyncio.Event()
+
+    async def _hang(*args, **kwargs):
+        await hang.wait()
+
+    runner._run_core = _hang
+    await runner.run()
+
+    rt = store.read_runtime(task_id)
+    assert rt.status == "failed"
+    assert rt.timed_out is True
+    assert rt.stalled_at is not None
+    assert "no-progress watchdog" in (rt.failure_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_background_agent_watchdog_ignores_growing_output(runtime):
+    """A subagent that keeps writing output is never killed by the stall watchdog."""
+    manager = runtime.background_tasks
+    manager._runtime = runtime
+    manager._config.worker_heartbeat_interval_ms = 50
+    manager._config.agent_stall_warn_s = 0.3
+    manager._config.agent_stall_kill_s = 0.6
+
+    task_id = "agent-active01"
+    store = manager.store
+    store.create_task(
+        TaskSpec(
+            id=task_id,
+            kind="agent",
+            session_id=runtime.session.id,
+            description="active subagent",
+            tool_call_id="tool-a",
+            owner_role="root",
+        )
+    )
+    out_path = store._root / "sub_out2.txt"
+    wire_path = store._root / "sub_wire2.jsonl"
+    out_path.write_text("start\n")
+    runtime.subagent_store = MagicMock()
+    runtime.subagent_store.output_path.return_value = out_path
+    runtime.subagent_store.wire_path.return_value = wire_path
+
+    runner = BackgroundAgentRunner(
+        runtime=runtime,
+        manager=manager,
+        task_id=task_id,
+        agent_id="a_active",
+        subagent_type="mocker",
+        prompt="test",
+        model_override=None,
+        timeout_s=None,
+    )
+
+    async def _working(*args, **kwargs):
+        with out_path.open("a") as fh:
+            for i in range(6):
+                fh.write(f"step {i}\n")
+                fh.flush()
+                await asyncio.sleep(0.12)
+
+    runner._run_core = _working
+    await runner.run()
+
+    rt = store.read_runtime(task_id)
+    assert rt.timed_out is False
+    assert rt.stalled_at is None

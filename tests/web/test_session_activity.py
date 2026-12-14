@@ -22,6 +22,7 @@ from kimo_cli.wire.jsonrpc import (
 from kimo_cli.wire.types import (
     ApprovalRequest,
     ApprovalResponse,
+    BackgroundTaskSummary,
     QuestionItem,
     QuestionOption,
     QuestionRequest,
@@ -419,3 +420,76 @@ async def test_a_retrying_foreground_subagent_counts_as_the_turn_retrying() -> N
     )
     await process._handle_out_message(progress)
     assert not process.is_retrying
+
+
+async def test_status_update_background_tasks_is_tracked(recorded) -> None:
+    """A StatusUpdate from the worker replaces the running-tasks snapshot."""
+    process, _seen = recorded
+    assert process._background_tasks == []
+
+    await process._handle_out_message(
+        JSONRPCEventMessage(
+            method="event",
+            params=StatusUpdate(
+                background_tasks=[
+                    BackgroundTaskSummary(id="agent-1", kind="agent", description="调研代码库"),
+                ]
+            ),
+        )
+    )
+    assert [t.id for t in process._background_tasks] == ["agent-1"]
+
+    # None means "no change": an unrelated update must not clear the list.
+    await process._handle_out_message(
+        JSONRPCEventMessage(
+            method="event",
+            params=StatusUpdate(waiting_on_background=True),
+        )
+    )
+    assert [t.id for t in process._background_tasks] == ["agent-1"]
+
+    # An empty list is a definitive "nothing is running anymore".
+    await process._handle_out_message(
+        JSONRPCEventMessage(
+            method="event",
+            params=StatusUpdate(background_tasks=[]),
+        )
+    )
+    assert process._background_tasks == []
+
+
+async def test_background_tasks_reset_when_worker_stops(recorded) -> None:
+    """A stopped worker has no tasks; the snapshot must not linger on screen."""
+    process, _seen = recorded
+    process._background_tasks = [
+        BackgroundTaskSummary(id="bash-1", kind="bash", description="sleep 60")
+    ]
+
+    await process._stop_worker_locked(reason="stop", emit_status=False)
+
+    assert process._background_tasks == []
+
+
+async def test_end_replay_sends_background_tasks_snapshot(recorded, monkeypatch) -> None:
+    """Replay delivery must re-emit the running-tasks snapshot too, or a
+    reconnecting client loses the indicator until the next transition."""
+    process, _seen = recorded
+    process._background_tasks = [
+        BackgroundTaskSummary(id="agent-1", kind="agent", description="调研代码库")
+    ]
+
+    ws = object()
+    sent: list[dict] = []
+
+    async def _fake_send_to(_target, message: str) -> None:
+        sent.append(json.loads(message))
+
+    monkeypatch.setattr(process, "_send_to", _fake_send_to)
+    await process.add_websocket_and_begin_replay(ws)
+    await process.end_replay(ws)
+
+    assert any(
+        (m.get("params", {}).get("payload", {}).get("background_tasks") or [{}])[0].get("id")
+        == "agent-1"
+        for m in sent
+    )

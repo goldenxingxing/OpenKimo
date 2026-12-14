@@ -169,7 +169,13 @@ def normalize_user_path(raw: str) -> str:
         return posix_path_to_windows(raw)
     if raw.startswith("/cygdrive/"):
         return posix_path_to_windows(raw)
-    if len(raw) >= 2 and raw[0] == "/" and raw[1].isalpha() and (len(raw) == 2 or raw[2] == "/"):
+    if (
+        len(raw) >= 2
+        and raw[0] == "/"
+        and raw[1].isascii()
+        and raw[1].isalpha()
+        and (len(raw) == 2 or raw[2] == "/")
+    ):
         return posix_path_to_windows(raw)
 
     return raw

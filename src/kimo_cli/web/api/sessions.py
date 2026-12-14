@@ -1930,6 +1930,11 @@ async def session_stream(
 
             # Replay history
             try:
+                # Flush the worker's in-memory wire merge buffer first, so the
+                # replay below includes the segment still streaming right now
+                # (thinking, text). No live worker or a failed ack just means
+                # the replay stops at what is already on disk.
+                await session_process.prepare_replay()
                 await replay_history(websocket, session_dir)
             except Exception:
                 replay_ok = False

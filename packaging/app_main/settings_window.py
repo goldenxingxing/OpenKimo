@@ -633,6 +633,7 @@ class SettingsController(NSWindowController):
         )
         toml_path = self.paths_ref.sessions_dir / "config.toml"
         toml_before = _read_bytes(toml_path)
+        env_before = _read_bytes(self.paths_ref.env_file)
         restart = False
         try:
             dotenv_io.write_env(self.paths_ref.env_file, updates)
@@ -677,8 +678,15 @@ class SettingsController(NSWindowController):
                 configtoml.set_default_model(
                     toml_path, updates.get("LLM_DEFAULT_PROVIDER", "")
                 )
-            except Exception:
-                log.exception("config.toml sync failed; continuing")
+            except Exception as e:
+                # Roll back both files so .env and config.toml never diverge.
+                log.exception("config.toml sync failed; rolling back settings save")
+                with contextlib.suppress(Exception):
+                    self.paths_ref.env_file.write_bytes(env_before)
+                with contextlib.suppress(Exception):
+                    toml_path.write_bytes(toml_before)
+                self._error(f"Failed to sync config.toml; changes were rolled back:\n{e}")
+                return
         # config.toml-only setting, written whatever happened to the providers
         # above. It takes effect on live sessions without a restart.
         if self.other_skills_switch is not None:
@@ -690,10 +698,11 @@ class SettingsController(NSWindowController):
                 # says which ones, and so a hand-edited list survives a save
                 # the switch was never touched for.
                 use_them = bool(self.other_skills_switch.state())
-                configtoml.set_skipped_skill_dirs(
-                    self.paths_ref.sessions_dir / "config.toml",
-                    [] if use_them else configtoml.OTHER_AGENT_SKILL_DIRS,
-                )
+                if use_them != self._other_skills_initial:
+                    configtoml.set_skipped_skill_dirs(
+                        self.paths_ref.sessions_dir / "config.toml",
+                        [] if use_them else configtoml.OTHER_AGENT_SKILL_DIRS,
+                    )
             except Exception:
                 log.exception("failed to update skip_skill_dirs")
 
@@ -1302,6 +1311,7 @@ def _build_llm_section(
         _skipped_now = []
     other_skills = _switch(not _skipped_now)
     controller.other_skills_switch = other_skills
+    controller._other_skills_initial = other_skills.state()
 
     fr_thinking = _form_row(_label("Thinking"), thinking, fixed_width=60.0)
     fr_temp = _slider_row(_label("Temperature"), temp, temp_readout)
@@ -1438,7 +1448,8 @@ def _build_web_section(
     fr_token = _form_row(_label("Session Token"), token_compound)
     rows.append(_Row("KIMO_WEB_SESSION_TOKEN", _label("Session Token"), token))
 
-    lan_only = _switch((values.get("KIMO_WEB_LAN_ONLY") or "").lower() == "true")
+    lan_only_value = (values.get("KIMO_WEB_LAN_ONLY") or "").strip().lower()
+    lan_only = _switch(lan_only_value in {"1", "true", "yes", "on"})
     fr_lan = _form_row(_label("LAN Only"), lan_only, fixed_width=60.0)
     rows.append(_Row("KIMO_WEB_LAN_ONLY", _label("LAN Only"), lan_only))
 

@@ -12,12 +12,14 @@ import { useQueueStore } from "../../queue-store";
 import { useToolEventsStore } from "@/features/tool/store";
 import { ToolbarActivityIndicator, type ActivityDetail } from "../activity-status-indicator";
 import { ToolbarQueuePanel, ToolbarQueueTab } from "./toolbar-queue";
+import { ToolbarBgTasksPanel, ToolbarBgTasksTab } from "./toolbar-background";
 import { ToolbarTodoPanel, ToolbarTodoTab } from "./toolbar-todo";
 import { ToolbarContextIndicator } from "./toolbar-context";
+import type { BackgroundTaskSummary } from "@/hooks/wireTypes";
 
 // ─── Types ───────────────────────────────────────────────────
 
-type TabId = "queue" | "todo";
+type TabId = "bgtasks" | "queue" | "todo";
 
 type PromptToolbarProps = {
   planMode?: boolean;
@@ -26,6 +28,8 @@ type PromptToolbarProps = {
   usedTokens?: number;
   maxTokens?: number;
   tokenUsage?: TokenUsage | null;
+  /** Background tasks still running in this session; drives the indicator tab */
+  backgroundTasks?: BackgroundTaskSummary[];
 };
 
 // ─── Main toolbar ────────────────────────────────────────────
@@ -37,6 +41,7 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
   usedTokens,
   maxTokens,
   tokenUsage,
+  backgroundTasks = [],
 }: PromptToolbarProps): ReactElement | null {
   const queue = useQueueStore((s) => s.queue);
   const todoItems = useToolEventsStore((s) => s.todoItems);
@@ -44,10 +49,11 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
   const [activeTab, setActiveTab] = useState<TabId | null>(null);
   const prevQueueLenRef = useRef(0);
 
+  const hasBgTasks = backgroundTasks.length > 0;
   const hasQueue = queue.length > 0;
   const hasTodo = todoItems.length > 0;
   const hasContext = usagePercent !== undefined && usedTokens !== undefined && maxTokens !== undefined;
-  const hasTabs = hasQueue || hasTodo;
+  const hasTabs = hasBgTasks || hasQueue || hasTodo;
 
   // Auto-open queue tab when first item is added
   useEffect(() => {
@@ -59,15 +65,17 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
 
   // Auto-close tab when its data becomes empty
   useEffect(() => {
+    if (activeTab === "bgtasks" && !hasBgTasks) setActiveTab(null);
     if (activeTab === "queue" && !hasQueue) setActiveTab(null);
     if (activeTab === "todo" && !hasTodo) setActiveTab(null);
-  }, [activeTab, hasQueue, hasTodo]);
+  }, [activeTab, hasBgTasks, hasQueue, hasTodo]);
 
   const toggleTab = useCallback((tab: TabId) => {
     setActiveTab((prev) => (prev === tab ? null : tab));
   }, []);
   const toggleQueueTab = useCallback(() => toggleTab("queue"), [toggleTab]);
   const toggleTodoTab = useCallback(() => toggleTab("todo"), [toggleTab]);
+  const toggleBgTasksTab = useCallback(() => toggleTab("bgtasks"), [toggleTab]);
 
   if (!(hasTabs || activityStatus || hasContext || planMode)) return null;
 
@@ -79,6 +87,7 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
           "rounded-md border border-border bg-background",
           "max-h-32 overflow-y-auto py-1 px-0.5",
         )}>
+          {activeTab === "bgtasks" && <ToolbarBgTasksPanel tasks={backgroundTasks} />}
           {activeTab === "queue" && <ToolbarQueuePanel queue={queue} />}
           {activeTab === "todo" && (
             <ToolbarTodoPanel items={todoItems} stale={todoStale} />
@@ -90,6 +99,14 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
       <div className="flex items-center gap-1.5 px-1">
 {activityStatus && (
           <ToolbarActivityIndicator activity={activityStatus} />
+        )}
+
+        {hasBgTasks && (
+          <ToolbarBgTasksTab
+            tasks={backgroundTasks}
+            isActive={activeTab === "bgtasks"}
+            onToggle={toggleBgTasksTab}
+          />
         )}
 
         {hasQueue && (

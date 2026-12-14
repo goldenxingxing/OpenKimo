@@ -36,6 +36,10 @@ class ACPServer:
         self.conn: acp.Client | None = None
         self.sessions: dict[str, tuple[ACPSession, _ModelIDConv]] = {}
         self._session_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        # Serializes the load->mutate->save of the global config file in
+        # set_session_model; the per-session lock cannot guard a cross-session
+        # read-modify-write of the same disk state.
+        self._config_persist_lock = asyncio.Lock()
         self.negotiated_version: ACPVersionSpec | None = None
         self._auth_methods: list[acp.schema.AuthMethod] = []
         #: Strong references to the notifications nobody awaits; see below.
@@ -393,7 +397,29 @@ class ACPServer:
         lock = self._lock_for_session(session_id)
         async with lock:
             if session_id not in self.sessions:
-                await self._setup_session(cwd, session_id, mcp_servers)
+                acp_session, _ = await self._setup_session(cwd, session_id, mcp_servers)
+                # Same replay as load_session: a resumed session must show its
+                # persisted wire history, not a blank conversation.
+                wire_path = getattr(
+                    getattr(getattr(acp_session.cli, "soul", None), "runtime", None),
+                    "session",
+                    None,
+                )
+                wire_path = getattr(wire_path, "wire_file", None)
+                if wire_path is not None:
+                    try:
+                        await acp_session.replay_history(wire_path)
+                    except BaseException:
+                        self.sessions.pop(session_id, None)
+                        try:
+                            await acp_session.close()
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to close session {id} after replay error: {error}",
+                                id=session_id,
+                                error=exc,
+                            )
+                        raise
 
             acp_session, model_id_conv = self.sessions[session_id]
             config = acp_session.cli.soul.runtime.config
@@ -527,10 +553,11 @@ class ACPServer:
             return
         # Disk I/O, off the event loop — this handler runs on the JSON-RPC
         # dispatch task every other request shares.
-        config_for_save = await asyncio.to_thread(load_config)
-        config_for_save.default_model = model_id_conv.model_key
-        config_for_save.default_thinking = model_id_conv.thinking
-        await asyncio.to_thread(save_config, config_for_save)
+        async with self._config_persist_lock:
+            config_for_save = await asyncio.to_thread(load_config)
+            config_for_save.default_model = model_id_conv.model_key
+            config_for_save.default_thinking = model_id_conv.thinking
+            await asyncio.to_thread(save_config, config_for_save)
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> acp.AuthenticateResponse | None:
         """

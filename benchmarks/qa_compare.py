@@ -143,6 +143,9 @@ async def main() -> None:
     print(f"{'方案':<34}{'准确率':>10}")
     print("-" * 46)
     for label, rows in judged.items():
+        if not rows:
+            print(f"{label:<32}{'无样本':>9}")
+            continue
         print(f"{label:<32}{statistics.mean(1.0 if r.correct else 0.0 for r in rows) * 100:>9.1f}%")
 
 

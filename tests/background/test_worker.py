@@ -137,15 +137,54 @@ async def test_worker_respects_kill_control(runtime):
 
 
 @pytest.mark.asyncio
-async def test_worker_marks_timeout_as_failed(runtime):
+async def test_worker_watchdog_kills_stalled_task(runtime):
+    """A task with no CPU/IO/output/child progress is warned on, then killed
+    by the no-progress watchdog — even when reference timeout_s is longer."""
     store = BackgroundTaskStore(runtime.session.context_file.parent / "tasks")
     spec = TaskSpec(
         id="b5554444",
         kind="bash",
         session_id=runtime.session.id,
-        description="timeout task",
+        description="stalled task",
         tool_call_id="tool-6",
-        command="sleep 2",
+        command="sleep 5",
+        shell_name="bash",
+        shell_path=str(runtime.environment.shell_path),
+        cwd=str(runtime.session.work_dir),
+        timeout_s=10,
+    )
+    store.create_task(spec)
+
+    await run_background_task_worker(
+        store.task_dir(spec.id),
+        heartbeat_interval_ms=50,
+        control_poll_interval_ms=20,
+        kill_grace_period_ms=50,
+        stall_warn_s=0.2,
+        stall_kill_s=0.5,
+    )
+
+    view = store.merged_view(spec.id)
+    assert view.runtime.status == "failed"
+    assert view.runtime.interrupted is True
+    assert view.runtime.timed_out is True
+    assert view.runtime.stalled_at is not None
+    assert view.runtime.stall_diagnostics is not None
+    assert view.runtime.stall_diagnostics["child_count"] >= 1
+    assert "no-progress watchdog" in (view.runtime.failure_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_kill_progressing_task_beyond_reference_timeout(runtime):
+    """Slow but progressing tasks are never killed by a fixed runtime cap."""
+    store = BackgroundTaskStore(runtime.session.context_file.parent / "tasks")
+    spec = TaskSpec(
+        id="b6664444",
+        kind="bash",
+        session_id=runtime.session.id,
+        description="progressing task",
+        tool_call_id="tool-7",
+        command="for i in 1 2 3 4 5 6 7 8; do echo tick-$i; sleep 0.15; done",
         shell_name="bash",
         shell_path=str(runtime.environment.shell_path),
         cwd=str(runtime.session.work_dir),
@@ -158,13 +197,16 @@ async def test_worker_marks_timeout_as_failed(runtime):
         heartbeat_interval_ms=50,
         control_poll_interval_ms=20,
         kill_grace_period_ms=50,
+        stall_warn_s=1.0,
+        stall_kill_s=2.0,
     )
 
     view = store.merged_view(spec.id)
-    assert view.runtime.status == "failed"
-    assert view.runtime.interrupted is True
-    assert view.runtime.timed_out is True
-    assert view.runtime.failure_reason == "Command timed out after 1s"
+    assert view.runtime.status == "completed"
+    assert view.runtime.exit_code == 0
+    assert view.runtime.timed_out is False
+    assert view.runtime.stalled_at is None
+    assert "tick-8" in store.output_path(spec.id).read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

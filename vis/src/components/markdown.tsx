@@ -171,8 +171,6 @@ export const Markdown = memo(
         : children}
     </Streamdown>
   ),
-  (prev, next) =>
-    prev.children === next.children && prev.className === next.className,
 );
 
 Markdown.displayName = "Markdown";

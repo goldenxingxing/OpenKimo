@@ -54,7 +54,7 @@ class MaxStepsReached(Exception):
 def format_token_count(n: int) -> str:
     """Format token count as compact string, e.g. 28.5k, 128k, 1.2m."""
     suffix = ""
-    if n >= 1_000_000:
+    if n >= 1_000_000 or round(n / 1_000, 1) >= 1000:
         value = n / 1_000_000
         suffix = "m"
     elif n >= 1_000:
@@ -201,6 +201,8 @@ async def run_soul(
     """
     wire = Wire(file_backend=wire_file)
     wire_token = _current_wire.set(wire)
+    previous_active_wire = _active_wire
+    _set_active_wire(wire)
 
     logger.debug("Starting UI loop with function: {ui_loop_fn}", ui_loop_fn=ui_loop_fn)
     ui_task = asyncio.create_task(ui_loop_fn(wire))
@@ -273,9 +275,30 @@ async def run_soul(
             logger.exception("UI loop raised during shutdown")
         finally:
             _current_wire.reset(wire_token)
+            if _active_wire is wire:
+                _set_active_wire(previous_active_wire)
 
 
 _current_wire = ContextVar[Wire | None]("current_wire", default=None)
+
+_active_wire: Wire | None = None
+"""Process-wide handle to the wire of the currently running turn.
+
+Unlike the `_current_wire` ContextVar — visible only inside the run task's
+own context — this is reachable from sibling tasks such as the wire
+server's message dispatch, which needs the live wire to flush the merge
+buffer before a client replays history (see the `prepare_replay` handler).
+"""
+
+
+def get_active_wire() -> Wire | None:
+    """The wire of the turn currently running in this process, if any."""
+    return _active_wire
+
+
+def _set_active_wire(wire: Wire | None) -> None:
+    global _active_wire
+    _active_wire = wire
 
 
 def get_wire_or_none() -> Wire | None:

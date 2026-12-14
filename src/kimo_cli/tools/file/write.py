@@ -1,3 +1,4 @@
+import os
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -189,6 +190,25 @@ class WriteFile(CallableTool2[Params]):
             # "file changed" error instead of the actionable one.
             if err := reject_managed_wiki_target(p, self._runtime):
                 return err
+
+            # Approval can pause arbitrarily; a parent directory may have been
+            # swapped for a symlink meanwhile. Re-resolve local symlinks and
+            # re-check workspace containment.
+            if (
+                not is_plan_file_write
+                and isinstance(get_current_kaos(), LocalKaos)
+                and is_within_workspace(p, self._work_dir, self._additional_dirs)
+            ):
+                real_target = KaosPath(str(Path(os.path.realpath(p.unsafe_to_local_path()))))
+                real_work = KaosPath(os.path.realpath(str(self._work_dir)))
+                real_dirs = [KaosPath(os.path.realpath(str(d))) for d in self._additional_dirs]
+                if not is_within_workspace(real_target, real_work, real_dirs):
+                    return ToolError(
+                        message=(
+                            "Target resolves outside the workspace after approval; please retry."
+                        ),
+                        brief="Path changed",
+                    )
 
             # Re-check the snapshot taken before approval: refuse to clobber
             # edits made while the approval dialog was open.

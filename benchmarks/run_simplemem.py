@@ -24,10 +24,10 @@ warnings.filterwarnings("ignore")
 # which fails every request and leaves an empty store behind. SimpleMem parses
 # the model's text itself, so it does not need the structured output that sent
 # the graph builders to k3 in the first place.
-os.environ.setdefault("OPENAI_API_KEY", os.environ["DEEPSEEK_API_KEY"])
-os.environ.setdefault("OPENAI_BASE_URL", os.environ["BENCH_BASE_URL"].rstrip("/"))
-os.environ.setdefault("LLM_MODEL", os.environ["BENCH_MODEL"])
-os.environ.setdefault("SIMPLEMEM_MODEL", os.environ["BENCH_MODEL"])
+os.environ.setdefault("OPENAI_API_KEY", os.environ.get("DEEPSEEK_API_KEY", ""))
+os.environ.setdefault("OPENAI_BASE_URL", os.environ.get("BENCH_BASE_URL", "").rstrip("/"))
+os.environ.setdefault("LLM_MODEL", os.environ.get("BENCH_MODEL", ""))
+os.environ.setdefault("SIMPLEMEM_MODEL", os.environ.get("BENCH_MODEL", ""))
 # Loaded locally through sentence-transformers rather than over an embeddings
 # API, so this has to be a real Hugging Face repo id: the short name resolves
 # to `sentence-transformers/bge-small-en-v1.5`, which does not exist, and the

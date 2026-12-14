@@ -38,6 +38,8 @@ def tool_calls(path: Path):
             if not isinstance(call, dict):
                 continue
             fn = call.get("function") or {}
+            if not isinstance(fn, dict):
+                fn = {}
             name = str(fn.get("name") or call.get("name") or "?")
             op = None
             if name.lower() == "memory":

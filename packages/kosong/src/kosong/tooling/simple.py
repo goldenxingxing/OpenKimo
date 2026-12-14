@@ -58,14 +58,16 @@ class SimpleToolset:
         if isinstance(return_annotation, type) and issubclass(return_annotation, ToolReturnValue):
             pass
         elif isinstance(return_annotation, str):
-            # String annotation - check if it matches ToolReturnValue
-            # Accept any suffix of the full module path, e.g.:
-            #   "ToolReturnValue", "tooling.ToolReturnValue", "kosong.tooling.ToolReturnValue"
-            full_name = f"{ToolReturnValue.__module__}.ToolReturnValue"
-            full_parts = full_name.split(".")
-            if not any(
-                return_annotation == ".".join(full_parts[i:]) for i in range(len(full_parts))
-            ):
+            try:
+                resolved = inspect.signature(tool.__call__, eval_str=True).return_annotation
+                is_valid = isinstance(resolved, type) and issubclass(resolved, ToolReturnValue)
+            except NameError:
+                full_name = f"{ToolReturnValue.__module__}.ToolReturnValue"
+                full_parts = full_name.split(".")
+                is_valid = any(
+                    return_annotation == ".".join(full_parts[i:]) for i in range(len(full_parts))
+                )
+            if not is_valid:
                 raise TypeError(
                     f"Expected tool `{tool.name}` to return `ToolReturnValue`, "
                     f"but got `{return_annotation}`"

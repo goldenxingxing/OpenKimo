@@ -37,6 +37,7 @@ type DeriveActivityStatusParams = {
   isAwaitingFirstResponse: boolean;
   isReplayingHistory: boolean;
   isUploadingFiles: boolean;
+  waitingOnBackground?: boolean;
   messages: LiveMessage[];
   errorMessage?: string | null;
   t: TFunction;
@@ -50,6 +51,7 @@ export function deriveActivityStatus({
   isAwaitingFirstResponse,
   isReplayingHistory,
   isUploadingFiles,
+  waitingOnBackground = false,
   messages,
   errorMessage,
   t,
@@ -93,6 +95,16 @@ export function deriveActivityStatus({
       return {
         status: "processing",
         description: t("chat:activity.loadingHistory"),
+      };
+    }
+
+    // Parked on a blocking background wait (TaskOutput): the turn is idle
+    // in practice — the user may send a message at any time — so show the
+    // same awaiting-input state as an idle session, not "running tool".
+    if (waitingOnBackground) {
+      return {
+        status: "idle",
+        description: t("chat:activity.awaitingInput"),
       };
     }
 

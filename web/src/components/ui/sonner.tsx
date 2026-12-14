@@ -10,9 +10,9 @@ if (!(toast.error as PatchedToastError).__kimoPatched) {
   const originalToastError = toast.error.bind(toast);
   toast.error = ((message: Parameters<typeof toast.error>[0], options?: Parameters<typeof toast.error>[1]) =>
     originalToastError(message, {
+      ...options,
       duration: Number.POSITIVE_INFINITY,
       closeButton: true,
-      ...options,
     })) as typeof toast.error;
   (toast.error as PatchedToastError).__kimoPatched = true;
 }

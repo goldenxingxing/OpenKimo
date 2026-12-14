@@ -1,7 +1,7 @@
 from abc import ABC
 from typing import Any, ClassVar, Literal, cast, override
 
-from pydantic import BaseModel, GetCoreSchemaHandler, field_serializer, field_validator
+from pydantic import BaseModel, Field, GetCoreSchemaHandler, field_serializer, field_validator
 from pydantic_core import core_schema
 
 from kosong.utils.typing import JsonType
@@ -105,6 +105,8 @@ class ThinkPart(ContentPart):
     think: str
     encrypted: str | None = None
     """Encrypted thinking content, or signature."""
+    redacted: bool | None = Field(default=None, exclude_if=lambda v: not v)
+    """Whether `encrypted` is an opaque `redacted_thinking` payload rather than a signature."""
 
     @override
     def merge_in_place(self, other: Any) -> bool:
@@ -115,6 +117,8 @@ class ThinkPart(ContentPart):
         self.think += other.think
         if other.encrypted:
             self.encrypted = other.encrypted
+        if other.redacted:
+            self.redacted = True
         return True
 
 
@@ -222,6 +226,8 @@ class ToolCallPart(BaseModel, MergeableMixin):
 
     arguments_part: str | None = None
     """A part of the arguments of the tool call."""
+    tool_call_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    """Optional id of the owning tool call, for providers that interleave parallel calls."""
 
     @override
     def merge_in_place(self, other: Any) -> bool:
@@ -231,6 +237,8 @@ class ToolCallPart(BaseModel, MergeableMixin):
             self.arguments_part = other.arguments_part
         else:
             self.arguments_part += other.arguments_part or ""
+        if other.tool_call_id:
+            self.tool_call_id = other.tool_call_id
         return True
 
 

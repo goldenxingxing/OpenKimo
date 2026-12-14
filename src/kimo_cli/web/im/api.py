@@ -130,7 +130,9 @@ async def patch_channel(channel_id: int, body: ChannelPatch, request: Request) -
         app_id=body.app_id,
         app_secret=secret,
         enabled=body.enabled,
-        config=body.config.model_dump() if body.config else None,
+        # exclude_unset: PATCH only merges fields the client actually sent;
+        # dumping defaults would reset show_thinking/group_chat_enabled.
+        config=body.config.model_dump(exclude_unset=True) if body.config else None,
     )
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")

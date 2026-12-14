@@ -90,7 +90,7 @@ export function useGlobalConfig(): UseGlobalConfigReturn {
       return;
     }
     isInitializedRef.current = true;
-    refresh();
+    void refresh();
   }, [refresh]);
 
   // Re-fetch config when another tab/session changes it (broadcast via custom event)

@@ -20,11 +20,14 @@ wording of the same fact and reject a plausible fact that is not the gold one.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from dataclasses import dataclass
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 _ANSWER_PROMPT = """\
 Answer the question using only the notes below. If the notes do not contain \
@@ -100,6 +103,7 @@ class Model:
                     return r.json()["choices"][0]["message"]["content"].strip()
                 except Exception:
                     if attempt == retries - 1:
+                        logger.warning("Judge request failed after %d attempts", retries, exc_info=True)
                         return ""
                     await asyncio.sleep(1.5 * (attempt + 1))
         return ""

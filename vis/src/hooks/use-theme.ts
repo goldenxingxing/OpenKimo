@@ -12,8 +12,8 @@ function getSystemTheme(): Theme {
 
 export function useTheme() {
   const [theme, setThemeState] = useState<Theme>(() => {
-    const saved = localStorage.getItem(THEME_KEY) as Theme | null;
-    return saved ?? getSystemTheme();
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === "light" || saved === "dark" ? saved : getSystemTheme();
   });
 
   useEffect(() => {

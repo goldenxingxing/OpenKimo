@@ -226,7 +226,12 @@ class OpenKimoApp(rumps.App):
         except Exception:
             log.exception("seed_branding failed")
 
-        if self._needs_setup():
+        try:
+            needs_setup = self._needs_setup()
+        except Exception:
+            log.exception("failed to check .env setup state; continuing startup")
+            needs_setup = False
+        if needs_setup:
             # Hop to the main queue, not rumps.Timer. _startup() runs on the
             # kimo-startup worker thread, and rumps.Timer.start() adds the
             # NSTimer to NSRunLoop.currentRunLoop() — that thread's run loop,
@@ -424,8 +429,10 @@ class OpenKimoApp(rumps.App):
             }
             credits_path = self.paths.resources / "Credits.rtf"
             if credits_path.exists():
+                with open(credits_path, "rb") as f:
+                    credits_data = f.read()
                 rtf = NSAttributedString.alloc().initWithRTF_documentAttributes_(
-                    open(credits_path, "rb").read(), None
+                    credits_data, None
                 )
                 if rtf is not None:
                     opts["Credits"] = rtf[0] if isinstance(rtf, tuple) else rtf

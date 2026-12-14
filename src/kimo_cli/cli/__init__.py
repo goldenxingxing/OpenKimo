@@ -995,6 +995,8 @@ def background_task_worker(
     heartbeat_interval_ms: Annotated[int, typer.Option("--heartbeat-interval-ms")] = 5000,
     control_poll_interval_ms: Annotated[int, typer.Option("--control-poll-interval-ms")] = 500,
     kill_grace_period_ms: Annotated[int, typer.Option("--kill-grace-period-ms")] = 2000,
+    stall_warn_s: Annotated[float, typer.Option("--stall-warn-s")] = 60.0,
+    stall_kill_s: Annotated[float, typer.Option("--stall-kill-s")] = 120.0,
 ) -> None:
     """Run background task worker subprocess (internal)."""
     import asyncio
@@ -1013,6 +1015,8 @@ def background_task_worker(
             heartbeat_interval_ms=heartbeat_interval_ms,
             control_poll_interval_ms=control_poll_interval_ms,
             kill_grace_period_ms=kill_grace_period_ms,
+            stall_warn_s=stall_warn_s,
+            stall_kill_s=stall_kill_s,
         )
     )
 

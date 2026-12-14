@@ -242,9 +242,9 @@ class OpenKimoApp:
     def _maybe_open_browser(self, port: int) -> None:
         if self._opened_once:
             return
-        self._opened_once = True
         try:
             webbrowser.open(f"http://127.0.0.1:{port}")
+            self._opened_once = True
         except Exception:
             log.exception("webbrowser.open failed")
 

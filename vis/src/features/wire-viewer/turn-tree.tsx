@@ -56,8 +56,10 @@ function buildTree(events: WireEvent[]): TurnNode[] {
       if (typeof p.user_input === "string") {
         input = p.user_input.slice(0, 60);
       } else if (Array.isArray(p.user_input) && p.user_input.length > 0) {
-        const first = p.user_input[0] as Record<string, unknown>;
-        input = String(first.text ?? "").slice(0, 60);
+        const first = p.user_input[0];
+        input = String(
+          first && typeof first === "object" ? (first as Record<string, unknown>).text ?? "" : first ?? ""
+        ).slice(0, 60);
       }
 
       currentTurn = {

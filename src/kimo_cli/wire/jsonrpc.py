@@ -138,6 +138,21 @@ class JSONRPCReplayMessage(_MessageBase):
     params: JsonType | None = None
 
 
+class JSONRPCPrepareReplayMessage(_MessageBase):
+    """Ask the worker to flush its in-memory wire merge buffer to wire.jsonl.
+
+    The web gateway replays history straight from the file when a client
+    attaches; in-progress streamed segments (thinking, text) live only in
+    the worker's merge buffer until their segment ends. This request makes
+    the worker flush that buffer and acknowledge only once the recorder has
+    written everything, so the replay that follows is complete.
+    """
+
+    method: Literal["prepare_replay"] = "prepare_replay"
+    id: str
+    params: JsonType | None = None
+
+
 class JSONRPCSteerMessage(_MessageBase):
     class Params(BaseModel):
         user_input: str | list[ContentPart]
@@ -246,6 +261,7 @@ type JSONRPCInMessage = (
     | JSONRPCPromptMessage
     | JSONRPCSteerMessage
     | JSONRPCReplayMessage
+    | JSONRPCPrepareReplayMessage
     | JSONRPCSetPlanModeMessage
     | JSONRPCSetYoloMessage
     | JSONRPCSetCompactionRatioMessage
@@ -257,6 +273,7 @@ JSONRPC_IN_METHODS = {
     "prompt",
     "steer",
     "replay",
+    "prepare_replay",
     "set_plan_mode",
     "set_yolo",
     "set_compaction_ratio",

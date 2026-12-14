@@ -49,6 +49,8 @@ def convert_mcp_content(part: mcp.types.ContentBlock) -> kosong.message.ContentP
 
             else:
                 raise ValueError(f"Unsupported mime type: {mimeType}")
+        case mcp.types.EmbeddedResource(resource=mcp.types.TextResourceContents(text=text)):
+            return kosong.message.TextPart(text=text)
         case mcp.types.ResourceLink(uri=uri, mimeType=mimeType, description=_description):
             mimeType = mimeType or "application/octet-stream"
             if mimeType.startswith("image/"):

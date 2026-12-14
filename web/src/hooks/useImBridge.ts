@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { getAuthHeader } from "../lib/auth";
 import { getApiBaseUrl } from "./utils";
 
@@ -113,19 +113,23 @@ export function useImChannels(): UseImChannelsReturn {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const requestSeq = useRef(0);
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
       const response = await imFetch("/channels");
       const data: ImChannel[] = await response.json();
+      if (seq !== requestSeq.current) return; // stale response, drop it
       setChannels(data);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
       const message = err instanceof Error ? err.message : "Failed to load channels";
       setError(message);
       console.error("Failed to load IM channels:", err);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, []);
 
@@ -165,8 +169,9 @@ export function useImChannels(): UseImChannelsReturn {
 
   const getWhitelist = useCallback(async (id: number): Promise<string[]> => {
     const response = await imFetch(`/channels/${id}/whitelist`);
-    const data: { open_ids: string[] } = await response.json();
-    return data.open_ids ?? [];
+    const data: { open_ids?: string[] } | null = await response.json();
+    const openIds = data?.open_ids;
+    return Array.isArray(openIds) ? openIds : [];
   }, []);
 
   const setWhitelist = useCallback(

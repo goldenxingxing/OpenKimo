@@ -255,9 +255,14 @@ export function CreateSessionDialog({
     const isPath = candidate.startsWith("/") || candidate.startsWith("~");
 
     if (!isPath) {
+      setAgents([]);
       fetchAgents(null);
       return;
     }
+
+    // Clear the previous directory's agents immediately: during the debounce
+    // + fetch window the old list would otherwise be selectable for a new path.
+    setAgents([]);
 
     // Debounce work-dir-dependent refetches as the highlight changes.
     if (agentFetchTimerRef.current !== null) {

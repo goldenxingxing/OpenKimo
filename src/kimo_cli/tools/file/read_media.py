@@ -153,6 +153,7 @@ class ReadMediaFile(CallableTool2[Params]):
                 brief="File too large",
             )
 
+        payload_size = size
         match file_type.kind:
             case "image":
                 data = await path.read_bytes()
@@ -176,6 +177,7 @@ class ReadMediaFile(CallableTool2[Params]):
                     )
                     data = transcoded
                     effective_mime = "image/jpeg"
+                payload_size = len(data)
                 data_url = _to_data_url(effective_mime, data)
                 part = ImageURLPart(image_url=ImageURLPart.ImageURL(url=data_url))
                 wrapped = wrap_media_part(part, tag="image", attrs={"path": media_path})
@@ -201,7 +203,7 @@ class ReadMediaFile(CallableTool2[Params]):
             output=wrapped,
             message=(
                 f"Loaded {file_type.kind} file `{path}` "
-                f"({file_type.mime_type}, {size} bytes{size_hint}).{note}"
+                f"({file_type.mime_type}, {payload_size} bytes{size_hint}).{note}"
             ),
         )
 

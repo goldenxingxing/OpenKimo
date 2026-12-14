@@ -338,6 +338,9 @@ class OpenAILegacyStreamedMessage:
         self,
         response: AsyncIterator[ChatCompletionChunk],
     ) -> AsyncIterator[StreamedMessagePart]:
+        # Track tool-call index -> id so interleaved argument deltas for
+        # parallel tool calls can be routed to the right call downstream.
+        tool_call_ids: dict[int, str] = {}
         try:
             async for chunk in response:
                 if chunk.id:
@@ -367,9 +370,16 @@ class OpenAILegacyStreamedMessage:
                     if not tool_call.function:
                         continue
 
+                    call_id = tool_call_ids.get(tool_call.index)
+                    if tool_call.id:
+                        call_id = tool_call.id
+                        tool_call_ids[tool_call.index] = call_id
+
                     if tool_call.function.name:
+                        call_id = call_id or str(uuid.uuid4())
+                        tool_call_ids[tool_call.index] = call_id
                         yield ToolCall(
-                            id=tool_call.id or str(uuid.uuid4()),
+                            id=call_id,
                             function=ToolCall.FunctionBody(
                                 name=tool_call.function.name,
                                 arguments=tool_call.function.arguments,
@@ -378,6 +388,7 @@ class OpenAILegacyStreamedMessage:
                     elif tool_call.function.arguments:
                         yield ToolCallPart(
                             arguments_part=tool_call.function.arguments,
+                            tool_call_id=call_id or tool_call.id,
                         )
                     else:
                         # skip empty tool calls

@@ -70,7 +70,12 @@ export function isMaskedSecret(value: string): boolean {
 
 /** Quote one argument so {@link splitCommandLine} reads it back whole. */
 export function quoteCommandArg(arg: string): string {
-  return arg === "" || WHITESPACE.test(arg) ? `"${arg}"` : arg;
+  // Quote args containing a literal `"` too, otherwise splitCommandLine
+  // treats that `"` as a quote toggle and silently strips it on reload.
+  if (arg === "" || WHITESPACE.test(arg) || arg.includes('"')) {
+    return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  return arg;
 }
 
 /**
@@ -86,7 +91,15 @@ export function splitCommandLine(text: string): string[] {
   let quoted = false;
   let started = false;
 
-  for (const char of text) {
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted && char === "\\" && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+      // Unescape the sequences quoteCommandArg writes, leaving other
+      // backslashes (e.g. Windows paths) untouched.
+      current += text[++i];
+      started = true;
+      continue;
+    }
     if (char === '"') {
       quoted = !quoted;
       started = true;
@@ -220,6 +233,8 @@ function buildFormFields(state: McpFormState): BuildResult {
       if (args.length > 0) config.args = args;
     }
     if (Object.keys(env).length > 0) config.env = env;
+    const auth = state.auth.trim();
+    if (auth) config.auth = auth;
     return { ok: true, config };
   }
 

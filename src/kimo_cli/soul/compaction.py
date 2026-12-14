@@ -286,6 +286,13 @@ class SimpleCompaction:
             compact_message.content.extend(
                 part for part in msg.content if isinstance(part, TextPart)
             )
+            for tc in msg.tool_calls or ():
+                args = tc.function.arguments or ""
+                if len(args) > 1000:
+                    args = args[:1000] + "..."
+                compact_message.content.append(
+                    TextPart(text=f"Tool call {tc.id}: {tc.function.name}({args})\n")
+                )
         prompt_text = "\n" + prompts.COMPACT
         if custom_instruction:
             prompt_text += (

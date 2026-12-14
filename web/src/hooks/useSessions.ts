@@ -735,7 +735,7 @@ export function useSessions(): UseSessionsReturn {
           };
         }
 
-        const isArchived = Boolean(session.archived);
+        const isArchived = Boolean(session?.archived);
 
         if (isArchived) {
           // Update archived list and ensure it doesn't appear in active list
@@ -969,7 +969,7 @@ export function useSessions(): UseSessionsReturn {
    */
   const selectSession = useCallback(
     (sessionId: string) => {
-      console.log("[useSessions] Selecting session:", sessionId);
+      // sessionId selected
       setSelectedSessionId(sessionId);
       if (!sessionId) {
         return;

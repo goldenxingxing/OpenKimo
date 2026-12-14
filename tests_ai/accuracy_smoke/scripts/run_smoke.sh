@@ -70,6 +70,7 @@ while IFS= read -r task || [ -n "${task}" ]; do
     continue
   fi
   echo "=== Running task: ${task} ==="
+  job_snapshot="$(ls -d "${JOBS_DIR}"/20* 2>/dev/null | sort || true)"
   KIMO_CLI_WHEEL_PATH="${KIMO_CLI_WHEEL_PATH}" \
     harbor run -p "${task_dir}" \
       --jobs-dir "${JOBS_DIR}" \
@@ -77,7 +78,9 @@ while IFS= read -r task || [ -n "${task}" ]; do
       -m "${MODEL}" \
       --n-concurrent 1
 
-  latest_job_dir="$(ls -td "${JOBS_DIR}"/20* 2>/dev/null | head -n 1 || true)"
+  # Pick the job directory created by THIS run, not a stale dir from an
+  # earlier run that happens to have the newest mtime.
+  latest_job_dir="$(comm -13 <(printf '%s\n' "${job_snapshot}" | sed '/^$/d') <(ls -d "${JOBS_DIR}"/20* 2>/dev/null | sort) | head -n 1 || true)"
   if [ -z "${latest_job_dir}" ] || [ ! -f "${latest_job_dir}/result.json" ]; then
     echo "Warning: result.json not found for task ${task}" >&2
     continue

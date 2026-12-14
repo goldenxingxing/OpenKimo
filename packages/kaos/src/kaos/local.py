@@ -75,7 +75,7 @@ class LocalKaos:
 
     async def chdir(self, path: StrOrKaosPath) -> None:
         local_path = path.unsafe_to_local_path() if isinstance(path, KaosPath) else Path(path)
-        os.chdir(local_path)
+        await asyncio.to_thread(os.chdir, local_path)
 
     async def stat(self, path: StrOrKaosPath, *, follow_symlinks: bool = True) -> StatResult:
         local_path = path.unsafe_to_local_path() if isinstance(path, KaosPath) else Path(path)

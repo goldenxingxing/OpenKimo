@@ -22,7 +22,9 @@ export function loadDismissedQuestions(
     const raw = window.localStorage.getItem(storageKey(sessionId));
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? (parsed as string[]) : []);
+    return new Set(
+      Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [],
+    );
   } catch {
     return new Set();
   }

@@ -171,8 +171,10 @@ jobs:
 
       - name: Verify DMG was produced
         run: |
-          ls -lh dist/*.dmg
-          test -n "$(ls dist/*.dmg 2>/dev/null)" || { echo '::error::No DMG found under dist/'; exit 1; }
+          shopt -s nullglob
+          dmgs=(dist/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then echo '::error::No DMG found under dist/'; exit 1; fi
+          ls -lh "${dmgs[@]}"
 
 
       # The exact dependency set this release resolved, with hashes. It is not
@@ -242,8 +244,10 @@ jobs:
 
       - name: Verify DMG was produced
         run: |
-          ls -lh dist/*.dmg
-          test -n "$(ls dist/*.dmg 2>/dev/null)" || { echo '::error::No DMG found under dist/'; exit 1; }
+          shopt -s nullglob
+          dmgs=(dist/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then echo '::error::No DMG found under dist/'; exit 1; fi
+          ls -lh "${dmgs[@]}"
 
 
       # The exact dependency set this release resolved, with hashes. It is not

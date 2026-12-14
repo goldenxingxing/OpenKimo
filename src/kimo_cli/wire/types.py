@@ -232,6 +232,23 @@ class MCPStatusSnapshot(BaseModel):
     servers: tuple[MCPServerSnapshot, ...] = ()
 
 
+class BackgroundTaskSummary(BaseModel):
+    """A minimal summary of one running background task.
+
+    Defined locally (rather than importing ``kimo_cli.background.models``) to
+    keep the wire layer self-contained: clients only need identity, kind and
+    a human-readable description to render a running-tasks indicator.
+    """
+
+    id: str
+    kind: Literal["bash", "agent"]
+    description: str
+    started_at: float | None = None
+    expected_duration_s: int | None = None
+    last_progress_at: float | None = None
+    stalled_at: float | None = None
+
+
 class StatusUpdate(BaseModel):
     """
     An update on the current status of the soul.
@@ -272,6 +289,10 @@ class StatusUpdate(BaseModel):
     task(s) (TaskOutput block=true) instead of doing substantive work. None
     means no change. The client may treat True like idle for input: a prompt
     sent then replaces the parked turn rather than queueing behind it."""
+    background_tasks: list[BackgroundTaskSummary] | None = None
+    """Snapshot of the session's currently running (non-terminal) background
+    tasks. None means no change; a list — including an empty one — is the full
+    current set and replaces whatever the client had."""
 
 
 class Notification(BaseModel):
@@ -757,6 +778,7 @@ __all__ = [
     "MCPLoadingBegin",
     "MCPLoadingEnd",
     "StatusUpdate",
+    "BackgroundTaskSummary",
     "MCPServerSnapshot",
     "MCPStatusSnapshot",
     "Notification",

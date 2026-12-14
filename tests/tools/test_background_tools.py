@@ -98,6 +98,40 @@ async def test_shell_background_requires_description(shell_tool):
 
 
 @pytest.mark.asyncio
+async def test_shell_background_defaults_to_unlimited_timeout(shell_tool, runtime, monkeypatch):
+    monkeypatch.setattr(runtime.background_tasks, "_launch_worker", lambda task_dir: 9898)
+
+    result = await shell_tool(
+        Params(
+            command="sleep 300",
+            run_in_background=True,
+            description="long task without timeout",
+            expected_duration=300,
+        )
+    )
+
+    assert not result.is_error
+    task_id = next(
+        line.split("task_id:", 1)[1].strip()
+        for line in result.output.splitlines()
+        if line.startswith("task_id:")
+    )
+    spec = runtime.background_tasks.store.read_spec(task_id)
+    assert spec.timeout_s is None
+    assert spec.expected_duration_s == 300
+
+
+def test_shell_foreground_default_timeout_is_60s():
+    params = Params(command="echo hi")
+    assert params.timeout is None  # foreground falls back to 60s at execution
+    with pytest.raises(ValueError, match="<= 300s"):
+        Params(command="sleep 400", timeout=400)
+    # Background display metadata accepts up to MAX_BACKGROUND_TIMEOUT.
+    bg = Params(command="sleep 400", timeout=400, run_in_background=True, description="bg")
+    assert bg.timeout == 400
+
+
+@pytest.mark.asyncio
 async def test_task_output_returns_completed_output(
     runtime,
     task_output_tool,

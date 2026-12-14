@@ -264,6 +264,10 @@ class BackgroundTaskStore:
             f.seek(bounded_offset)
             content = f.read(max_bytes)
 
+        if bounded_offset > 0:
+            # Same orphan-continuation guard as tail_output.
+            while content and (content[0] & 0xC0) == 0x80:
+                content = content[1:]
         next_offset = bounded_offset + len(content)
         return TaskOutputChunk(
             task_id=task_id,
@@ -294,6 +298,8 @@ class BackgroundTaskStore:
                 content = content[1:]
         text = content.decode("utf-8", errors="replace")
         lines = text.splitlines()
+        if max_lines <= 0:
+            return ""
         if len(lines) > max_lines:
             lines = lines[-max_lines:]
         return "\n".join(lines)

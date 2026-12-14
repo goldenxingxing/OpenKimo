@@ -13,6 +13,14 @@ from kimo_cli.config import (
 from kimo_cli.exception import ConfigError
 
 
+@pytest.fixture(autouse=True)
+def _pin_llm_env(monkeypatch: pytest.MonkeyPatch):
+    """get_default_config() folds the LLM_THINKING env var into the defaults,
+    so a developer shell that exports it flips every snapshot here. Pin it
+    away: the snapshots encode the unset-environment defaults."""
+    monkeypatch.delenv("LLM_THINKING", raising=False)
+
+
 def test_default_config():
     config = get_default_config()
     assert config == snapshot(Config())
@@ -58,6 +66,10 @@ def test_default_config_dump():
                 "worker_heartbeat_interval_ms": 5000,
                 "worker_stale_after_ms": 15000,
                 "kill_grace_period_ms": 2000,
+                "worker_stall_warn_s": 60.0,
+                "worker_stall_kill_s": 120.0,
+                "agent_stall_warn_s": 300.0,
+                "agent_stall_kill_s": 600.0,
                 "auto_followup": True,
                 "auto_followup_coalesce_ms": 1500,
                 "keep_alive_on_exit": False,

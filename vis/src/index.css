@@ -29,6 +29,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: oklch(0.141 0.005 285.823);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.18 0.005 285.823);
@@ -123,7 +124,7 @@ body {
 }
 
 /* Markdown prose styles for streamdown */
-@layer base {
+@layer components {
 .streamdown-prose h1 { font-size: 1.5em; font-weight: 700; margin: 0.5em 0; }
 .streamdown-prose h2 { font-size: 1.25em; font-weight: 600; margin: 0.5em 0; }
 .streamdown-prose h3 { font-size: 1.1em; font-weight: 600; margin: 0.4em 0; }

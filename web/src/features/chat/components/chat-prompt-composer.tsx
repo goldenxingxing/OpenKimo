@@ -15,6 +15,7 @@ import type { ChatStatus } from "ai";
 import type { PromptInputMessage } from "@ai-elements";
 import type { Session } from "@/lib/api/models";
 import type { TokenUsage } from "@/hooks/wireTypes";
+import type { BackgroundTaskSummary } from "@/hooks/wireTypes";
 import type { ActivityDetail } from "./activity-status-indicator";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -77,6 +78,11 @@ type ChatPromptComposerProps = {
   usedTokens?: number;
   maxTokens?: number;
   tokenUsage?: TokenUsage | null;
+  /** Background tasks still running in this session (toolbar indicator) */
+  backgroundTasks?: BackgroundTaskSummary[];
+  /** True while the turn is parked waiting on background task(s): input then
+   * goes straight through instead of queueing, so the placeholder says so. */
+  waitingOnBackground?: boolean;
 };
 
 export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
@@ -103,6 +109,8 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
   usedTokens,
   maxTokens,
   tokenUsage,
+  backgroundTasks = [],
+  waitingOnBackground = false,
 }: ChatPromptComposerProps): ReactElement {
   const { t } = useTranslation("chat");
   const promptController = usePromptInputController();
@@ -233,6 +241,7 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
         usedTokens={usedTokens}
         maxTokens={maxTokens}
         tokenUsage={tokenUsage}
+        backgroundTasks={backgroundTasks}
       />
 
       <PromptInput
@@ -291,7 +300,9 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
                         ? t("composer.placeholderConnecting")
                         : t("composer.placeholderStarting")
                       : isStreaming
-                        ? t("composer.placeholderFollowUp")
+                        ? waitingOnBackground
+                          ? t("composer.placeholderWaitingBackground")
+                          : t("composer.placeholderFollowUp")
                         : t("composer.placeholderDefault")
                 }
                 aria-busy={isUploading}

@@ -88,7 +88,7 @@ function request(path: string, init?: RequestInit): Promise<Response> {
   return fetch(url(path), {
     credentials: "include",
     ...init,
-    headers: { ...getAuthHeader(), ...init?.headers },
+    headers: { ...getAuthHeader(), ...Object.fromEntries(new Headers(init?.headers).entries()) },
   });
 }
 

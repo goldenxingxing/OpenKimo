@@ -117,7 +117,7 @@ export function StateViewer({ sessionId, refreshKey = 0 }: StateViewerProps) {
     setError(null);
     getSessionState(sessionId, refreshKey > 0)
       .then((res) => { if (!cancelled) setState(res); })
-      .catch((err) => { if (!cancelled) setError(err.message); })
+      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [sessionId, refreshKey]);
@@ -210,7 +210,9 @@ export function StateViewer({ sessionId, refreshKey = 0 }: StateViewerProps) {
                       key={i}
                       className="rounded bg-secondary px-2 py-1 font-mono"
                     >
-                      {String(agent.name ?? "unnamed")}
+                      {agent && typeof agent === "object"
+                        ? String(agent.name ?? "unnamed")
+                        : "unnamed"}
                     </div>
                   );
                 })}

@@ -29,8 +29,8 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 echo "pre-push: ruff"
-uv run --no-sync ruff check src tests benchmarks
-uv run --no-sync ruff format --check src tests benchmarks
+uv run ruff check src tests benchmarks
+uv run ruff format --check src tests benchmarks
 
 # -n 4, not the machine's core count. It was chosen because at -n 8 the wiki
 # lock test that asserts a subprocess has exited found it still running under
@@ -38,4 +38,4 @@ uv run --no-sync ruff format --check src tests benchmarks
 # The number stays at 4 because raising it buys nothing: 37 seconds at -n 8
 # against 38 at -n 4.
 echo "pre-push: tests (excluding e2e; run them before a release)"
-uv run --no-sync pytest tests --ignore=tests/e2e -q -n 4
+uv run pytest tests --ignore=tests/e2e -q -n 4

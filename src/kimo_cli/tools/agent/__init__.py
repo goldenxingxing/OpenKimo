@@ -54,8 +54,9 @@ class Params(BaseModel):
         description=(
             "Timeout in seconds for the agent task. "
             "Foreground: no default timeout (runs until completion), max 3600s (1hr). "
-            "Background: default from config (15min), max 3600s (1hr). "
-            "The agent is stopped if it exceeds this limit."
+            "Background: no default hard cap — a no-progress watchdog warns after "
+            "300s and terminates after 600s without subagent output/wire progress. "
+            "Explicit timeout (max 3600s) acts as a hard cap."
         ),
         ge=30,
         le=MAX_AGENT_TIMEOUT,
@@ -394,6 +395,11 @@ class AgentTool(CallableTool2[Params]):
                 (
                     "next_step: Use TaskOutput with this task_id for a non-blocking status/output "
                     "snapshot. Only set block=true when you intentionally want to wait."
+                ),
+                (
+                    "waiting_hint: If you have no other work to do, wait via "
+                    "TaskOutput(block=true) or let the turn park; a user prompt can "
+                    "interrupt that wait while the subagent keeps running."
                 ),
                 f'resume_hint: Use Agent(resume="{launched.agent_id}", prompt="...") to '
                 "continue this instance later.",

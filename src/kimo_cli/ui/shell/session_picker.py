@@ -235,7 +235,7 @@ class SessionPickerApp:
             value = self._radio_list.current_value
             event.app.exit(result=value)
 
-        @kb.add("c-a")
+        @kb.add("c-a", eager=True)
         def _toggle_scope(event: KeyPressEvent) -> None:
             self._scope = "all" if self._scope == "current" else "current"
             self._reload_version += 1

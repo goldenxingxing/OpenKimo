@@ -109,17 +109,24 @@ def is_sensitive_url_parameter(value: str) -> bool:
 
 def has_sensitive_url_parameters(url: str) -> bool:
     """Inspect both query and fragment parameters using the shared alias rules."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
     return any(
         is_sensitive_url_parameter(name)
         for component in (parts.query, parts.fragment)
-        for name, _ in parse_qsl(component, keep_blank_values=True)
+        # Accept legacy semicolon-delimited parameters as well as `&`.
+        for name, _ in parse_qsl(component.replace(";", "&"), keep_blank_values=True)
     )
 
 
 def has_url_credentials(url: str) -> bool:
     """Return whether a URL has userinfo or sensitive query/fragment parameters."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
     return (
         parts.username is not None
         or parts.password is not None

@@ -15,7 +15,7 @@ export function shortenTitle(
   title: string | undefined | null,
   maxLength = 50,
 ): string {
-  if (!title) return "";
+  if (!title || maxLength <= 0) return "";
 
   // Normalize: collapse whitespace and trim
   const normalized = title.replace(/\s+/g, " ").trim();

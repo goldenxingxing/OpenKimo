@@ -479,3 +479,77 @@ async def test_resolve_reports_missing_without_work_dir(tmp_path) -> None:
 
     assert response.found is False
     assert response.resolved is None
+
+
+@pytest.mark.anyio
+async def test_resolve_finds_a_sibling_project_outside_the_work_dir(tmp_path, monkeypatch) -> None:
+    """The reported failure: a session works in `local_agent_work` while the
+    reply cites a file from `white_glam` — a sibling project never registered
+    as a work directory. The work-dir tree search misses it (the file is not
+    under the work dir at all); the global Spotlight fallback must open it."""
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+    sibling = tmp_path / "white_glam" / "docs" / "mvp"
+    sibling.mkdir(parents=True)
+    real = sibling / "SOP_v1.0独有角度萃取合并方案_2026-12-09.md"
+    real.write_text("# x", encoding="utf-8")
+    # The reply's relative path resolved against work_dir — this literal path
+    # does not exist; the file lives in the sibling project instead.
+    cited = work_dir / "docs" / "mvp" / real.name
+    cited.parent.mkdir(parents=True)
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
+    monkeypatch.setattr(open_in_api, "_mdfind_matches", lambda query: [str(real)])
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(cited), work_dir=str(work_dir))
+    )
+
+    assert response.found is True
+    assert response.resolved == str(real.resolve())
+
+
+@pytest.mark.anyio
+async def test_global_fallback_never_shadows_the_work_dir_tree(tmp_path, monkeypatch) -> None:
+    """The global fallback must not surface a same-named file from elsewhere
+    while a file under the work directory is the real referent — the work-dir
+    search runs first and its answer always wins."""
+    work_dir = tmp_path / "local_agent_work"
+    nested = work_dir / "output" / "projects"
+    nested.mkdir(parents=True)
+    real = nested / "report.md"
+    real.write_text("in work dir", encoding="utf-8")
+    # A decoy with the same basename lives outside the work dir.
+    outside = tmp_path / "white_glam" / "report.md"
+    outside.parent.mkdir()
+    outside.write_text("outside", encoding="utf-8")
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        open_in_api, "_mdfind_matches", lambda query: [str(real), str(outside)]
+    )
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "report.md"), work_dir=str(work_dir))
+    )
+
+    assert response.found is True
+    assert response.resolved == str(real.resolve())
+
+
+@pytest.mark.anyio
+async def test_global_fallback_returns_none_when_nothing_is_on_disk(tmp_path, monkeypatch) -> None:
+    """A plain missing file stays missing: the fallback only answers for a
+    name Spotlight actually resolves to an existing file."""
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
+    monkeypatch.setattr(open_in_api, "_mdfind_matches", lambda query: [])
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "gone.md"), work_dir=str(work_dir))
+    )
+
+    assert response.found is False
+    assert response.resolved is None

@@ -358,6 +358,8 @@ def create_llm(
         chat_provider = chat_provider.with_thinking("high")
     elif thinking is False:
         chat_provider = chat_provider.with_thinking("off")
+    elif thinking is True:
+        logger.warning("Thinking requested but model lacks the 'thinking' capability; ignoring.")
     # If thinking is None and model doesn't always think, leave as-is (default behavior)
 
     return LLM(

@@ -40,9 +40,11 @@ def _normalize_remote(url: str) -> str:
     # Remove trailing .git
     if url.endswith(".git"):
         url = url[:-4]
-    # Replace first colon (in SSH format) with slash
+    # Replace first colon (in SSH format) with slash, unless it separates a numeric port
     if ":" in url and "/" not in url.split(":", 1)[0]:
-        url = url.replace(":", "/", 1)
+        head, _, tail = url.partition(":")
+        if not tail.split("/", 1)[0].isdigit():
+            url = f"{head}/{tail}"
     return url
 
 

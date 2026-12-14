@@ -104,7 +104,13 @@ def _last_user_message_timestamp(session_dir: Path) -> float | None:
                     continue
                 if isinstance(parsed, WireFileMetadata):
                     continue
-                if isinstance(parsed.to_wire_message(), TurnBegin):
+                try:
+                    msg = parsed.to_wire_message()
+                except ValueError:
+                    # Unknown message type (e.g. written by a newer protocol
+                    # version): skip the line instead of aborting the export.
+                    continue
+                if isinstance(msg, TurnBegin):
                     last_turn_begin = parsed.timestamp
     except OSError:
         return None

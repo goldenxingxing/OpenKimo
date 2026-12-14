@@ -113,7 +113,7 @@ class WikiSearchIndex:
                 )
                 self._set_cache_revision(applied_revision)
                 self._connection.commit()
-            except sqlite3.Error:
+            except Exception:
                 self._connection.rollback()
                 self._remember_markdown(materialized, normalized_revision)
                 raise
@@ -160,7 +160,7 @@ class WikiSearchIndex:
                 )
                 self._set_cache_revision(applied_revision)
                 self._connection.commit()
-            except sqlite3.Error:
+            except Exception:
                 self._connection.rollback()
                 self._remember_markdown(materialized, normalized_revision)
                 raise

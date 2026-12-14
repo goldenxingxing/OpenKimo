@@ -171,3 +171,83 @@ async def test_run_does_not_compensate_on_clean_exit_without_tool_calls(
     assert tool_results == [], (
         f"no compensating ToolResult expected when no ToolCall was issued, got: {tool_results}"
     )
+
+
+@pytest.mark.asyncio
+async def test_run_compensates_with_neutral_yield_on_user_takeover(
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user prompt replacing a parked background wait is not an error.
+
+    When the wire server replaces a turn that was only waiting on background
+    task(s) (TaskOutput block=true), it flags the soul before cancelling.
+    The compensating ToolResult for the interrupted wait must then be a
+    neutral yield (is_error=False, extras.outcome="yielded") so the web UI
+    does not paint the wait's tool card with the error red-X — the wait
+    ended by design, the background tasks keep running.
+    """
+    soul = _make_soul(runtime, tmp_path)
+    sent: list[object] = []
+
+    monkeypatch.setattr(kimosoul_module, "wire_send", lambda msg: sent.append(msg))
+
+    async def fake_step(*_args, **kwargs):
+        on_message_part = kwargs["on_message_part"]
+        tc = ToolCall(id="call_wait", function={"name": "TaskOutput", "arguments": "{}"})
+        on_message_part(tc)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(kosong, "step", fake_step)
+    soul.mark_user_takeover()
+
+    with pytest.raises(asyncio.CancelledError):
+        await soul.run("hello")
+
+    tool_results = [m for m in sent if isinstance(m, ToolResult)]
+    assert len(tool_results) == 1
+    tr = tool_results[0]
+    assert tr.tool_call_id == "call_wait"
+    assert tr.return_value.is_error is False, (
+        "a takeover yield must not surface as an error: " f"{tr.return_value}"
+    )
+    assert (tr.return_value.extras or {}).get("outcome") == "yielded"
+    # The flag is consumed: a later plain cancel compensates as an error again.
+    assert soul._user_takeover_pending is False
+
+
+@pytest.mark.asyncio
+async def test_run_compensates_with_error_after_takeover_mark_cleared(
+    runtime, tmp_path, monkeypatch
+):
+    """A cleared takeover mark must not leak: the wire server clears it when
+    the interrupt fails (the parked turn did not unwind in time), and a
+    later plain cancel of that turn compensates with ToolError, not a
+    neutral yield."""
+    soul = _make_soul(runtime, tmp_path)
+    sent: list[object] = []
+
+    monkeypatch.setattr(kimosoul_module, "wire_send", lambda msg: sent.append(msg))
+
+    async def fake_step(*_args, **kwargs):
+        on_message_part = kwargs["on_message_part"]
+        tc = ToolCall(id="call_wait", function={"name": "TaskOutput", "arguments": "{}"})
+        on_message_part(tc)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(kosong, "step", fake_step)
+    soul.mark_user_takeover()
+    soul.clear_user_takeover()
+
+    with pytest.raises(asyncio.CancelledError):
+        await soul.run("hello")
+
+    tool_results = [m for m in sent if isinstance(m, ToolResult)]
+    assert len(tool_results) == 1
+    tr = tool_results[0]
+    assert tr.tool_call_id == "call_wait"
+    assert tr.return_value.is_error is True, (
+        "a cleared takeover mark must not turn a plain cancel into a yield: "
+        f"{tr.return_value}"
+    )

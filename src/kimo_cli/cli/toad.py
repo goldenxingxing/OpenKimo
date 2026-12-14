@@ -41,16 +41,16 @@ def _extract_project_dir(extra_args: list[str]) -> Path | None:
     idx = 0
     while idx < len(extra_args):
         arg = extra_args[idx]
-        if arg in ("--work-dir", "-w"):
+        if arg in ("--work-dir", "-w", "-work-dir"):
             if idx + 1 >= len(extra_args):
                 typer.echo(f"Error: {arg} requires a value.", err=True)
                 raise typer.Exit(code=2)
             work_dir = extra_args[idx + 1]
             idx += 2
             continue
-        elif arg.startswith("--work-dir=") or arg.startswith("-w="):
+        elif arg.startswith(("--work-dir=", "-work-dir=", "-w=")):
             work_dir = arg.split("=", 1)[1]
-        elif arg.startswith("-w") and len(arg) > 2:
+        elif arg.startswith("-w") and not arg.startswith("-wo") and len(arg) > 2:
             work_dir = arg[2:]
         idx += 1
 

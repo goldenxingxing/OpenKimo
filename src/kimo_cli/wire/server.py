@@ -12,7 +12,16 @@ from kosong.tooling import ToolError, ToolResult
 from kosong.utils.typing import JsonType
 
 from kimo_cli.approval_runtime import ApprovalRuntime
-from kimo_cli.soul import LLMNotSet, LLMNotSupported, MaxStepsReached, RunCancelled, Soul, run_soul
+from kimo_cli.background import is_terminal_status
+from kimo_cli.soul import (
+    LLMNotSet,
+    LLMNotSupported,
+    MaxStepsReached,
+    RunCancelled,
+    Soul,
+    get_active_wire,
+    run_soul,
+)
 from kimo_cli.soul.kimosoul import KimoSoul
 from kimo_cli.soul.toolset import KimoToolset, WireExternalTool
 from kimo_cli.utils.aioqueue import Queue, QueueShutDown
@@ -22,6 +31,7 @@ from kimo_cli.wire import Wire
 from kimo_cli.wire.types import (
     ApprovalRequest,
     ApprovalResponse,
+    BackgroundTaskSummary,
     HookRequest,
     HookResponse,
     QuestionNotSupported,
@@ -47,6 +57,7 @@ from .jsonrpc import (
     JSONRPCInMessageAdapter,
     JSONRPCMessage,
     JSONRPCOutMessage,
+    JSONRPCPrepareReplayMessage,
     JSONRPCPromptMessage,
     JSONRPCReplayMessage,
     JSONRPCRequestMessage,
@@ -94,6 +105,10 @@ class WireServer:
         # pending does not start talking on its own.
         self._followup_armed = False
         self._last_waiting_sent = False
+        # Start at the client's own default (empty), so nothing is published
+        # until a task actually appears; a worker restarted into a store that
+        # still has running tasks publishes them on the first poll.
+        self._last_bg_tasks_sent: tuple[BackgroundTaskSummary, ...] = ()
         self._followup_task: asyncio.Task[None] | None = None
         self._followup_failures = 0
 
@@ -206,7 +221,13 @@ class WireServer:
             except TimeoutError:
                 pass
             manager.completion_event.clear()
-            manager.reconcile()
+            try:
+                manager.reconcile()
+            except Exception:
+                # Same guard as the ACP loop: a transient store error must not
+                # silently kill the follow-up task for the rest of the session.
+                logger.exception("Background reconcile failed; retrying")
+                continue
 
             # Advertise "turn parked on background task(s)" transitions. The
             # client treats that state like idle for input: a prompt sent
@@ -223,12 +244,29 @@ class WireServer:
                     )
                 )
 
+            # Advertise the running background task set as it changes, so a
+            # client can keep a live indicator on screen even between turns —
+            # without this the user cannot tell a subagent is still working.
+            snapshot = self._running_background_tasks()
+            if snapshot != self._last_bg_tasks_sent:
+                self._last_bg_tasks_sent = snapshot
+                # Same bare-message caveat as the waiting flag above.
+                await self._send_msg(
+                    JSONRPCEventMessage(
+                        method="event", params=StatusUpdate(background_tasks=list(snapshot))
+                    )
+                )
+
             # Let a burst settle: five subagents finishing together should
             # produce one report, not five turns.
             if coalesce_s:
                 await asyncio.sleep(coalesce_s)
                 manager.completion_event.clear()
-                manager.reconcile()
+                try:
+                    manager.reconcile()
+                except Exception:
+                    logger.exception("Background reconcile failed; retrying")
+                    continue
 
             if not self._followup_armed:
                 logger.debug("Background completion ignored: no user turn yet")
@@ -255,6 +293,26 @@ class WireServer:
                     n=self._followup_failures,
                     max=self._MAX_FOLLOWUP_FAILURES,
                 )
+
+    def _running_background_tasks(self) -> tuple[BackgroundTaskSummary, ...]:
+        """Snapshot of the session's currently running (non-terminal)
+        background tasks, for the client's live indicator."""
+        if not isinstance(self._soul, KimoSoul):
+            return ()
+        manager = self._soul.runtime.background_tasks
+        return tuple(
+            BackgroundTaskSummary(
+                id=view.spec.id,
+                kind=view.spec.kind,
+                description=view.spec.description,
+                started_at=getattr(view.runtime, "started_at", None),
+                expected_duration_s=getattr(view.spec, "expected_duration_s", None),
+                last_progress_at=getattr(view.runtime, "last_progress_at", None),
+                stalled_at=getattr(view.runtime, "stalled_at", None),
+            )
+            for view in manager.list_tasks(limit=None)
+            if not is_terminal_status(view.runtime.status)
+        )
 
     async def _run_followup_turn(self) -> None:
         """Run one turn on the agent's behalf. Errors surface to the caller."""
@@ -515,6 +573,8 @@ class WireServer:
                     resp = await self._handle_prompt(msg)
                 case JSONRPCReplayMessage():
                     resp = await self._handle_replay(msg)
+                case JSONRPCPrepareReplayMessage():
+                    resp = await self._handle_prepare_replay(msg)
                 case JSONRPCSteerMessage():
                     resp = await self._handle_steer(msg)
                 case JSONRPCSetPlanModeMessage():
@@ -555,13 +615,14 @@ class WireServer:
         return self._cancel_event is not None
 
     def _waiting_on_background(self) -> bool:
-        """True when the running turn is only parked in a blocking wait on
-        background task(s) (TaskOutput block=true) — interruptible without
-        losing substantive work."""
+        """True when the running turn is parked on background task(s) — either
+        explicitly via TaskOutput(block=true) or with active background tasks
+        and no pending foreground tool call — interruptible without losing
+        substantive foreground work."""
         if self._cancel_event is None:
             return False
         runtime = self._soul.runtime if isinstance(self._soul, KimoSoul) else None
-        return runtime is not None and runtime.background_tasks.has_blocking_wait
+        return runtime is not None and runtime.background_tasks.can_replace_parked_turn
 
     async def _handle_initialize(
         self, msg: JSONRPCInitializeMessage
@@ -882,12 +943,24 @@ class WireServer:
             # unwind, then run the new prompt as its own turn. The background
             # tasks themselves are separate processes and keep running.
             if self._is_streaming:
-                self._cancel_event.set()
+                # Tell the soul this cancel is a designed handoff, so the
+                # compensating ToolResult for the interrupted wait reports a
+                # neutral yield instead of an error.
+                if isinstance(self._soul, KimoSoul):
+                    self._soul.mark_user_takeover()
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
                 for _ in range(1200):  # ~60s cap, generous for teardown
                     if self._cancel_event is None:
                         break
                     await asyncio.sleep(0.05)
                 if self._cancel_event is not None:
+                    # The interrupt is reported as failed, so its takeover
+                    # mark must not leak into whatever eventually ends this
+                    # turn: a later stop or an error unwind is a plain
+                    # cancellation, not a yield.
+                    if isinstance(self._soul, KimoSoul):
+                        self._soul.clear_user_takeover()
                     return JSONRPCErrorResponse(
                         id=msg.id,
                         error=JSONRPCErrorObject(
@@ -1202,6 +1275,28 @@ class WireServer:
         finally:
             self._replaying = False
             self._cancel_event = None
+
+    async def _handle_prepare_replay(
+        self, msg: JSONRPCPrepareReplayMessage
+    ) -> JSONRPCSuccessResponse | JSONRPCErrorResponse:
+        """Flush the live wire's merge buffer and ack once it is on disk.
+
+        Sent by the gateway before it replays wire.jsonl to a freshly
+        attached client. In-progress streamed segments (thinking, text) sit
+        in the merge buffer until their segment ends; without this flush a
+        replay started mid-segment misses everything streamed so far, and
+        the client renders the segment from scratch when the next chunk
+        arrives. Best effort: any failure still gets an ack, because a
+        replay missing the last moments beats an attach that hangs.
+        """
+        wire = get_active_wire()
+        if wire is not None:
+            try:
+                wire.soul_side.flush()
+                await asyncio.wait_for(wire.wait_recorder_synced(), timeout=5.0)
+            except Exception:
+                logger.warning("prepare_replay: flush/sync failed", exc_info=True)
+        return JSONRPCSuccessResponse(id=msg.id, result={"status": "ok"})
 
     async def _handle_cancel(
         self, msg: JSONRPCCancelMessage

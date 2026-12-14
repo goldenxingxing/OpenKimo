@@ -79,7 +79,7 @@ def propose(
         result = asyncio.run(
             editor.propose(config, task_pattern=task_pattern, limit=limit, model_name=model)
         )
-    except (RuntimeError, ValueError) as e:
+    except (RuntimeError, ValueError, OSError) as e:
         typer.echo(f"Propose failed: {e}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Proposal written: {result.entry.path}")

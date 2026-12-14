@@ -51,7 +51,8 @@ def check_node_version() -> bool:
                 file=sys.stderr,
             )
             return False
-    except Exception:
+    except Exception as exc:
+        print(f"Failed to determine Node.js version: {exc}", file=sys.stderr)
         return False
     return True
 

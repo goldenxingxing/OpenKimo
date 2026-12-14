@@ -121,7 +121,7 @@ capabilities_router = APIRouter(prefix="/api/system", tags=["system"])
 async def get_system_capabilities() -> SystemCapabilities:
     """Report platform-level capabilities for UI banners/feature toggles."""
     git_bash = await _get_git_bash_cached()
-    shell_available = git_bash or await find_bundled_shell() is not None
+    shell_available = git_bash or (await find_bundled_shell() is not None)
     return SystemCapabilities(
         platform=_normalized_platform(),
         git_bash=git_bash,

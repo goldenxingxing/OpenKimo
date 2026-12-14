@@ -436,6 +436,8 @@ def render_diff_preview(
 
 def _summary_description(blocks: list[DiffDisplayBlock]) -> str:
     """Build a human-readable size description from summary blocks."""
+    if not blocks:
+        return ""
     block = blocks[0]
     if block.old_text == "(0 lines)":
         return f"New file with {block.new_text.strip('()')}"

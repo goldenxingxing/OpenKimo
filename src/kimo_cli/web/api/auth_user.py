@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.requests import Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.db.crud import (
@@ -44,8 +44,8 @@ _LOGIN_KDF_SLOTS = threading.BoundedSemaphore(_login_max_concurrent())
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=256)
+    password: str = Field(max_length=1024)
 
 
 class UserResponse(BaseModel):

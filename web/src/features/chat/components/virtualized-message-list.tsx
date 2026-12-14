@@ -29,6 +29,7 @@ import {
 } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { buildSessionApiUrl } from "@/hooks/useSessions";
+import { getAuthHeader } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import {
   MessageOutputTime,
@@ -548,7 +549,7 @@ function VirtualizedMessageListComponent(
       // a diagnostic POST can never hit a corrupted or unintended path.
       fetch(buildSessionApiUrl(sessionId, "/ui-diagnostic"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeader() },
         body: JSON.stringify(payload),
       }).catch(() => {
         /* diagnostics must never surface an error to the reader */

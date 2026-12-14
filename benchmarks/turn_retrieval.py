@@ -207,6 +207,8 @@ async def main() -> None:
     injected_useful = 0
     for reply_exists, hits, reply_useful in zip(exists, retrieved, useful, strict=True):
         wanted = {int(x) for x in re.findall(r"\d+", reply_exists or "0")} - {0}
+        # Ignore out-of-range indices from malformed LLM replies.
+        wanted = {x for x in wanted if 1 <= x <= len(hits)}
         has = bool(wanted)
         counts["库里有相关的" if has else "库里没有相关的"] += 1
 

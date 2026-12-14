@@ -17,7 +17,49 @@ from kosong.utils.typing import JsonType
 type ParametersType = dict[str, Any]
 
 
-def _repair_stringified_json(value: Any, schema: Any, root: Any) -> tuple[Any, bool]:
+def _branch_accepts(value: Any, branch: dict[str, Any], root: Any) -> bool:
+    """Check the structural type/required/const constraints of a union branch."""
+    if not isinstance(branch, dict):
+        return True
+    ref = branch.get("$ref")
+    if isinstance(ref, str):
+        key = ref.split("/")[-1]
+        defs: Any = (
+            (root.get("$defs") or root.get("definitions") or {}) if isinstance(root, dict) else {}
+        )
+        target = defs.get(key) if isinstance(defs, dict) else None
+        return _branch_accepts(value, target, root) if isinstance(target, dict) else True
+    t = branch.get("type")
+    if isinstance(t, str):
+        ok = {
+            "object": isinstance(value, dict),
+            "array": isinstance(value, list),
+            "string": isinstance(value, str),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "boolean": isinstance(value, bool),
+            "null": value is None,
+        }.get(t, True)
+        if not ok:
+            return False
+    if "const" in branch and value != branch["const"]:
+        return False
+    if isinstance(value, dict):
+        if any(req not in value for req in branch.get("required", [])):
+            return False
+        props = branch.get("properties")
+        if isinstance(props, dict):
+            for k, sub in props.items():
+                if k in value and not _branch_accepts(value[k], sub, root):
+                    return False
+    return True
+
+
+def _repair_stringified_json(
+    value: Any,
+    schema: Any,
+    root: Any,
+) -> tuple[Any, bool]:
     """Repair double-encoded JSON strings, guided by the parameter JSON schema.
 
     Weak models sometimes emit a JSON document *string* where the schema expects
@@ -50,7 +92,9 @@ def _repair_stringified_json(value: Any, schema: Any, root: Any) -> tuple[Any, b
         if isinstance(branches, list):
             for branch in branches:
                 candidate, changed = _repair_stringified_json(value, branch, root)
-                if changed:
+                # Only commit to a branch whose repaired value matches the
+                # branch schema; overlapping branches can both parse.
+                if changed and _branch_accepts(candidate, branch, root):
                     return candidate, True
             return value, False
 
@@ -158,6 +202,14 @@ class DisplayBlock(BaseModel, ABC):
         if type_value is None or not isinstance(type_value, str):
             raise ValueError(invalid_subclass_error_msg)
 
+        existing = cls.__display_block_registry.get(type_value)
+        if existing is not None and existing is not cls:
+            logger.warning(
+                "DisplayBlock type '{type}' on {new} overwrites registration of {old}",
+                type=type_value,
+                new=cls.__name__,
+                old=existing.__name__,
+            )
         cls.__display_block_registry[type_value] = cls
 
     @classmethod
@@ -179,7 +231,15 @@ class DisplayBlock(BaseModel, ABC):
                         raise ValueError(f"Cannot validate {value} as DisplayBlock")
                     target_class = cls.__display_block_registry.get(type_value)
                     if target_class is None:
-                        data = {k: v for k, v in cast(dict[str, Any], value).items() if k != "type"}
+                        raw = cast(dict[str, Any], value)
+                        if set(raw.keys()) == {"type", "data"} and isinstance(
+                            raw.get("data"), dict
+                        ):
+                            # Already serialized as UnknownDisplayBlock: unwrap
+                            # instead of nesting another {"data": ...} layer.
+                            data = cast(dict[str, Any], raw["data"])
+                        else:
+                            data = {k: v for k, v in raw.items() if k != "type"}
                         return UnknownDisplayBlock.model_validate(
                             {"type": type_value, "data": data}
                         )

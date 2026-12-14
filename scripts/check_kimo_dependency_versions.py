@@ -32,8 +32,8 @@ def find_pinned_dependency(deps: list[str], name: str) -> str | None:
         match = pattern.match(dep)
         if not match:
             continue
-        spec = match.group(1)
-        pinned = re.match(r"^==(.+)$", spec)
+        spec = match.group(1).strip()
+        pinned = re.match(r"^==\s*(.+)$", spec)
         if pinned:
             return pinned.group(1)
         return None

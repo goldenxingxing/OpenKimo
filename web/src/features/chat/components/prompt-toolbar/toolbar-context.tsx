@@ -73,7 +73,7 @@ export const ToolbarContextIndicator = memo(
                 {used} / {total}
               </p>
             </div>
-            <Progress className="bg-muted" value={usagePercent} />
+            <Progress className="bg-muted" value={Math.min(100, Math.max(0, usagePercent))} />
           </div>
 
           {tokenUsage && (

@@ -118,6 +118,8 @@ export type ToolCallPartEvent = {
   type: "ToolCallPart";
   payload: {
     arguments_part: string;
+    /** Owning tool call id, present on providers that interleave parallel calls. */
+    tool_call_id?: string | null;
   };
 };
 
@@ -174,6 +176,17 @@ export type MCPStatusSnapshot = {
   servers: MCPServerSnapshot[];
 };
 
+/** Minimal identity of one running background task, as pushed by the worker. */
+export type BackgroundTaskSummary = {
+  id: string;
+  kind: "bash" | "agent";
+  description: string;
+  started_at?: number | null;
+  expected_duration_s?: number | null;
+  last_progress_at?: number | null;
+  stalled_at?: number | null;
+};
+
 export type StatusUpdateEvent = {
   type: "StatusUpdate";
   payload: {
@@ -187,6 +200,9 @@ export type StatusUpdateEvent = {
     mcp_status?: MCPStatusSnapshot | null;
     /** True while the current turn is parked in a blocking wait on background task(s). */
     waiting_on_background?: boolean | null;
+    /** Snapshot of the session's running background tasks. Absent or null means
+     * unchanged; a list (including an empty one) is the full current set. */
+    background_tasks?: BackgroundTaskSummary[] | null;
     /** True when the last LLM step's reasoning was suppressed server-side. */
     thinking_suppressed?: boolean | null;
   };

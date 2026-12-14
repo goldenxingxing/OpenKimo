@@ -29,7 +29,7 @@ from typing import Any
 
 _SECTION_RE = re.compile(r"^\s*\[(?P<inner>[^\]]+)\]\s*(?:#.*)?$")
 _DEFAULT_MODEL_RE = re.compile(
-    r'^\s*default_model\s*=\s*"(?P<val>[^"]*)"\s*(?:#.*)?$'
+    r'^\s*default_model\s*=\s*(["\'])(?P<val>.*?)\1(?P<comment>\s*(?:#.*)?)$'
 )
 
 
@@ -101,7 +101,7 @@ def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> Non
             if dm:
                 val = dm.group("val")
                 if val and val not in keep_names:
-                    out.append('default_model = ""\n')
+                    out.append(f'default_model = ""{dm.group("comment") or ""}\n')
                     continue
 
         out.append(line)
@@ -170,6 +170,8 @@ def update_providers(path: Path, providers: list[dict[str, Any]]) -> None:
 
         sub = providers_tbl.get(name)
         if sub is None:
+            if not (entry.get("type") or entry.get("base_url") or entry.get("api_key")):
+                continue
             sub = tomlkit.table()
             providers_tbl[name] = sub
 

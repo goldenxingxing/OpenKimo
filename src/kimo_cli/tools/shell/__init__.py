@@ -35,18 +35,26 @@ _PROCESS_WAIT_TIMEOUT_S = 5.0
 
 class Params(BaseModel):
     command: str = Field(description="The command to execute.")
-    timeout: int = Field(
+    timeout: int | None = Field(
         description=(
-            "The timeout in seconds for the command to execute. "
-            "If the command takes longer than this, it will be killed. "
-            "Foreground calls are rejected above 300s — for anything longer "
-            "use run_in_background=true (up to 86400s). The default (60s) "
-            "kills slow builds and tests unexpectedly often; set an explicit "
-            "timeout that fits the command, or run it in the background."
+            "The timeout in seconds for foreground execution (default 60s, "
+            "rejected above 300s). For background tasks this is display-only "
+            "reference metadata: background tasks default to unlimited runtime "
+            "and are only terminated by the no-progress watchdog (60s without "
+            "progress warns, 120s without progress terminates), never by a "
+            "fixed runtime cap."
         ),
-        default=60,
+        default=None,
         ge=1,
         le=MAX_BACKGROUND_TIMEOUT,
+    )
+    expected_duration: int | None = Field(
+        description=(
+            "Estimated duration in seconds for UI progress display only. "
+            "Never kills the command or affects the no-progress watchdog."
+        ),
+        default=None,
+        ge=1,
     )
     run_in_background: bool = Field(
         default=False,
@@ -63,10 +71,12 @@ class Params(BaseModel):
     def _validate_background_fields(self) -> Self:
         if self.run_in_background and not self.description.strip():
             raise ValueError("description is required when run_in_background is true")
-        if not self.run_in_background and self.timeout > MAX_FOREGROUND_TIMEOUT:
+        effective_fg_timeout = self.timeout if self.timeout is not None else 60
+        if not self.run_in_background and effective_fg_timeout > MAX_FOREGROUND_TIMEOUT:
             raise ValueError(
                 f"timeout must be <= {MAX_FOREGROUND_TIMEOUT}s for foreground commands; "
-                f"use run_in_background=true for longer timeouts (up to {MAX_BACKGROUND_TIMEOUT}s)"
+                f"use run_in_background=true for longer commands "
+                f"(up to {MAX_BACKGROUND_TIMEOUT}s for display metadata)"
             )
         return self
 
@@ -147,8 +157,9 @@ class Shell(CallableTool2[Params]):
             line_str = line.decode(encoding="utf-8", errors="replace")
             builder.write(line_str)
 
+        fg_timeout = params.timeout if params.timeout is not None else 60
         try:
-            exitcode = await self._run_shell_command(command, stdout_cb, stderr_cb, params.timeout)
+            exitcode = await self._run_shell_command(command, stdout_cb, stderr_cb, fg_timeout)
 
             if exitcode == 0:
                 return builder.ok("Command executed successfully.")
@@ -163,8 +174,8 @@ class Shell(CallableTool2[Params]):
                 )
         except TimeoutError:
             return builder.error(
-                f"Command killed by timeout ({params.timeout}s)",
-                brief=f"Killed by timeout ({params.timeout}s)",
+                f"Command killed by timeout ({fg_timeout}s)",
+                brief=f"Killed by timeout ({fg_timeout}s)",
             )
         except Exception as e:
             logger.error(
@@ -206,6 +217,7 @@ class Shell(CallableTool2[Params]):
                 command=command,
                 description=params.description.strip(),
                 timeout_s=params.timeout,
+                expected_duration_s=params.expected_duration,
                 tool_call_id=tool_call.id,
                 shell_name=self._shell_name,
                 shell_path=str(self._shell_path),
@@ -236,6 +248,12 @@ class Shell(CallableTool2[Params]):
                         "want to wait."
                     ),
                     "next_step: Use TaskStop only if the task must be cancelled.",
+                    (
+                        "waiting_hint: If you have no other work to do, wait via "
+                        "TaskOutput(block=true) or let the turn park; avoid foreground "
+                        "sleep-polling loops. A user prompt can interrupt that wait "
+                        "while the background task keeps running."
+                    ),
                     (
                         "human_shell_hint: For users in the interactive shell, "
                         "the only task-management slash command is /task. "

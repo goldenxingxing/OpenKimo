@@ -124,14 +124,14 @@ runs:
 
         echo "$result"
         
-        status=$(echo "$result" | grep -o '"status":"[^"]*"' | cut -d'"' -f4 || echo "unknown")
+        status=$(echo "$result" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || echo "unknown")
         
         if [[ "$status" == "Accepted" ]]; then
           echo "✅ Notarization successful"
         else
           echo "⚠️ Notarization status: $status"
           # Get detailed log
-          submission_id=$(echo "$result" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 || echo "")
+          submission_id=$(echo "$result" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || echo "")
           if [[ -n "$submission_id" ]]; then
             echo "Fetching notarization log..."
             xcrun notarytool log "$submission_id" \

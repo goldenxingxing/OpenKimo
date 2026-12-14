@@ -597,8 +597,10 @@ class SkillManager:
         if selected is None:
             raise KeyError(name)
         target = (selected / relative_path).resolve()
-        if not target.is_relative_to(selected.resolve()) or not target.is_file():
+        if not target.is_relative_to(selected.resolve()):
             raise ValueError("Invalid skill file")
+        if not target.is_file():
+            raise FileNotFoundError(relative_path)
         return target.read_text(encoding="utf-8")
 
     def disable(self, name: str) -> None:

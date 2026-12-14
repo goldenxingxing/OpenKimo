@@ -14,7 +14,7 @@ export type MentionedPath = {
 };
 
 /** Characters that commonly trail a sentence but never belong to the path. */
-const TRAILING_JUNK = /[.,;:!?)\]}>》」』"'"'。，；：！？、）】》…]+$/;
+const TRAILING_JUNK = /[.,;:!?)[\]}>》」』"'。，；：！？、）】…]+$/;
 
 const URL_PREFIX = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 
@@ -127,7 +127,7 @@ function isPlausiblePath(candidate: string): boolean {
   // A lone `/` or bare `~` is noise.
   if (candidate === "/" || candidate === "~") return false;
   // Emails look like paths after the regex but never are one.
-  if (candidate.includes("@")) return false;
+  if (/^[^/\\\s]+@[^/\\\s]+$/.test(candidate)) return false;
   return true;
 }
 

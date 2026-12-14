@@ -81,7 +81,7 @@ _MAX_DAYS = 90
 
 _SKILL_MD = "skill.md"
 
-_SLASH_RE = re.compile(r"^/(skill|flow):([A-Za-z0-9._-]+)(?=\s|$)")
+_SLASH_RE = re.compile(r"^/(skill|flow):([A-Za-z0-9_-]+)(?=\s|$)")
 
 # Trailing directory layouts that mark a skills root, mirroring
 # skill.__init__._get_{user_brand,project_generic,project_brand}_skills_dir_candidates.
@@ -145,12 +145,14 @@ def attribute_path(
     roots = known_roots | (static_roots or set())
 
     # Rule A — canonical subdirectory form <root>/<name>/SKILL.md.
-    # No root check needed: SKILL.md is the spec-defined marker.
+    # Only teach known_roots from paths that actually sit under a skills root,
+    # otherwise any random repo's SKILL.md pollutes root detection.
     if parts[-1].casefold() == _SKILL_MD:
         key = parts[-2].casefold()
         if not key or key.startswith("."):
             return None
-        known_roots.add(parts[:-2])
+        if _looks_like_skills_root(parts[:-2], roots):
+            known_roots.add(parts[:-2])
         return key, "skill_md"
 
     # Rule B — flat form <root>/<name>.md, only inside a recognised skills root.
@@ -381,7 +383,7 @@ def _turn_text(payload: dict[str, Any]) -> str:
                 text = part.get("text")
                 if isinstance(text, str):
                     chunks.append(text)
-        return "".join(chunks)
+        return " ".join(chunks)
     return ""
 
 
@@ -499,7 +501,9 @@ def _owner_id(session_dir: Path) -> str | None:
 _CacheKey = tuple[int, tuple[tuple[str, str], ...]]
 
 _response_cache: dict[_CacheKey, tuple[dict[str, Any], float]] = {}
-_file_memo: OrderedDict[tuple[str, int, int], dict[str, _Agg]] = OrderedDict()
+_file_memo: OrderedDict[tuple[str, int, int, frozenset[tuple[str, ...]]], dict[str, _Agg]] = (
+    OrderedDict()
+)
 _cache_lock = threading.RLock()
 
 

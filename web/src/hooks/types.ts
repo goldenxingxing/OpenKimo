@@ -95,7 +95,8 @@ export type LiveMessage = {
       | "question-requested"
       | "question-responded"
       | "output-denied"
-      | "output-interrupted";
+      | "output-interrupted"
+      | "output-yielded";
     input?: ToolUIPart["input"];
     /** Tool call ID for tracking */
     toolCallId?: string;

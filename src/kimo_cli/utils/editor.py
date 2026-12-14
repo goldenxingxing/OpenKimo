@@ -30,7 +30,8 @@ def get_editor_command(configured: str = "") -> list[str] | None:
     """
     if configured:
         try:
-            return shlex.split(configured)
+            if cmd := shlex.split(configured):
+                return cmd
         except ValueError:
             logger.warning("Invalid configured editor value: {}", configured)
 

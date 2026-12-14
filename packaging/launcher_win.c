@@ -90,7 +90,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR pCmdLine, int nShow)
 
     // 1. Install root = directory of this exe.
     wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 1;
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return 1;  // 0 = error, >= MAX_PATH = truncated
     wchar_t *slash = wcsrchr(exe, L'\\');
     if (!slash) return 1;
     *slash = L'\0';                       // exe now holds {app}
@@ -137,9 +138,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR pCmdLine, int nShow)
 
     // 5. Command line: "<python>" -m packaging.app_main_win
     wchar_t cmd[1024];
-    wcscpy(cmd, L"\"");
-    wcscat(cmd, python);
-    wcscat(cmd, L"\" -m packaging.app_main_win");
+    if (_snwprintf(cmd, _countof(cmd), L"\"%s\" -m packaging.app_main_win", python) < 0)
+        return 1;
 
     // 6. Detached spawn; this exe returns immediately.
     STARTUPINFOW si;

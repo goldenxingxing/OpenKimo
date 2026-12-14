@@ -637,16 +637,12 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
     if not src.is_dir():
         raise FileNotFoundError(f"Proposal not found: {src}")
     dst = adopted_dir() / proposal_id
+    # Path traversal guard: reject anything that escapes adopted_dir() before
+    # any filesystem mutation.
+    _assert_under_root(proposal_id, dst, adopted_dir())
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         raise FileExistsError(f"Adopted entry already exists: {dst}")
-
-    # Path traversal guard: reject anything that escapes adopted_dir().
-    # The library relies on this because proposal_id is user-supplied via
-    # the admin API; the editor's own output is regex-constrained, but
-    # defense-in-depth keeps a future loosening from silently enabling
-    # file move outside the intended root.
-    _assert_under_root(proposal_id, dst, adopted_dir())
 
     src.rename(dst)
     try:

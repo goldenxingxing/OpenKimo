@@ -290,6 +290,20 @@ export function ImBridgePage({
       toast.error(t("channel.fields.secretRequired"));
       return;
     }
+    if (!form.name.trim() || !form.app_id.trim()) {
+      toast.error("Channel name and App ID are required");
+      return;
+    }
+    const parsedTimeout = Number(form.timeout_seconds);
+    if (
+      form.timeout_seconds.trim() === "" ||
+      Number.isNaN(parsedTimeout) ||
+      parsedTimeout < 0 ||
+      !Number.isInteger(parsedTimeout)
+    ) {
+      toast.error("Timeout must be a non-negative integer");
+      return;
+    }
     setDialog({ ...dialog, saving: true });
     try {
       if (mode === "add") {

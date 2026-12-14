@@ -132,6 +132,8 @@ def git_index_mtime(root: Path) -> float | None:
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
         )
         if result.returncode != 0:
@@ -237,6 +239,8 @@ def list_files_git(
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_GIT_LS_FILES_TIMEOUT,
         )
         if result.returncode != 0:
@@ -299,14 +303,15 @@ def list_files_walk(
 
     When *scope* is given, the walk starts from that subdirectory.
     """
-    resolved_root = root.resolve()
-    walk_root = (root / scope).resolve() if scope else resolved_root
-
-    # Prevent path traversal outside the workspace (e.g. scope="../").
+    # Prevent path traversal outside the workspace (e.g. scope="../"), and
+    # catch symlink loops (RuntimeError) / permission errors (OSError) from
+    # resolving the walk root itself.
     try:
+        resolved_root = root.resolve()
+        walk_root = (root / scope).resolve() if scope else resolved_root
         if not walk_root.is_relative_to(resolved_root):
             return []
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return []
 
     paths: list[str] = []

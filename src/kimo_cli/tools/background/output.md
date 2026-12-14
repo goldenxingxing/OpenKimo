@@ -6,6 +6,7 @@ Guidelines:
 - Prefer relying on automatic completion notifications. Use this tool only when you need task output before the automatic notification arrives.
 - By default this tool is non-blocking and returns a current status/output snapshot.
 - Use `block=true` only when you intentionally want to wait for completion or timeout.
+- If you receive a `task.stalled` notification and verify the task is legitimately slow/waiting (not hung), call `TaskOutput(task_id, reset_watchdog=true)` to grant a fresh no-progress window; otherwise stop it with `TaskStop`.
 - This tool returns structured task metadata, a fixed-size output preview, and an `output_path` for the full log.
 - When the preview is truncated, use `ReadFile` with the returned `output_path` to inspect the full log in pages.
 - This tool works with the generic background task system and should remain the primary read path for future task types, not just bash.

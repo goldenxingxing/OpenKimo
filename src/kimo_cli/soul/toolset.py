@@ -465,7 +465,7 @@ class KimoToolset:
                 async def _await_dup() -> ToolResult:
                     t0 = time.monotonic()
                     try:
-                        original_result = await original_task
+                        original_result = await asyncio.shield(original_task)
                     except asyncio.CancelledError:
                         track(
                             "tool_call",
@@ -570,8 +570,15 @@ class KimoToolset:
                 if callable(begin_evidence) and not inspect.iscoroutinefunction(begin_evidence):
                     begin_evidence(tool_call.id)
                 t0 = time.monotonic()
+                bg_manager = self._runtime.background_tasks if self._runtime is not None else None
+                if bg_manager is not None:
+                    bg_manager.begin_tool_call()
                 try:
-                    ret = await tool.call(arguments)
+                    try:
+                        ret = await tool.call(arguments)
+                    finally:
+                        if bg_manager is not None:
+                            bg_manager.end_tool_call()
                 except asyncio.CancelledError:
                     # abandon_evidence must not mask the CancelledError.
                     try:
@@ -1336,7 +1343,14 @@ def convert_mcp_tool_result(
                     path = offloader.offload_text(converted.text, tool_name=tool_name)
                     reference = ToolOutputOffloader.reference(path, total_chars=len(converted.text))
                     if len(reference) >= char_budget:
-                        converted = TextPart(text=converted.text[:char_budget])
+                        # Emit a compact, syntactically complete pointer;
+                        # slicing `reference` itself would cut off the path.
+                        short_ref = f"\n\n[Saved: {path}]"
+                        converted = (
+                            TextPart(text=short_ref)
+                            if char_budget >= 32
+                            else TextPart(text=converted.text[:char_budget])
+                        )
                     else:
                         prefix_length = char_budget - len(reference)
                         converted = TextPart(text=converted.text[:prefix_length] + reference)

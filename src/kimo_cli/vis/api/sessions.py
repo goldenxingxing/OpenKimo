@@ -662,13 +662,20 @@ def _extract_and_flatten(zf: zipfile.ZipFile, session_dir: Path) -> None:
     """
     zf.extractall(session_dir)
 
-    # If all files are under a single subdirectory, flatten them
-    entries = list(session_dir.iterdir())
-    if len(entries) == 1 and entries[0].is_dir():
-        nested_dir = entries[0]
-        for item in nested_dir.iterdir():
-            shutil.move(str(item), str(session_dir / item.name))
-        nested_dir.rmdir()
+    # If session files live in one nested directory, flatten them even when
+    # the archive also has stray top-level entries (e.g. macOS `__MACOSX/`).
+    valid_files = ("wire.jsonl", "context.jsonl")
+    if not any((session_dir / name).exists() for name in valid_files):
+        nested = [
+            e
+            for e in session_dir.iterdir()
+            if e.is_dir() and any((e / name).exists() for name in valid_files)
+        ]
+        if len(nested) == 1:
+            nested_dir = nested[0]
+            for item in nested_dir.iterdir():
+                shutil.move(str(item), str(session_dir / item.name))
+            nested_dir.rmdir()
 
 
 @router.post("/sessions/import")

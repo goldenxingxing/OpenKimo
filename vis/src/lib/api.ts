@@ -202,7 +202,7 @@ export function getWireEvents(sessionId: string, forceRefresh = false): Promise<
   const key = `wire:${sessionId}`;
   if (forceRefresh) apiCache.invalidate(key);
   return apiCache.get(key, () =>
-    fetchJSON<WireResponse>(`/sessions/${sessionId}/wire`).then(normalizeWireEvents),
+    fetchJSON<WireResponse>(`/sessions/${encodeURIComponent(sessionId)}/wire`).then(normalizeWireEvents),
   );
 }
 
@@ -212,7 +212,7 @@ export function getContextMessages(
 ): Promise<ContextResponse> {
   const key = `context:${sessionId}`;
   if (forceRefresh) apiCache.invalidate(key);
-  return apiCache.get(key, () => fetchJSON<ContextResponse>(`/sessions/${sessionId}/context`));
+  return apiCache.get(key, () => fetchJSON<ContextResponse>(`/sessions/${encodeURIComponent(sessionId)}/context`));
 }
 
 export function getSessionState(
@@ -221,7 +221,7 @@ export function getSessionState(
 ): Promise<Record<string, unknown>> {
   const key = `state:${sessionId}`;
   if (forceRefresh) apiCache.invalidate(key);
-  return apiCache.get(key, () => fetchJSON<Record<string, unknown>>(`/sessions/${sessionId}/state`));
+  return apiCache.get(key, () => fetchJSON<Record<string, unknown>>(`/sessions/${encodeURIComponent(sessionId)}/state`));
 }
 
 export interface AggregateStats {
@@ -251,7 +251,7 @@ export function getVisCapabilities(forceRefresh = false): Promise<VisCapabilitie
 }
 
 export function getSessionDownloadUrl(sessionId: string): string {
-  return `${BASE}/sessions/${sessionId}/download`;
+  return `${BASE}/sessions/${encodeURIComponent(sessionId)}/download`;
 }
 
 type OpenInApp = "finder";
@@ -287,7 +287,7 @@ export function getSessionSummary(
   const key = `summary:${sessionId}`;
   if (forceRefresh) apiCache.invalidate(key);
   return apiCache.get(key, () =>
-    summaryLimiter.run(() => fetchJSON<SessionSummary>(`/sessions/${sessionId}/summary`)),
+    summaryLimiter.run(() => fetchJSON<SessionSummary>(`/sessions/${encodeURIComponent(sessionId)}/summary`)),
   );
 }
 
@@ -338,28 +338,28 @@ export interface SubagentInfo {
 export function getSubagents(sessionId: string, forceRefresh = false): Promise<SubagentInfo[]> {
   const key = `subagents:${sessionId}`;
   if (forceRefresh) apiCache.invalidate(key);
-  return apiCache.get(key, () => fetchJSON<SubagentInfo[]>(`/sessions/${sessionId}/subagents`));
+  return apiCache.get(key, () => fetchJSON<SubagentInfo[]>(`/sessions/${encodeURIComponent(sessionId)}/subagents`));
 }
 
 export function getSubagentWireEvents(sessionId: string, agentId: string, forceRefresh = false): Promise<WireResponse> {
   const key = `subagent-wire:${sessionId}:${agentId}`;
   if (forceRefresh) apiCache.invalidate(key);
   return apiCache.get(key, () =>
-    fetchJSON<WireResponse>(`/sessions/${sessionId}/subagents/${agentId}/wire`).then(normalizeWireEvents),
+    fetchJSON<WireResponse>(`/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agentId)}/wire`).then(normalizeWireEvents),
   );
 }
 
 export function getSubagentContextMessages(sessionId: string, agentId: string, forceRefresh = false): Promise<ContextResponse> {
   const key = `subagent-context:${sessionId}:${agentId}`;
   if (forceRefresh) apiCache.invalidate(key);
-  return apiCache.get(key, () => fetchJSON<ContextResponse>(`/sessions/${sessionId}/subagents/${agentId}/context`));
+  return apiCache.get(key, () => fetchJSON<ContextResponse>(`/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agentId)}/context`));
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
   try {
-    const res = await fetch(`${BASE}/sessions/${sessionId}`, { method: "DELETE", signal: controller.signal });
+    const res = await fetch(`${BASE}/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE", signal: controller.signal });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({}));
       throw new Error(detail.detail || `Delete failed: ${res.status}`);

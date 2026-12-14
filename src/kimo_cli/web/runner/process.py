@@ -63,6 +63,7 @@ from kimo_cli.wire.serde import deserialize_wire_message
 from kimo_cli.wire.types import (
     ApprovalRequest,
     ApprovalResponse,
+    BackgroundTaskSummary,
     QuestionRequest,
     StatusUpdate,
     StepBegin,
@@ -185,6 +186,21 @@ class _WebSocketChannel:
         if self._task is None and not self.dead:
             self._task = asyncio.create_task(self._write_loop())
 
+    def clear_replay_backlog(self) -> None:
+        """Drop everything queued while still in replay mode.
+
+        Called when a ``prepare_replay`` ack arrives: the worker flushed its
+        merge buffer and the recorder synced before acking, so every worker
+        message queued up to this point is already in wire.jsonl and about
+        to be replayed — delivering the queue too would show those (think/
+        text chunks) twice. Live channels are untouched: their queue content
+        is in nobody's replay.
+        """
+        if self._task is not None:
+            return
+        self._queue.clear()
+        self._queued_bytes = 0
+
     async def _write_loop(self) -> None:
         try:
             while True:
@@ -282,10 +298,17 @@ class SessionProcess:
         """Initialize a session process."""
         self.session_id = session_id
         self._in_flight_prompt_ids: set[str] = set()
+        #: In-flight ``prepare_replay`` requests: JSON-RPC id -> future that
+        #: resolves True (worker flushed + recorder synced) or False.
+        self._prepare_replay_waiters: dict[str, asyncio.Future[bool]] = {}
         # Mirrors the worker's last StatusUpdate(waiting_on_background=...).
         # Web API uses this to let a prompt replace a turn parked in a
         # blocking background wait, and replay sends it to reconnecting tabs.
         self._waiting_on_background = False
+        #: Mirrors the worker's last StatusUpdate(background_tasks=...): the
+        #: session's running background tasks, so a reconnecting client can
+        #: redraw the indicator without waiting for the next transition.
+        self._background_tasks: list[BackgroundTaskSummary] = []
         #: Approvals and questions sent to the client and not yet answered:
         #: JSON-RPC request id -> the request's own id, which is what an
         #: ``ApprovalRequestResolved`` event names.
@@ -509,6 +532,41 @@ class SessionProcess:
             json.dumps({"jsonrpc": "2.0", "method": "cancel", "id": uuid4().hex})
         )
 
+    async def prepare_replay(self, *, timeout: float = 5.0) -> bool:
+        """Ask the worker to flush its in-memory wire merge buffer to disk.
+
+        Called before replaying wire.jsonl to a freshly attached client.
+        In-progress streamed segments (thinking, text) live only in the
+        worker's merge buffer until their segment ends; the flush +
+        recorder-sync ack makes the replay complete up to this moment.
+
+        Deliberately bypasses ``send_message`` (which would start a stopped
+        worker — there is nothing in memory to flush then). Returns False
+        when no worker is live or no ack arrived in time; the caller
+        replays either way, just with what is on disk.
+        """
+        process = self._process
+        if process is None or process.stdin is None or process.returncode is not None:
+            return False
+        req_id = uuid4().hex
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._prepare_replay_waiters[req_id] = fut
+        try:
+            request = json.dumps({"jsonrpc": "2.0", "method": "prepare_replay", "id": req_id})
+            process.stdin.write((request + "\n").encode())
+            await process.stdin.drain()
+            return await asyncio.wait_for(fut, timeout)
+        except Exception:
+            return False
+        finally:
+            self._prepare_replay_waiters.pop(req_id, None)
+
+    def _settle_prepare_replay_waiters(self, result: bool) -> None:
+        """Resolve every outstanding prepare_replay waiter (worker died)."""
+        for fut in self._prepare_replay_waiters.values():
+            if not fut.done():
+                fut.set_result(result)
+
     def _arm_cancel_watchdog(self, prompt_ids: set[str]) -> None:
         """After a stop click, guarantee the session stops being busy.
 
@@ -591,7 +649,9 @@ class SessionProcess:
 
         self._lifecycle_generation += 1
         self._in_flight_prompt_ids.clear()
+        self._settle_prepare_replay_waiters(False)
         self._waiting_on_background = False
+        self._background_tasks = []
         self._expecting_exit = False
         self._worker_id = str(uuid4())
 
@@ -680,7 +740,9 @@ class SessionProcess:
             self._read_task = None
 
         self._in_flight_prompt_ids.clear()
+        self._settle_prepare_replay_waiters(False)
         self._waiting_on_background = False
+        self._background_tasks = []
         self._worker_id = None
         self._expecting_exit = False
         if emit_status:
@@ -906,24 +968,26 @@ class SessionProcess:
                         # is_busy is already False when the frontend reacts
                         # to the error and sends a new prompt.
                         self._in_flight_prompt_ids.clear()
+                        self._settle_prepare_replay_waiters(False)
                         self._waiting_on_background = False
+                        self._background_tasks = []
                         await self._broadcast(
                             JSONRPCErrorResponse(
                                 id=str(uuid4()),
                                 error=JSONRPCErrorObject(
                                     code=exit_code,
-                                    message=stderr.decode("utf-8"),
+                                    message=stderr.decode("utf-8", errors="replace"),
                                 ),
                             ).model_dump_json()
                         )
                         logger.warning(
                             f"Process exited with {self._process.returncode}: "
-                            f"{stderr.decode('utf-8')}"
+                            f"{stderr.decode('utf-8', errors='replace')}"
                         )
                         await self._emit_status(
                             "error",
                             reason="process_exit",
-                            detail=stderr.decode("utf-8"),
+                            detail=stderr.decode("utf-8", errors="replace"),
                         )
                         self._schedule_auto_restart()
                         break
@@ -972,7 +1036,9 @@ class SessionProcess:
         except Exception as e:
             logger.warning(f"Unexpected error in read loop: {e.__class__.__name__} {e}")
             self._in_flight_prompt_ids.clear()
+            self._settle_prepare_replay_waiters(False)
             self._waiting_on_background = False
+            self._background_tasks = []
             await self._emit_status("error", reason="read_loop_error", detail=str(e))
             # The read loop was the only consumer of the worker's stdout.
             # Leaving the subprocess running would strand it: alive but
@@ -1011,12 +1077,21 @@ class SessionProcess:
         self._track_retrying(message)
         match message:
             case JSONRPCEventMessage() as event:
-                if (
-                    isinstance(event.params, StatusUpdate)
-                    and event.params.waiting_on_background is not None
-                ):
-                    self._waiting_on_background = event.params.waiting_on_background
+                if isinstance(event.params, StatusUpdate):
+                    if event.params.waiting_on_background is not None:
+                        self._waiting_on_background = event.params.waiting_on_background
+                    if event.params.background_tasks is not None:
+                        self._background_tasks = event.params.background_tasks
             case JSONRPCSuccessResponse():
+                if (waiter := self._prepare_replay_waiters.get(message.id)) is not None:
+                    # The worker flushed its merge buffer and the recorder
+                    # synced before this ack: everything queued for a still-
+                    # replaying channel is in wire.jsonl now and would be
+                    # delivered twice (replay + live backlog). Drop it.
+                    for channel in self._channels.values():
+                        channel.clear_replay_backlog()
+                    if not waiter.done():
+                        waiter.set_result(True)
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
                 # Emit idle whenever the in-flight set drained and the last
@@ -1032,6 +1107,10 @@ class SessionProcess:
                     await self._emit_status("idle", reason="prompt_complete")
                     self._settle_deferred_restart()
             case JSONRPCErrorResponse():
+                if (
+                    waiter := self._prepare_replay_waiters.get(message.id)
+                ) is not None and not waiter.done():
+                    waiter.set_result(False)
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
                 if not self.is_busy and self._status.state == "busy":
@@ -1336,16 +1415,20 @@ class SessionProcess:
         if channel is None:
             return
         channel.start_writing(self._on_channel_dead)
-        # Re-emit the live waiting snapshot only when a blocking background
-        # wait is actually in progress: that is the one state a (re)connecting
-        # socket could not otherwise learn before it may send a prompt. When
-        # idle the next status broadcast already carries the false value.
-        if self._waiting_on_background:
+        # Re-emit the live snapshots a (re)connecting socket could not
+        # otherwise learn from the wire-file replay (the followup loop emits
+        # them straight to stdout): the blocking-wait flag, without which the
+        # client would sit on the busy path while the turn is only parked,
+        # and the running-task list its indicator renders from.
+        if self._waiting_on_background or self._background_tasks:
             await self._send_to(
                 ws,
                 JSONRPCEventMessage(
                     method="event",
-                    params=StatusUpdate(waiting_on_background=self._waiting_on_background),
+                    params=StatusUpdate(
+                        waiting_on_background=self._waiting_on_background,
+                        background_tasks=self._background_tasks,
+                    ),
                 ).model_dump_json(),
             )
 

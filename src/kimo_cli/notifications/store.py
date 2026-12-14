@@ -7,8 +7,6 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 
-from pydantic import ValidationError
-
 from kimo_cli.utils.io import atomic_json_write
 from kimo_cli.utils.logging import logger
 
@@ -125,7 +123,7 @@ class NotificationStore:
             return NotificationDelivery()
         try:
             return NotificationDelivery.model_validate_json(path.read_text(encoding="utf-8"))
-        except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             logger.warning(
                 "Failed to read notification delivery {path}; using defaults: {error}",
                 path=path,
@@ -147,7 +145,7 @@ class NotificationStore:
         for notification_id in self.list_notification_ids():
             try:
                 views.append(self.merged_view(notification_id))
-            except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
+            except (OSError, ValueError) as exc:
                 logger.warning(
                     "Skipping invalid notification {notification_id} from {path}: {error}",
                     notification_id=notification_id,
@@ -166,7 +164,7 @@ class NotificationStore:
         for notification_id in self.list_notification_ids():
             try:
                 delivery = self.read_delivery(notification_id)
-            except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
+            except (OSError, ValueError) as exc:
                 logger.warning(
                     "Skipping invalid delivery {notification_id} from {path}: {error}",
                     notification_id=notification_id,

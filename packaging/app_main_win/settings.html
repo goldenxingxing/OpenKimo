@@ -561,7 +561,7 @@
       // it. The port cannot be: the socket is already bound. Restarting ends
       // any session that is currently working, so it is offered, never taken.
       let restart = false;
-      if ((updates.KIMO_WEB_PORT || "") !== (initialPort || "")) {
+      if ((Number(updates.KIMO_WEB_PORT) || 0) !== (Number((initialPort || "").trim()) || 0)) {
         restart = window.confirm(
           "Restart the server to use the new port?\n\n" +
           "Everything else you changed is already in effect. The port (" +
@@ -604,7 +604,16 @@
 
     $("save").addEventListener("click", () => save());
     $("cancel").addEventListener("click", () => window.pywebview.api.cancel());
-    window.addEventListener("pywebviewready", load);
+    // pywebviewready can fire before this listener attaches, so check whether
+    // the API is already there. Keep Save disabled until load() has finished:
+    // a click on an empty form writes LLM_PROVIDERS='' over existing settings.
+    $("save").disabled = true;
+    const boot = async () => {
+      await load();
+      $("save").disabled = false;
+    };
+    if (window.pywebview && window.pywebview.api) boot();
+    else window.addEventListener("pywebviewready", boot);
   </script>
 </body>
 </html>

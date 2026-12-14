@@ -106,7 +106,7 @@ def _parse_usage_payload(
         summary = _to_usage_row(usage_map, default_label="Weekly limit")
 
     raw_limits_obj = payload.get("limits")
-    if isinstance(raw_limits_obj, Sequence):
+    if isinstance(raw_limits_obj, Sequence) and not isinstance(raw_limits_obj, (str, bytes)):
         limits_seq: Sequence[Any] = cast(Sequence[Any], raw_limits_obj)
         for idx, item in enumerate(limits_seq):
             if not isinstance(item, Mapping):
@@ -161,7 +161,9 @@ def _limit_label(
     # Convert duration to readable format (e.g., 300 minutes -> "5h quota")
     # Check window first, then item, then detail
     duration = _to_int(window.get("duration") or item.get("duration") or detail.get("duration"))
-    time_unit = window.get("timeUnit") or item.get("timeUnit") or detail.get("timeUnit") or ""
+    time_unit = str(
+        window.get("timeUnit") or item.get("timeUnit") or detail.get("timeUnit") or ""
+    ).upper()
     if duration:
         if "MINUTE" in time_unit:
             if duration >= 60 and duration % 60 == 0:

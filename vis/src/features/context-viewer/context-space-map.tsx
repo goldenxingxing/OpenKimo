@@ -47,7 +47,7 @@ function classifyMessage(msg: ContextMessage): { category: string; tokens: numbe
     for (const p of parts) {
       if (p.text) tokens += p.text.length / 4;
     }
-    if (tokens === 0) tokens = JSON.stringify(msg.content).length / 4;
+    if (tokens === 0) tokens = JSON.stringify(msg.content ?? "").length / 4;
     results.push({ category: "system", tokens });
     return results;
   }
@@ -58,7 +58,7 @@ function classifyMessage(msg: ContextMessage): { category: string; tokens: numbe
     for (const p of parts) {
       if (p.text) tokens += p.text.length / 4;
     }
-    if (tokens === 0) tokens = JSON.stringify(msg.content).length / 4;
+    if (tokens === 0) tokens = JSON.stringify(msg.content ?? "").length / 4;
     results.push({ category: "user", tokens });
     return results;
   }
@@ -118,7 +118,7 @@ function getPreview(msg: ContextMessage, category?: string): string {
     return `tool_call: ${msg.tool_calls[0].function.name}(${msg.tool_calls[0].function.arguments.slice(0, 50)})`;
   }
   if (msg.role === "tool") {
-    return JSON.stringify(msg.content).slice(0, 80);
+    return JSON.stringify(msg.content ?? "").slice(0, 80);
   }
   return JSON.stringify(msg).slice(0, 80);
 }

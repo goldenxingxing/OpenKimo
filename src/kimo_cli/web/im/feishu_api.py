@@ -77,9 +77,19 @@ class FeishuAPI:
     async def reply_text(self, message_id: str, text: str) -> None:
         """回复指定消息（文本）。超长自动截断（飞书单条上限约 150KB）。"""
         token = await self.tenant_token()
+        # Feishu's limit is in bytes (~150 KB), not characters.
+        text_bytes = text.encode("utf-8")[:140_000]
+        while text_bytes:
+            try:
+                clipped = text_bytes.decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                text_bytes = text_bytes[:-1]
+        else:
+            clipped = ""
         payload = {
             "msg_type": "text",
-            "content": json.dumps({"text": text[:140000]}, ensure_ascii=False),
+            "content": json.dumps({"text": clipped}, ensure_ascii=False),
         }
         async with (
             aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as sess,

@@ -114,6 +114,7 @@ export function SessionPicker({ value, onChange }: SessionPickerProps) {
             )}
             {filtered.map((session) => (
               <button
+                type="button"
                 key={session.session_id}
                 onClick={() => handleSelect(session.session_id)}
                 className={`w-full px-3 py-2 text-left text-sm hover:bg-accent transition-colors ${

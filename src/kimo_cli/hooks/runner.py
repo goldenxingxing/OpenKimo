@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import signal
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -47,6 +49,9 @@ async def run_hook(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
+            # Own process group on POSIX so timeout cleanup also kills
+            # grandchildren spawned by `sh -c '... &'`.
+            start_new_session=(os.name == "posix"),
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -62,7 +67,10 @@ async def run_hook(
             # pipes. ``communicate`` on the success path has already reaped it.
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+                    if os.name == "posix":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
                 with contextlib.suppress(asyncio.CancelledError):
                     await proc.wait()
     except Exception as e:

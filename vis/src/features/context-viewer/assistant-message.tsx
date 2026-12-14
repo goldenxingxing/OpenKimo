@@ -120,7 +120,7 @@ function ToolCallBlock({ toolCall }: { toolCall: ToolCallItem }) {
 }
 
 function MediaBlock({ part, i }: { part: ContentPart; i: number }) {
-  if (part.type === "image_url" && part.image_url) {
+  if (part.type === "image_url" && part.image_url?.url) {
     return (
       <div key={i} className="my-2">
         <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">
@@ -136,7 +136,7 @@ function MediaBlock({ part, i }: { part: ContentPart; i: number }) {
       </div>
     );
   }
-  if (part.type === "audio_url" && part.audio_url) {
+  if (part.type === "audio_url" && part.audio_url?.url) {
     return (
       <div key={i} className="my-2">
         <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">

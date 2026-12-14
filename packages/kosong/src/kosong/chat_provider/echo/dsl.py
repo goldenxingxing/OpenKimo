@@ -40,6 +40,10 @@ def parse_echo_script(
             raise ChatProviderError(f"Invalid echo DSL at line {lineno}: {raw_line!r}")
 
         kind = key.strip().lower()
+        # Echo DSL syntax: `kind: value` consumes exactly ONE separator space
+        # after the colon. Any additional leading spaces belong to the value
+        # (e.g. `text:  world!` -> `" world!"`), so test scripts can assert
+        # intentional leading whitespace. Trailing/usage fields strip fully.
         payload = payload[1:] if payload.startswith(" ") else payload
         if kind == "error":
             _raise_simulated_error(payload.strip(), lineno, raw_line)
@@ -86,6 +90,10 @@ def _parse_usage(payload: str) -> TokenUsage:
 
     def _int_value(key: str) -> int:
         value = mapping.get(key, 0)
+        if isinstance(value, (bool, float)) or (
+            isinstance(value, str) and not value.strip().lstrip("-").isdigit()
+        ):
+            raise ChatProviderError(f"Usage field '{key}' must be an integer, got {value!r}")
         try:
             return int(value)
         except (TypeError, ValueError):
@@ -140,6 +148,12 @@ def _parse_tool_call(payload: str, lineno: int, raw_line: str) -> ToolCall:
     if arguments is not None and not isinstance(arguments, str):
         raise ChatProviderError(
             f"tool_call.arguments must be a string at line {lineno}, got {type(arguments).__name__}"
+        )
+
+    if extras is not None and not isinstance(extras, dict):
+        raise ChatProviderError(
+            f"tool_call.extras must be an object or null at line {lineno}, "
+            f"got {type(extras).__name__}"
         )
 
     return ToolCall(

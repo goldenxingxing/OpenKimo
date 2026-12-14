@@ -57,8 +57,9 @@ export function getAuthHeader(): Record<string, string> {
   let token = getAuthToken();
   // Fallback: try reading from URL if localStorage is empty
   if (!token) {
-    const url = new URL(window.location.href);
-    token = url.searchParams.get(AUTH_TOKEN_PARAM);
+    // Read AND strip from the URL so the token does not linger in browser
+    // history / Referer headers.
+    token = consumeAuthTokenFromUrl();
   }
   if (!token) {
     return {};

@@ -30,10 +30,11 @@ src/kimi_cli/deps/tmp
 src/kimi_cli/_build_info.py
 
 # Web build artifacts
-src/kimi_cli/web/static/assets/
+src/kimo_cli/web/static/
+packaging/venvstacks.resolved.toml
 
 # Vis build artifacts
-src/kimi_cli/vis/static/
+src/kimo_cli/vis/static/
 
 # Generated reports
 tests_ai/report.json
@@ -52,7 +53,8 @@ result-*
 target/
 
 node_modules/
-static/
+/static/
+/jobs/
 .memo/
 .entire
 .claude

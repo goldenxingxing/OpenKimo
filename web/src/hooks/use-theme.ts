@@ -31,9 +31,13 @@ function getInitialTheme(): ThemeState {
     return { theme: "light", hasUserPreference: false };
   }
 
-  const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (stored === "light" || stored === "dark") {
-    return { theme: stored, hasUserPreference: true };
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark") {
+      return { theme: stored, hasUserPreference: true };
+    }
+  } catch {
+    // Storage can be blocked in private browsing / sandboxed iframes.
   }
 
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;

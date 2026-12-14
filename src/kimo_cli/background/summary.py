@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import time
+
+from kimo_cli.utils.datetime import format_elapsed
+
 from .manager import BackgroundTaskManager
 from .models import TaskView, is_terminal_status
 
@@ -30,11 +34,34 @@ def format_task(view: TaskView, *, include_command: bool = False) -> str:
             lines.append(f"subagent_type: {subagent_type}")
     if include_command and view.spec.command:
         lines.append(f"command: {view.spec.command}")
+    lines.extend(format_progress_lines(view))
     if view.runtime.exit_code is not None:
         lines.append(f"exit_code: {view.runtime.exit_code}")
     if view.runtime.failure_reason:
         lines.append(f"reason: {view.runtime.failure_reason}")
     return "\n".join(lines)
+
+
+def format_progress_lines(view: TaskView) -> list[str]:
+    """Render elapsed/expected/last-progress/stalled lines for active tasks."""
+    now = time.time()
+    lines: list[str] = []
+    start = view.runtime.started_at or view.spec.created_at
+    if not is_terminal_status(view.runtime.status) and start:
+        lines.append(f"elapsed: {format_elapsed(max(0.0, now - start))}")
+    if view.spec.expected_duration_s is not None:
+        lines.append(f"expected_duration: {format_elapsed(view.spec.expected_duration_s)}")
+    if not is_terminal_status(view.runtime.status) and view.runtime.last_progress_at:
+        idle_s = max(0.0, now - view.runtime.last_progress_at)
+        lines.append(f"last_progress: {format_elapsed(idle_s)} ago")
+    if not is_terminal_status(view.runtime.status) and view.runtime.stalled_at:
+        diag = view.runtime.stall_diagnostics or {}
+        idle = diag.get("idle_s", "?")
+        lines.append(
+            f"stalled: no progress for {idle}s — verify output; if legitimately "
+            "slow/waiting call TaskOutput(reset_watchdog=true), else TaskStop"
+        )
+    return lines
 
 
 def format_task_list(

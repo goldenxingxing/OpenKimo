@@ -11,6 +11,7 @@ import type { ChatStatus } from "ai";
 import { useTranslation } from "react-i18next";
 import type { PromptInputMessage } from "@ai-elements";
 import type { ApprovalResponseDecision, TokenUsage } from "@/hooks/wireTypes";
+import type { BackgroundTaskSummary } from "@/hooks/wireTypes";
 import type { LiveMessage } from "@/hooks/types";
 import type { SessionFileEntry } from "@/hooks/useSessions";
 import type { SlashCommandDef } from "@/hooks/useSessionStream";
@@ -110,6 +111,10 @@ type ChatWorkspaceProps = {
   /** The last reply error of this session, shown inside it until dismissed */
   sessionError?: string;
   onDismissSessionError?: () => void;
+  /** Background tasks (subagents/shell) still running in this session */
+  backgroundTasks?: BackgroundTaskSummary[];
+  /** True while the turn is parked waiting on background task(s) */
+  waitingOnBackground?: boolean;
 };
 
 type ToolApproval = NonNullable<LiveMessage["toolCall"]>["approval"];
@@ -151,6 +156,8 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
   errorMessage,
   sessionError,
   onDismissSessionError,
+  backgroundTasks = [],
+  waitingOnBackground = false,
 }: ChatWorkspaceProps): ReactElement {
   const { t } = useTranslation(["chat"]);
   const [blocksExpanded, setBlocksExpanded] = useState(false);
@@ -177,6 +184,7 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
       isAwaitingFirstResponse,
       isReplayingHistory,
       isUploadingFiles,
+      waitingOnBackground,
       messages,
       errorMessage,
       t,
@@ -194,7 +202,7 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
 
     prevActivityRef.current = newStatus;
     return newStatus;
-  }, [status, isAwaitingFirstResponse, isReplayingHistory, isUploadingFiles, messages, errorMessage, t]);
+  }, [status, isAwaitingFirstResponse, isReplayingHistory, isUploadingFiles, waitingOnBackground, messages, errorMessage, t]);
 
   const maxTokens = maxContextSize ?? 1000000;
   const usedTokens = Math.round(contextUsage * maxTokens);
@@ -403,6 +411,8 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
                       usedTokens={usedTokens}
                       maxTokens={maxTokens}
                       tokenUsage={tokenUsage}
+                      backgroundTasks={backgroundTasks}
+                      waitingOnBackground={waitingOnBackground}
                     />
                   </div>
                 )}

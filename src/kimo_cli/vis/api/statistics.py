@@ -108,38 +108,43 @@ def get_statistics() -> dict[str, Any]:
                     last_ts = ts
 
                     # Collect (type, payload) pairs, unwrapping SubagentEvent recursively
-                    events_to_process: list[tuple[str, dict[str, Any]]] = []
-                    collect_events(msg_type, payload, events_to_process)
+                    try:
+                        events_to_process: list[tuple[str, dict[str, Any]]] = []
+                        collect_events(msg_type, payload, events_to_process)
 
-                    for ev_type, ev_payload in events_to_process:
-                        if ev_type == "TurnBegin":
-                            session_turns += 1
-                        elif ev_type == "ToolCall":
-                            fn: dict[str, Any] | None = ev_payload.get("function")
-                            tool_id: str = ev_payload.get("id", "")
-                            if isinstance(fn, dict):
-                                name: str = fn.get("name", "unknown")
-                                tool_stats[name]["count"] += 1
-                                if tool_id:
-                                    pending_tools[tool_id] = name
-                        elif ev_type == "ToolResult":
-                            tool_call_id: str = ev_payload.get("tool_call_id", "")
-                            rv: dict[str, Any] | None = ev_payload.get("return_value")
-                            if isinstance(rv, dict) and rv.get("is_error"):
-                                tool_name = pending_tools.get(tool_call_id)
-                                if tool_name:
-                                    tool_stats[tool_name]["error_count"] += 1
-                            pending_tools.pop(tool_call_id, None)
-                        elif ev_type == "StatusUpdate":
-                            tu: dict[str, Any] | None = ev_payload.get("token_usage")
-                            if isinstance(tu, dict):
-                                session_input_tokens += (
-                                    int(tu.get("input_other", 0))
-                                    + int(tu.get("input_cache_read", 0))
-                                    + int(tu.get("input_cache_creation", 0))
-                                )
-                                session_output_tokens += int(tu.get("output", 0))
-        except Exception:
+                        for ev_type, ev_payload in events_to_process:
+                            if ev_type == "TurnBegin":
+                                session_turns += 1
+                            elif ev_type == "ToolCall":
+                                fn: dict[str, Any] | None = ev_payload.get("function")
+                                tool_id: str = ev_payload.get("id", "")
+                                if isinstance(fn, dict):
+                                    name: str = fn.get("name", "unknown")
+                                    tool_stats[name]["count"] += 1
+                                    if tool_id:
+                                        pending_tools[tool_id] = name
+                            elif ev_type == "ToolResult":
+                                tool_call_id: str = ev_payload.get("tool_call_id", "")
+                                rv: dict[str, Any] | None = ev_payload.get("return_value")
+                                if isinstance(rv, dict) and rv.get("is_error"):
+                                    tool_name = pending_tools.get(tool_call_id)
+                                    if tool_name:
+                                        tool_stats[tool_name]["error_count"] += 1
+                                pending_tools.pop(tool_call_id, None)
+                            elif ev_type == "StatusUpdate":
+                                tu: dict[str, Any] | None = ev_payload.get("token_usage")
+                                if isinstance(tu, dict):
+                                    session_input_tokens += (
+                                        int(tu.get("input_other", 0))
+                                        + int(tu.get("input_cache_read", 0))
+                                        + int(tu.get("input_cache_creation", 0))
+                                    )
+                                    session_output_tokens += int(tu.get("output", 0))
+                    except Exception:
+                        # Skip only the malformed line, not the whole session.
+                        logger.debug("Skipped malformed event in {path}", path=wire_path)
+                        continue
+        except (OSError, UnicodeDecodeError):
             # A session that cannot be read is dropped from every aggregate
             # below. Counting it here as a session with zero turns (while its
             # turns and tokens are missing) skews the per-session averages and

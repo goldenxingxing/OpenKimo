@@ -117,9 +117,13 @@ static void append_env(const char *name, const char *entry) {
     }
     size_t need = strlen(cur) + 1 + strlen(entry) + 1;
     char *combined = malloc(need);
-    if (!combined) return;
+    if (!combined) {
+        fprintf(stderr, "warning: failed to update %s (out of memory)\n", name);
+        return;
+    }
     snprintf(combined, need, "%s:%s", cur, entry);
-    setenv(name, combined, 1);
+    if (setenv(name, combined, 1) != 0)
+        fprintf(stderr, "warning: setenv(%s) failed\n", name);
     free(combined);
 }
 

@@ -28,13 +28,13 @@ ROUNDS = int(os.environ.get("REJUDGE_ROUNDS", "5"))
 async def one_round(model: Model, client: httpx.AsyncClient, rows) -> float:
     async def mark(row) -> float:
         given = (row.get("graph_answer") or row.get("notes") or "").strip()
-        if not given:
+        if not given or given.upper().startswith("UNKNOWN"):
             return 0.0
         verdict = await model.ask(
             client,
             _JUDGE_PROMPT.format(question=row["question"], gold=row["gold"], given=given),
         )
-        return 1.0 if re.match(r"\s*CORRECT", verdict or "", re.I) else 0.0
+        return 1.0 if re.match(r"\s*CORRECT\b", verdict or "", re.I) else 0.0
 
     marks = await asyncio.gather(*(mark(r) for r in rows))
     return statistics.mean(marks) * 100 if marks else 0.0

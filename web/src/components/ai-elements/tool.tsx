@@ -18,6 +18,7 @@ import {
   BrainIcon,
   CheckIcon,
   ChevronRightIcon,
+  CornerDownRightIcon,
   FileIcon,
   FilePenIcon,
   FolderSearchIcon,
@@ -63,7 +64,8 @@ export type ToolState =
   | "question-requested"
   | "question-responded"
   | "output-denied"
-  | "output-interrupted";
+  | "output-interrupted"
+  | "output-yielded";
 
 const getStatusIcon = (status: ToolState): ReactNode => {
   switch (status) {
@@ -79,6 +81,8 @@ const getStatusIcon = (status: ToolState): ReactNode => {
       return <CheckIcon className="size-3 text-success" />;
     case "output-error":
       return <XIcon className="size-3 text-destructive" />;
+    case "output-yielded":
+      return <CornerDownRightIcon className="size-3 text-muted-foreground" />;
     case "output-denied":
     case "output-interrupted":
       return <MinusIcon className="size-3 text-warning" />;
@@ -638,7 +642,7 @@ export const ToolOutput = ({
   if (hasOutput) {
     let Output = <div className="text-sm">{output as ReactNode}</div>;
 
-    if (typeof output === "object" && !isValidElement(output)) {
+    if (typeof output === "object" && output !== null && !isValidElement(output)) {
       Output = (
         <CodeBlock code={JSON.stringify(output, null, 2)} language="json" />
       );

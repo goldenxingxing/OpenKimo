@@ -153,6 +153,7 @@ def _apply_setup_result(result: _SetupResult) -> None:
         config.models[managed_model_key(result.platform.id, model_info.id)] = LLMModel(
             provider=provider_key,
             model=model_info.id,
+            display_name=model_info.display_name,
             max_context_size=model_info.context_length,
             capabilities=capabilities,
         )

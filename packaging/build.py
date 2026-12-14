@@ -507,6 +507,11 @@ def _create_resolved_toml(cfg: BuildConfig, wheels_dir: Path) -> Path:
         'requirements = [\n    # kimo-cli wheel + workspace member wheels are appended here at build\n    # time by _create_resolved_toml(). The rest is pulled in transitively.\n]',
         f"requirements = [{block}\n]",
     )
+    if out == src:
+        raise RuntimeError(
+            "venvstacks.toml requirements placeholder was reformatted; "
+            "update _create_resolved_toml's anchor"
+        )
     # Place the resolved spec next to the original so relative paths in
     # the TOML (e.g. launch_module = "app_main") still resolve correctly.
     resolved = ROOT / "venvstacks.resolved.toml"
@@ -732,7 +737,15 @@ def _rtf_escape(text: str) -> str:
         elif ch == "}":
             out.append(r"\}")
         elif ord(ch) > 127:
-            out.append(f"\\u{ord(ch)}?")
+            code = ord(ch)
+            if code <= 0xFFFF:
+                # RTF \uN is a signed 16-bit integer.
+                out.append(f"\\u{code if code < 0x8000 else code - 0x10000}?")
+            else:
+                # Astral code points are emitted as UTF-16 surrogate pairs.
+                code -= 0x10000
+                hi, lo = 0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)
+                out.append(f"\\u{hi - 0x10000}?\\u{lo - 0x10000}?")
         else:
             out.append(ch)
     return "".join(out)
@@ -1163,7 +1176,7 @@ def create_app_bundle(cfg: BuildConfig, export_dir: Path) -> Path:
     static_src = KIMO_CLI / "web" / "dist"           # fresh Vite build output
     static_alt = KIMO_CLI / "src" / "kimo_cli" / "web" / "static"  # committed pre-built fallback
     static_dest = resources / "kimo_cli" / "web" / "static"
-    if static_src.exists() and any(static_src.iterdir()):
+    if not cfg.skip_frontend and static_src.exists() and any(static_src.iterdir()):
         # Fresh Vite build — replace whatever copy_kimo_cli_source brought over.
         if static_dest.exists():
             shutil.rmtree(static_dest)
@@ -1206,13 +1219,20 @@ def _macho_min_os(path: Path) -> str | None:
         ).stdout
     except (subprocess.CalledProcessError, OSError):
         return None
+    versions: list[str] = []
     for line in out.splitlines():
         fields = line.split()
-        # LC_BUILD_VERSION carries "minos X.Y"; older LC_VERSION_MIN_MACOSX
-        # carries "version X.Y".
-        if len(fields) == 2 and fields[0] in ("minos", "version"):
-            return fields[1]
-    return None
+        # Universal (fat) binaries print one load-command block per slice;
+        # the bundle's floor must be the MAX across all slices.
+        # LC_BUILD_VERSION carries "minos X.Y" (the deployment floor) and
+        # "version Z.W" (the SDK). Only minos is the deployment target; the
+        # version field is the SDK and must NOT be treated as a minos — an
+        # SDK like 1267.0 would otherwise win the max and fail every build.
+        # Older LC_VERSION_MIN_MACOSX carries "version X.Y", but modern
+        # binaries (and every one this bundle ships) use LC_BUILD_VERSION.
+        if len(fields) == 2 and fields[0] == "minos":
+            versions.append(fields[1])
+    return max(versions, key=_version_tuple) if versions else None
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

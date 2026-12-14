@@ -6,7 +6,8 @@ from pathlib import Path
 
 
 def _prog_name() -> str:
-    return Path(sys.argv[0]).name or "kimo"
+    name = Path(sys.argv[0]).name
+    return "kimo" if not name or name in ("__main__.py",) else name
 
 
 def main(argv: Sequence[str] | None = None) -> int | str | None:

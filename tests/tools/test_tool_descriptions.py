@@ -151,7 +151,7 @@ Execute a bash (`/bin/bash`) command. Use this tool to explore the filesystem, e
 **Output:**
 The stdout and stderr will be combined and returned as a string. The output may be truncated if it is too long. If the command failed, the exit code will be provided in a system tag.
 
-If `run_in_background=true`, the command will be started as a background task and this tool will return a task ID instead of waiting for command completion. When doing that, you must provide a short `description`. You will be automatically notified when the task completes. Use `TaskOutput` for a non-blocking status/output snapshot, and only set `block=true` when you explicitly want to wait for completion. Use `TaskStop` only if the task must be cancelled. For human users in the interactive shell, background tasks are managed through `/task` only; do not suggest `/task list`, `/task output`, `/task stop`, `/tasks`, or any other invented shell subcommands.
+If `run_in_background=true`, the command will be started as a background task and this tool will return a task ID instead of waiting for command completion. When doing that, you must provide a short `description`. Background tasks have no fixed runtime cap by default (`timeout` is display-only reference metadata; use `expected_duration` for an estimated duration shown in the UI). A no-progress watchdog warns after 60s with no CPU/IO/output/child activity and terminates after 120s without progress. You will be automatically notified when the task completes. Use `TaskOutput` for a non-blocking status/output snapshot, and only set `block=true` when you explicitly want to wait for completion. Use `TaskStop` only if the task must be cancelled. For human users in the interactive shell, background tasks are managed through `/task` only; do not suggest `/task list`, `/task output`, `/task stop`, `/tasks`, or any other invented shell subcommands.
 
 **Guidelines for safety and security:**
 - Each shell tool call will be executed in a fresh shell environment. The shell variables, current working directory changes, and the shell history is not preserved between calls.
@@ -199,6 +199,7 @@ Guidelines:
 - Prefer relying on automatic completion notifications. Use this tool only when you need task output before the automatic notification arrives.
 - By default this tool is non-blocking and returns a current status/output snapshot.
 - Use `block=true` only when you intentionally want to wait for completion or timeout.
+- If you receive a `task.stalled` notification and verify the task is legitimately slow/waiting (not hung), call `TaskOutput(task_id, reset_watchdog=true)` to grant a fresh no-progress window; otherwise stop it with `TaskStop`.
 - This tool returns structured task metadata, a fixed-size output preview, and an `output_path` for the full log.
 - When the preview is truncated, use `ReadFile` with the returned `output_path` to inspect the full log in pages.
 - This tool works with the generic background task system and should remain the primary read path for future task types, not just bash.

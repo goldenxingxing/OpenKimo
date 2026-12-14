@@ -339,6 +339,8 @@ def read_managed_skill_file(
         }
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Skill file not found") from exc
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

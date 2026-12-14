@@ -96,7 +96,7 @@ class OpenAIResponses:
 
     Similar to `OpenAILegacy`, but uses `client.responses` under the hood.
 
-    This provider always enables reasoning when generating responses.
+    This provider enables reasoning when `reasoning_effort` is set.
     If you want to use a non-reasoning model, please use `OpenAILegacy` instead.
 
     >>> chat_provider = OpenAIResponses(model="gpt-5-codex", api_key="sk-1234567890")
@@ -592,6 +592,13 @@ class OpenAIResponsesStreamedMessage:
                 elif chunk.type == "response.output_item.done":
                     item = chunk.item
                     if item.type == "function_call":
+                        # output_item.done carries the authoritative full
+                        # arguments; prefer them over the accumulated deltas,
+                        # which may be partial if function_call_arguments.done
+                        # has not arrived yet.
+                        entry = pending_fc.get(item.id)
+                        if entry is not None and item.arguments:
+                            entry[2][:] = [item.arguments]
                         fc = emit_fc(item.id)
                         if fc is not None:
                             yield fc

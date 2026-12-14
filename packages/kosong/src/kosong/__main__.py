@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shlex
 import textwrap
 from argparse import ArgumentParser
 from typing import Literal
@@ -25,8 +26,9 @@ class BashTool(CallableTool2[BashToolParams]):
     params: type[BashToolParams] = BashToolParams
 
     async def __call__(self, params: BashToolParams) -> ToolReturnValue:
-        proc = await asyncio.create_subprocess_shell(
-            params.command,
+        # Execute directly without a shell to avoid shell-operator injection.
+        proc = await asyncio.create_subprocess_exec(
+            *shlex.split(params.command),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -49,7 +51,10 @@ async def agent_loop(chat_provider: ChatProvider, toolset: Toolset):
     history: list[Message] = []
 
     while True:
-        user_input = input("You: ").strip()
+        try:
+            user_input = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
         if not user_input:
             continue
         if user_input.lower() in {"exit", "quit"}:

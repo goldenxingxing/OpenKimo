@@ -43,12 +43,18 @@ def _live_task_count(tasks_dir: Path, *, stale_after_s: float, now: float) -> in
     for view in views:
         if is_terminal_status(view.runtime.status):
             continue
-        last_progress_at = (
-            view.runtime.heartbeat_at
-            or view.runtime.started_at
-            or view.runtime.updated_at
-            or view.spec.created_at
-        )
+        # In-process agent tasks set heartbeat_at only once at start (their
+        # watchdog refreshes last_progress_at/updated_at instead), so an
+        # or-chain that prefers heartbeat_at drops a live agent task from the
+        # count after stale_after_s. Use the freshest available signal.
+        progress_signals = [
+            view.runtime.heartbeat_at,
+            view.runtime.updated_at,
+            view.runtime.last_progress_at,
+            view.runtime.started_at,
+            view.spec.created_at,
+        ]
+        last_progress_at = max(ts for ts in progress_signals if ts is not None)
         # A stale non-terminal task is a worker that died with the machine;
         # it must not read as "running" in the session list.
         if now - last_progress_at <= stale_after_s:

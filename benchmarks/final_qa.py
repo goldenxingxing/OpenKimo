@@ -148,7 +148,7 @@ async def main() -> None:
     # Cognee's two paths come from a file: it needs its own environment.
     cognee_path = Path(os.environ.get("BENCH_COGNEE", "/dev/null"))
     direct: dict[str, list[tuple[str, str, str]]] = {}
-    if cognee_path.exists():
+    if cognee_path.exists() and cognee_path.stat().st_size > 0:
         rows = json.loads(cognee_path.read_text(encoding="utf-8"))
         retrieved["Cognee (取回原文块)"] = [
             (r["question"], r["gold"], r.get("notes", "")) for r in rows

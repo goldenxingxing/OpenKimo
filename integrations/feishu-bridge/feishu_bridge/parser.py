@@ -12,6 +12,7 @@
 - 图片（小图）  -> image_url data URI（模型直接看图）
 - 图片（大图）/ 视频 / 音频 / 文件 -> 存到 data/media/，text 里给路径+操作建议
 """
+
 from __future__ import annotations
 
 import base64
@@ -51,9 +52,7 @@ class MessageParser:
         self.media_dir = data_dir / "media"
         self.media_dir.mkdir(parents=True, exist_ok=True)
 
-    async def parse(
-        self, message_id: str, msg_type: str, content_raw: str
-    ) -> list[dict[str, Any]]:
+    async def parse(self, message_id: str, msg_type: str, content_raw: str) -> list[dict[str, Any]]:
         try:
             content = json.loads(content_raw) if content_raw else {}
         except json.JSONDecodeError:
@@ -65,24 +64,32 @@ class MessageParser:
         if msg_type == "text":
             text_bits.append(str(content.get("text", "")))
         elif msg_type == "image":
-            await self._handle_image(message_id, str(content.get("image_key", "")), parts, text_bits)
+            await self._handle_image(
+                message_id, str(content.get("image_key", "")), parts, text_bits
+            )
         elif msg_type == "media":
             await self._handle_attachment(
-                message_id, str(content.get("file_key", "")),
+                message_id,
+                str(content.get("file_key", "")),
                 str(content.get("file_name", "")) or "video.mp4",
-                parts, text_bits,
+                parts,
+                text_bits,
             )
         elif msg_type == "file":
             await self._handle_attachment(
-                message_id, str(content.get("file_key", "")),
+                message_id,
+                str(content.get("file_key", "")),
                 str(content.get("file_name", "")) or "file.bin",
-                parts, text_bits,
+                parts,
+                text_bits,
             )
         elif msg_type == "audio":
             await self._handle_attachment(
-                message_id, str(content.get("file_key", "")),
+                message_id,
+                str(content.get("file_key", "")),
                 str(content.get("file_name", "")) or "audio.opus",
-                parts, text_bits,
+                parts,
+                text_bits,
             )
         elif msg_type == "post":
             self._parse_post_text(content, text_bits)
@@ -101,7 +108,8 @@ class MessageParser:
                     message_id,
                     str(f.get("file_key", "")),
                     str(f.get("file_name", "")) or "file.bin",
-                    parts, text_bits,
+                    parts,
+                    text_bits,
                 )
         else:
             text_bits.append(f"[不支持的消息类型: {msg_type}]")
@@ -143,8 +151,11 @@ class MessageParser:
 
     # ------------------------------------------------------------------ #
     async def _handle_image(
-        self, message_id: str, image_key: str,
-        parts: list[dict], text_bits: list[str],
+        self,
+        message_id: str,
+        image_key: str,
+        parts: list[dict],
+        text_bits: list[str],
     ) -> None:
         if not image_key:
             return
@@ -154,10 +165,12 @@ class MessageParser:
             return
         b64 = base64.b64encode(data).decode("ascii")
         if len(b64) <= _MAX_B64_INLINE:
-            parts.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:{_sniff_image_mime(b64)};base64,{b64}"},
-            })
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{_sniff_image_mime(b64)};base64,{b64}"},
+                }
+            )
         else:
             path = self._save(data, "image.jpg")
             text_bits.append(
@@ -165,8 +178,12 @@ class MessageParser:
             )
 
     async def _handle_attachment(
-        self, message_id: str, file_key: str, file_name: str,
-        parts: list[dict], text_bits: list[str],
+        self,
+        message_id: str,
+        file_key: str,
+        file_name: str,
+        parts: list[dict],
+        text_bits: list[str],
     ) -> None:
         if not file_key:
             return
@@ -183,16 +200,19 @@ class MessageParser:
                 "用 ReadMediaFile 逐帧查看并回答用户问题]"
             )
         elif suffix in _AUDIO_SUFFIXES:
-            text_bits.append(
-                f"[用户发送了一段语音，已保存到: {path}，请用工具转文字或分析后回答]"
-            )
+            text_bits.append(f"[用户发送了一段语音，已保存到: {path}，请用工具转文字或分析后回答]")
         else:
             text_bits.append(
                 f"[用户发送了附件文件 {file_name}，已保存到: {path}，请用工具读取内容后回答]"
             )
 
     def _save(self, data: bytes, name: str) -> str:
-        safe = "".join(c for c in name if c.isalnum() or c in ".-_")[:60] or "file"
+        suffix = Path(name).suffix[:12]
+        stem = Path(name).stem
+        safe_stem = (
+            "".join(c for c in stem if c.isalnum() or c in ".-_")[: 60 - len(suffix)] or "file"
+        )
+        safe = safe_stem + suffix
         path = self.media_dir / f"{uuid.uuid4().hex[:8]}_{safe}"
         path.write_bytes(data)
         return str(path)

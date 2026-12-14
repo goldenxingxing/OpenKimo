@@ -65,7 +65,7 @@ def test_agent_params_schema(agent_tool: AgentTool):
                         {"type": "null"},
                     ],
                     "default": None,
-                    "description": "Timeout in seconds for the agent task. Foreground: no default timeout (runs until completion), max 3600s (1hr). Background: default from config (15min), max 3600s (1hr). The agent is stopped if it exceeds this limit.",
+                    "description": "Timeout in seconds for the agent task. Foreground: no default timeout (runs until completion), max 3600s (1hr). Background: no default hard cap — a no-progress watchdog warns after 300s and terminates after 600s without subagent output/wire progress. Explicit timeout (max 3600s) acts as a hard cap.",
                 },
             },
             "required": ["description", "prompt"],
@@ -155,11 +155,20 @@ def test_shell_params_schema(shell_tool: Shell):
                     "type": "string",
                 },
                 "timeout": {
-                    "default": 60,
-                    "description": "The timeout in seconds for the command to execute. If the command takes longer than this, it will be killed. Foreground calls are rejected above 300s — for anything longer use run_in_background=true (up to 86400s). The default (60s) kills slow builds and tests unexpectedly often; set an explicit timeout that fits the command, or run it in the background.",
-                    "maximum": 86400,
-                    "minimum": 1,
-                    "type": "integer",
+                    "anyOf": [
+                        {"maximum": 86400, "minimum": 1, "type": "integer"},
+                        {"type": "null"},
+                    ],
+                    "default": None,
+                    "description": "The timeout in seconds for foreground execution (default 60s, rejected above 300s). For background tasks this is display-only reference metadata: background tasks default to unlimited runtime and are only terminated by the no-progress watchdog (60s without progress warns, 120s without progress terminates), never by a fixed runtime cap.",
+                },
+                "expected_duration": {
+                    "anyOf": [
+                        {"minimum": 1, "type": "integer"},
+                        {"type": "null"},
+                    ],
+                    "default": None,
+                    "description": "Estimated duration in seconds for UI progress display only. Never kills the command or affects the no-progress watchdog.",
                 },
                 "run_in_background": {
                     "default": False,
@@ -197,6 +206,11 @@ def test_task_output_params_schema(task_output_tool: TaskOutput):
                     "maximum": 3600,
                     "minimum": 0,
                     "type": "integer",
+                },
+                "reset_watchdog": {
+                    "default": False,
+                    "description": "Reset the no-progress watchdog for a running task (clears stalled state and gives a fresh full warn/kill window). Use after a task.stalled notification when you verified the task is legitimately slow/waiting rather than hung.",
+                    "type": "boolean",
                 },
             },
             "required": ["task_id"],

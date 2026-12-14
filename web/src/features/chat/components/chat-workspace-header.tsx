@@ -85,11 +85,16 @@ export function ChatWorkspaceHeader({
       return;
     }
 
-    await onRenameSession(selectedSessionId, trimmedTitle);
-    // End the edit either way: a rejected save (e.g. the session became busy
-    // between entering edit mode and saving) reverts to the original title
-    // instead of pinning the unsaved one.
-    handleCancelEdit();
+    try {
+      await onRenameSession(selectedSessionId, trimmedTitle);
+    } catch (error) {
+      console.error("Failed to rename session:", error);
+    } finally {
+      // End the edit either way: a rejected save (e.g. the session became
+      // busy between entering edit mode and saving) reverts to the original
+      // title instead of pinning the unsaved one.
+      handleCancelEdit();
+    }
   }, [selectedSessionId, editingTitle, onRenameSession, handleCancelEdit]);
 
   return (

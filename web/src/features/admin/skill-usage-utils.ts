@@ -120,7 +120,7 @@ export function bulkTargets(
   if (action === "enable") {
     return skills.filter((skill) => !(skill.enabled || skill.deleted));
   }
-  if (action === "disable") return skills.filter((skill) => skill.enabled);
+  if (action === "disable") return skills.filter((skill) => skill.enabled && !skill.deleted);
   return skills.filter((skill) => !skill.deleted);
 }
 

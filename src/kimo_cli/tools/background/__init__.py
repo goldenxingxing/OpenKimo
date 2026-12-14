@@ -5,7 +5,13 @@ from typing import override
 from kosong.tooling import CallableTool2, ToolError, ToolReturnValue
 from pydantic import BaseModel, Field
 
-from kimo_cli.background import TaskView, format_task, format_task_list, list_task_views
+from kimo_cli.background import (
+    TaskView,
+    format_progress_lines,
+    format_task,
+    format_task_list,
+    list_task_views,
+)
 from kimo_cli.soul.agent import Runtime
 from kimo_cli.soul.approval import Approval
 from kimo_cli.tools.display import BackgroundTaskDisplayBlock
@@ -68,6 +74,7 @@ def _format_task_output(
             f"terminal_reason: {terminal_reason}",
         ]
     )
+    lines.extend(format_progress_lines(view))
     if view.runtime.exit_code is not None:
         lines.append(f"exit_code: {view.runtime.exit_code}")
     if view.runtime.failure_reason:
@@ -119,6 +126,15 @@ class TaskOutputParams(BaseModel):
         ge=0,
         le=3600,
         description="Maximum number of seconds to wait when block=true.",
+    )
+    reset_watchdog: bool = Field(
+        default=False,
+        description=(
+            "Reset the no-progress watchdog for a running task (clears stalled "
+            "state and gives a fresh full warn/kill window). Use after a "
+            "task.stalled notification when you verified the task is "
+            "legitimately slow/waiting rather than hung."
+        ),
     )
 
 
@@ -219,6 +235,11 @@ class TaskOutput(CallableTool2[TaskOutputParams]):
         if view is None:
             return ToolError(message=f"Task not found: {params.task_id}", brief="Task not found")
 
+        watchdog_reset = False
+        if params.reset_watchdog:
+            watchdog_reset = self._runtime.background_tasks.reset_watchdog(params.task_id)
+            view = self._runtime.background_tasks.get_task(params.task_id) or view
+
         if params.block:
             view = await self._runtime.background_tasks.wait(
                 params.task_id,
@@ -267,6 +288,8 @@ class TaskOutput(CallableTool2[TaskOutputParams]):
             output_preview_bytes=output_preview_bytes,
             output_truncated=output_truncated,
         )
+        if watchdog_reset:
+            formatted = f"{formatted}\n\nwatchdog_reset: true (fresh no-progress window started)"
         return ToolReturnValue(
             is_error=False,
             output=f"{formatted}\n\n{checkpoint_block}" if checkpoint_block else formatted,

@@ -176,10 +176,8 @@ async def test_create_agent_task_persists_timeout_s_on_spec(runtime, monkeypatch
 
 @pytest.mark.asyncio
 async def test_create_agent_task_persists_default_timeout_on_spec(runtime, monkeypatch):
-    """When the caller does not supply ``timeout_s``, the effective default
-    (``config.background.agent_task_timeout_s``) must still land on the spec —
-    otherwise Print's wait cap reader hits ``None`` and the explicit config
-    value is silently ignored on the shutdown path."""
+    """When the caller does not supply ``timeout_s``, background agents default
+    to unlimited runtime (None); hangs are caught by the output watchdog."""
     runtime.labor_market.add_builtin_type(
         AgentTypeDefinition(
             name="coder",
@@ -189,7 +187,7 @@ async def test_create_agent_task_persists_default_timeout_on_spec(runtime, monke
         )
     )
     manager = runtime.background_tasks
-    expected_default = runtime.config.background.agent_task_timeout_s
+    expected_default = None
 
     async def _noop(self):
         return None
@@ -1245,22 +1243,43 @@ async def test_manager_launches_real_worker_and_waits(runtime):
 @pytest.mark.asyncio
 async def test_manager_surfaces_timeout_failure(runtime):
     manager = runtime.background_tasks
+    manager._config.worker_heartbeat_interval_ms = 50
+    manager._config.worker_stall_warn_s = 0.2
+    manager._config.worker_stall_kill_s = 0.6
 
     view = manager.create_bash_task(
-        command="sleep 2",
-        description="real worker timeout",
-        timeout_s=1,
+        command="sleep 5",
+        description="real worker stall",
+        timeout_s=None,
         tool_call_id="tool-8",
         shell_name="bash",
         shell_path=str(runtime.environment.shell_path),
         cwd=str(runtime.session.work_dir),
     )
+    # While the worker is alive and past the 0.2s warn threshold, reconcile
+    # publishes task.stalled once (deduplicated for the same episode).
+    async with asyncio.timeout(3):
+        while manager.store.read_runtime(view.spec.id).stalled_at is None:
+            await asyncio.sleep(0.02)
+    assert manager.publish_stalled_notifications() == [view.spec.id]
+    assert manager.publish_stalled_notifications() == []
+
     waited = await manager.wait(view.spec.id, timeout_s=10)
 
     assert waited.runtime.status == "failed"
     assert waited.runtime.interrupted is True
     assert waited.runtime.timed_out is True
-    assert waited.runtime.failure_reason == "Command timed out after 1s"
+    assert "no-progress watchdog" in (waited.runtime.failure_reason or "")
+
+    events = [
+        v.event
+        for v in runtime.notifications.store.list_views()
+        if v.event.source_id == view.spec.id
+    ]
+    stalled_events = [e for e in events if e.type == "task.stalled"]
+    assert len(stalled_events) == 1
+    assert stalled_events[0].severity == "warning"
+    assert stalled_events[0].payload["diagnostics"] is not None
 
 
 def test_create_bash_task_refused_in_evolution_subprocess(runtime, monkeypatch):
@@ -1372,3 +1391,41 @@ def test_kill_signals_worker_pid_before_child_pid_is_published(runtime, monkeypa
 
     assert signals == [(424242, signal.SIGTERM)]
     assert store.read_control(spec.id).kill_requested_at is not None
+
+
+def test_can_replace_parked_turn_matrix(runtime, tmp_path):
+    """Foreground tool calls protect substantive work; explicit blocking waits
+    and idle-with-active-background-tasks allow prompt interruption."""
+    manager = runtime.background_tasks
+    assert manager.can_replace_parked_turn is False
+
+    manager.create_bash_task(
+        command="sleep 30",
+        description="bg",
+        tool_call_id="tool-bg",
+        shell_name="bash",
+        shell_path="/bin/bash",
+        cwd=str(tmp_path),
+    )
+    try:
+        # Active background task + no pending foreground tool call -> interruptible.
+        assert manager.can_replace_parked_turn is True
+
+        # Foreground tool call in flight -> protected.
+        manager.begin_tool_call()
+        assert manager.has_pending_tool_calls is True
+        assert manager.can_replace_parked_turn is False
+
+        # Explicit TaskOutput(block=true) wins even with a tool call in flight.
+        manager._blocking_waits += 1
+        assert manager.can_replace_parked_turn is True
+        manager._blocking_waits -= 1
+        manager.end_tool_call()
+        assert manager.has_pending_tool_calls is False
+
+        # Subagent role never parks the root wire turn.
+        subagent_mgr = manager.copy_for_role("subagent")
+        assert subagent_mgr.can_replace_parked_turn is False
+    finally:
+        manager.kill_all_active(reason="test cleanup")
+        manager.reconcile()

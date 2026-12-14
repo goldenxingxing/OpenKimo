@@ -18,12 +18,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from hashlib import md5
 from pathlib import Path
 
-KIMO_DIR = Path.home() / ".kimo"
+
+def _get_share_dir() -> Path:
+    """Resolve the share directory the same way kimo_cli.share.get_share_dir does."""
+    if share_dir := os.getenv("KIMO_SHARE_DIR"):
+        return Path(share_dir)
+    return Path.home() / ".kimo"
+
+
+KIMO_DIR = _get_share_dir()
 METADATA_FILE = KIMO_DIR / "kimo.json"
 SESSIONS_DIR = KIMO_DIR / "sessions"
 
@@ -137,8 +146,10 @@ def main() -> None:
     # Update metadata (remove tmp entries)
     if tmp_entries:
         metadata["work_dirs"] = keep_entries
-        with open(METADATA_FILE, "w", encoding="utf-8") as f:
+        tmp_meta = METADATA_FILE.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
             json.dump(metadata, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_meta, METADATA_FILE)
         print(f"Updated {METADATA_FILE.name}: {len(work_dirs)} -> {len(keep_entries)} work_dirs.")
 
 

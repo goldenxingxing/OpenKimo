@@ -327,6 +327,8 @@ export function App() {
   const handleSessionChange = useCallback((id: string | null) => {
     setSessionId(id);
     setAgentScope(null);
+    setContextScrollTarget(null);
+    setWireScrollTarget(null);
     const url = new URL(window.location.href);
     if (id) {
       url.searchParams.set("session", id);
@@ -341,6 +343,8 @@ export function App() {
       const params = new URLSearchParams(window.location.search);
       setSessionId(params.get("session"));
       setAgentScope(null);
+      setContextScrollTarget(null);
+      setWireScrollTarget(null);
     };
     window.addEventListener("popstate", handler);
     return () => window.removeEventListener("popstate", handler);
@@ -349,7 +353,9 @@ export function App() {
   // Dynamic page title
   const [sessions, setSessions] = useState<Awaited<ReturnType<typeof listSessions>>>([]);
   useEffect(() => {
-    listSessions().then(setSessions).catch(() => {});
+    listSessions()
+      .then(setSessions)
+      .catch((err) => console.error("Failed to load sessions:", err));
   }, []);
   useEffect(() => {
     getVisCapabilities()

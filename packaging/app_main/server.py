@@ -115,6 +115,7 @@ def _build_env(p: AppPaths) -> dict[str, str]:
 
     # 1. Local mode flags (mirrors scripts/start.sh local_mode).
     env["KIMO_USE_CONTAINERS"] = "false"
+    env["KIMO_WEB_LOCAL_OWNER"] = "1"
     env["ENABLE_BROWSER"] = "false"
     env["ENABLE_JUPYTER"] = "false"
     # One person on loopback: run without a login page.  Same reasoning as the
@@ -505,6 +506,7 @@ class UvicornSupervisor:
         self.paths = paths
         self.on_state_change = on_state_change or (lambda *_: None)
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._state = ServerState.STOPPED
         self._port = 5494
@@ -558,9 +560,10 @@ class UvicornSupervisor:
     # ---- internals ------------------------------------------------------
 
     def _set_state(self, new: ServerState, **extra) -> None:
-        if self._state == new:
-            return
-        self._state = new
+        with self._state_lock:
+            if self._state == new:
+                return
+            self._state = new
         try:
             self.on_state_change(new, {"port": self._port, **extra})
         except Exception:
@@ -765,6 +768,12 @@ class UvicornSupervisor:
         with self._lock:
             if self._explicit_stop or self._stop_supervisor.is_set():
                 log.info("respawn cancelled; a stop was requested while backing off")
+                return
+            if self._proc is not None and self._proc.poll() is None:
+                # start() ran during the crash backoff and already launched a
+                # fresh child; spawning again would race the bind and mark the
+                # healthy server CRASHED with reason port_in_use.
+                log.info("respawn cancelled; a start was requested while backing off")
                 return
             self._spawn_locked()
 

@@ -512,7 +512,7 @@ export function ApprovalDialog({
                   typeof item.data === "number" ||
                   typeof item.data === "boolean"
                     ? `${item.type}:${item.data}`
-                    : item.data == null
+                    : item.data === null || item.data === undefined
                       ? `${item.type}:null`
                       : (() => {
                           try {

@@ -70,7 +70,10 @@ def mentioned_paths(text: str) -> list[Path]:
     everything. Sensitive files are skipped for the same reason they are never
     recorded as evidence.
     """
-    home = Path.home().resolve()
+    try:
+        home = Path.home().resolve()
+    except RuntimeError:
+        return []
     too_broad = {Path("/"), home, *home.parents}
     found: list[Path] = []
     for match in _PATH_CANDIDATE.finditer(text):

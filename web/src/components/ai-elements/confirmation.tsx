@@ -9,6 +9,7 @@ import {
   createContext,
   type ReactNode,
   useContext,
+  useMemo,
 } from "react";
 
 /** Approval info with required id, optional approved/reason, and extra properties allowed */
@@ -56,7 +57,7 @@ export const Confirmation = ({
   }
 
   return (
-    <ConfirmationContext.Provider value={{ approval, state }}>
+    <ConfirmationContext.Provider value={useMemo(() => ({ approval, state }), [approval, state])}>
       <Alert className={cn("flex flex-col gap-2", className)} {...props} />
     </ConfirmationContext.Provider>
   );

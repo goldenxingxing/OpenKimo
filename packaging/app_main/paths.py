@@ -139,7 +139,7 @@ def app_paths() -> AppPaths:
     # export prefixes with another "app-", e.g. "app-app-openkimo". Pick it
     # up dynamically so white-label rebrands don't have to patch this file.
     app_layer_root = next(
-        (p for p in runtimes_dir.glob("app-*") if p.is_dir()),
+        (p for p in sorted(runtimes_dir.glob("app-*")) if p.is_dir()),
         py_root,
     ) if runtimes_dir.exists() else py_root
     app_support = Path.home() / "Library" / "Application Support" / app_name
@@ -196,9 +196,12 @@ def load_brand_json() -> dict:
     p = app_paths()
     if p.brand_json.exists():
         try:
-            return json.loads(p.brand_json.read_text(encoding="utf-8"))
+            data = json.loads(p.brand_json.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            pass
+            return {}
+        # A valid-but-non-dict brand.json (list, string, number, null) parses
+        # fine but breaks every caller that does .get() on the result.
+        return data if isinstance(data, dict) else {}
     return {}
 
 

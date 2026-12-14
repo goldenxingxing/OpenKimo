@@ -256,6 +256,7 @@ export function ChatWorkspaceContainer({
     cancel: cancelStream,
     contextUsage,
     waitingOnBackground,
+    backgroundTasks,
     tokenUsage,
     currentStep,
     isReplayingHistory,
@@ -621,6 +622,8 @@ export function ChatWorkspaceContainer({
       sessionError={sessionError}
       onDismissSessionError={() => clearSessionError(sessionId)}
       onForkSession={onForkSession ? handleForkSession : undefined}
+      backgroundTasks={backgroundTasks}
+      waitingOnBackground={waitingOnBackground}
     />
   );
 }

@@ -20,7 +20,9 @@ from kosong.tooling import Tool, ToolError, ToolResult
 
 from kimo_cli.soul import LLMNotSet, wire_send
 from kimo_cli.soul.dynamic_injection import normalize_history
+from kimo_cli.soul.history_repair import repair_tool_pairing
 from kimo_cli.soul.message import sanitize_image_parts, system_reminder
+from kimo_cli.soul.tool_output_prune import ToolOutputPruner
 from kimo_cli.utils.logging import logger
 from kimo_cli.wire.types import BtwBegin, BtwEnd, TextPart
 
@@ -83,7 +85,14 @@ def _build_btw_context(soul: KimoSoul, question: str) -> tuple[str, list[Message
     as ``KimoSoul._step`` so the LLM provider can reuse the prompt cache.
     """
     system_prompt = soul._agent.system_prompt  # pyright: ignore[reportPrivateUsage]
-    effective_history = sanitize_image_parts(normalize_history(soul.context.history))
+    # Mirror KimoSoul._step's history preparation: prune tool outputs,
+    # repair unpaired tool calls (an interrupted append_step can leave a
+    # dangling call that providers reject with HTTP 400), then normalize.
+    history = list(soul.context.history)
+    pruner = soul._tool_output_pruner  # pyright: ignore[reportPrivateUsage]
+    if isinstance(pruner, ToolOutputPruner):
+        history = pruner.view(history)
+    effective_history = sanitize_image_parts(normalize_history(repair_tool_pairing(history)))
 
     wrapped = f"{system_reminder(SIDE_QUESTION_SYSTEM_REMINDER).text}\n\n{question}"
     side_message = Message(role="user", content=wrapped)

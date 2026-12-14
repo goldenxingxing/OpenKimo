@@ -1256,4 +1256,51 @@ describe("Batch 11 session stream fixes", () => {
     expect(result.current.yolo).toBe(true);
     expect(result.current.error).toBeNull();
   });
+
+  it("tracks the running background tasks pushed via StatusUpdate", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+    expect(result.current.backgroundTasks).toEqual([]);
+
+    receive(ws, event("StatusUpdate", {
+      background_tasks: [
+        { id: "agent-1", kind: "agent", description: "调研代码库" },
+      ],
+    }));
+    expect(result.current.backgroundTasks).toEqual([
+      { id: "agent-1", kind: "agent", description: "调研代码库" },
+    ]);
+
+    // An update without the field leaves the list alone; an empty list is a
+    // definitive "nothing running anymore".
+    receive(ws, event("StatusUpdate", { context_usage: 0.5 }));
+    expect(result.current.backgroundTasks).toHaveLength(1);
+    receive(ws, event("StatusUpdate", { background_tasks: [] }));
+    expect(result.current.backgroundTasks).toEqual([]);
+  });
+
+  it("marks a user-takeover ToolResult as yielded instead of an error", async () => {
+    // A prompt sent while the turn is parked on a background wait replaces
+    // the wait by design; the compensating ToolResult carries
+    // extras.outcome="yielded" so the card ends neutral, not red-X.
+    const { result, ws } = await setup();
+    openLive(ws);
+    receive(ws, toolCall("tool-wait", "TaskOutput"));
+    receive(ws, event("ToolResult", {
+      tool_call_id: "tool-wait",
+      return_value: {
+        is_error: false,
+        output: "",
+        message: "The wait ended because the user sent a new message.",
+        display: [{ type: "brief", text: "Yielded to your new message" }],
+        extras: { outcome: "yielded" },
+      },
+    }));
+
+    const card = result.current.messages.find(
+      (m) => m.toolCall?.toolCallId === "tool-wait",
+    );
+    expect(card?.toolCall?.state).toBe("output-yielded");
+    expect(card?.toolCall?.isError).toBe(false);
+  });
 });

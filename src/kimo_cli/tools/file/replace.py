@@ -140,8 +140,15 @@ class StrReplaceFile(CallableTool2[Params]):
                     brief="Invalid path",
                 )
 
-            # Read the file content
-            content = await p.read_text(errors="replace")
+            # Read strictly as UTF-8: `errors="replace"` would silently mangle
+            # invalid bytes far from the edit once the full content is written back.
+            try:
+                content = await p.read_text()
+            except UnicodeDecodeError:
+                return ToolError(
+                    message=f"`{p}` is not valid UTF-8; refusing to edit to avoid corrupting it.",
+                    brief="Non-UTF-8 file",
+                )
 
             original_content = content
             edits = [params.edit] if isinstance(params.edit, Edit) else params.edit

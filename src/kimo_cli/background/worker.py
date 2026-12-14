@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 from kimo_cli.utils.logging import logger
 from kimo_cli.utils.subprocess_env import get_clean_env
@@ -15,6 +19,87 @@ from .models import TaskControl
 from .store import BackgroundTaskStore
 
 _PROCESS_WAIT_TIMEOUT_S = 5.0
+_STALL_LOG_TAIL_CHARS = 2_000
+
+
+@dataclass(frozen=True)
+class _GroupActivity:
+    """Activity snapshot of the task's own process group (never host-wide CPU)."""
+
+    alive: bool
+    cpu_total: float
+    io_bytes: int
+    out_bytes: int
+    child_count: int
+    states: tuple[str, ...]
+
+
+def _sample_group_activity(
+    *,
+    pgid: int | None,
+    child_pid: int | None,
+    output_fd: int | None,
+) -> _GroupActivity:
+    """Sample CPU time, I/O bytes, output bytes and member count for the task.
+
+    A process's own utime+stime only advances when *that* process is scheduled,
+    so unrelated host load cannot fake progress. macOS has no D-state, so we do
+    not rely on state alone: any of CPU/IO/output/child-count changes counts.
+    """
+    out_bytes = 0
+    if output_fd is not None:
+        with contextlib.suppress(OSError):
+            out_bytes = os.fstat(output_fd).st_size
+
+    pids: list[int] = []
+    if pgid is not None:
+        # psutil.Process has no pgid() method on macOS; query the process table
+        # once per tick and filter by the task's own pgid.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(
+                ["ps", "-eo", "pid=,pgid="],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_PROCESS_WAIT_TIMEOUT_S,
+            ).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1] == str(pgid):
+                    pids.append(int(parts[0]))
+    elif child_pid is not None:
+        pids.append(child_pid)
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pids.extend(proc.pid for proc in psutil.Process(child_pid).children(recursive=True))
+
+    cpu_total = 0.0
+    io_bytes = 0
+    states: list[str] = []
+    for pid in pids:
+        try:
+            proc = psutil.Process(pid)
+            cpu = proc.cpu_times()
+            cpu_total += cpu.user + cpu.system
+            io_counters_fn = getattr(proc, "io_counters", None)
+            if callable(io_counters_fn):
+                with contextlib.suppress(psutil.AccessDenied, OSError, NotImplementedError):
+                    io = io_counters_fn()
+                    io_bytes += int(getattr(io, "read_bytes", 0)) + int(
+                        getattr(io, "write_bytes", 0)
+                    )
+            with contextlib.suppress(psutil.AccessDenied, OSError):
+                states.append(proc.status())
+        except (psutil.NoSuchProcess, OSError):
+            continue
+
+    return _GroupActivity(
+        alive=bool(states) or bool(pids),
+        cpu_total=cpu_total,
+        io_bytes=io_bytes,
+        out_bytes=out_bytes,
+        child_count=len(pids),
+        states=tuple(sorted(states)),
+    )
 
 
 def terminate_process_tree_windows(pid: int, *, force: bool) -> None:
@@ -62,6 +147,17 @@ def _signal_process_group_posix(pgid: int, sig: int) -> None:
                     continue
 
 
+def _read_log_tail(output_path: Path, *, max_chars: int = _STALL_LOG_TAIL_CHARS) -> str:
+    try:
+        with output_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_chars))
+            return fh.read(max_chars).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 async def _cancel_helper_tasks(tasks: tuple[asyncio.Task[Any] | None, ...]) -> None:
     """Cancel helper tasks without replacing the worker's active exception."""
     for task in tasks:
@@ -84,6 +180,8 @@ async def run_background_task_worker(
     heartbeat_interval_ms: int = 5000,
     control_poll_interval_ms: int = 500,
     kill_grace_period_ms: int = 2000,
+    stall_warn_s: float = 60.0,
+    stall_kill_s: float = 120.0,
 ) -> None:
     task_dir = task_dir.expanduser().resolve()
     task_id = task_dir.name
@@ -117,6 +215,8 @@ async def run_background_task_worker(
         return
 
     process: asyncio.subprocess.Process | None = None
+    output_file: Any = None
+    output_path = store.output_path(task_id)
     process_wait_task: asyncio.Task[int] | None = None
     control_task: asyncio.Task[None] | None = None
     heartbeat_task: asyncio.Task[None] | None = None
@@ -126,16 +226,81 @@ async def run_background_task_worker(
     timeout_reason: str | None = None
 
     async def _heartbeat_loop() -> None:
+        nonlocal timed_out, timeout_reason
+        # Baseline snapshot taken at the first tick; never warn on the first tick.
+        prev: _GroupActivity | None = None
         while not stop_event.is_set():
             await asyncio.sleep(heartbeat_interval_ms / 1000)
             current = store.read_runtime(task_id)
             if current.finished_at is not None:
                 return
-            current.heartbeat_at = time.time()
-            current.updated_at = current.heartbeat_at
+            now = time.time()
+            current.heartbeat_at = now
+            current.updated_at = now
+
+            pgid = current.child_pgid if os.name != "nt" else None
+            activity = await asyncio.to_thread(
+                _sample_group_activity,
+                pgid=pgid,
+                child_pid=current.child_pid,
+                output_fd=output_file.fileno() if output_file is not None else None,
+            )
+            if prev is None:
+                current.last_progress_at = now
+            else:
+                progressed = (
+                    activity.cpu_total > prev.cpu_total + 1e-6
+                    or activity.io_bytes > prev.io_bytes
+                    or activity.out_bytes > prev.out_bytes
+                    or activity.child_count != prev.child_count
+                )
+                if progressed:
+                    current.last_progress_at = now
+                    # Progress resumed: allow a future stall to warn again.
+                    current.stalled_at = None
+                    current.stall_diagnostics = None
+
+            if activity.alive:
+                current.last_cpu_total = activity.cpu_total
+                current.last_io_bytes = activity.io_bytes
+                current.last_out_bytes = activity.out_bytes
+                current.last_child_count = activity.child_count
+
+            last_progress = current.last_progress_at or current.started_at or now
+            idle_s = max(0.0, now - last_progress)
+            if activity.alive and idle_s >= stall_warn_s and current.stalled_at is None:
+                current.stalled_at = now
+                current.stall_diagnostics = {
+                    "idle_s": round(idle_s, 1),
+                    "elapsed_s": round(now - (current.started_at or now), 1),
+                    "last_progress_at": last_progress,
+                    "process_states": list(activity.states),
+                    "cpu_total_s": round(activity.cpu_total, 2),
+                    "io_bytes": activity.io_bytes,
+                    "out_bytes": activity.out_bytes,
+                    "child_count": activity.child_count,
+                    "log_tail": _read_log_tail(output_path),
+                }
+
             # Heartbeats repeat for the whole task lifetime; skip fsync and keep
             # slow filesystem operations off the process-supervision loop.
             await asyncio.to_thread(store.write_runtime, task_id, current, fsync=False)
+            prev = activity
+
+            if activity.alive and idle_s >= stall_kill_s and process is not None:
+                if process.returncode is None:
+                    timed_out = True
+                    timeout_reason = (
+                        f"No progress for {int(idle_s)}s; terminated by "
+                        f"no-progress watchdog after {stall_kill_s:.0f}s"
+                    )
+                    await _cleanup_process()
+                # Do NOT return here: a clean heartbeat completion trips
+                # _raise_helper_failure and the task is then published as a
+                # generic "heartbeat helper stopped unexpectedly" failure,
+                # losing timed_out/timeout_reason. Keep looping and let the
+                # process-wait task finish the supervisor run instead.
+                continue
 
     async def _signal_process_tree(force: bool = False) -> None:
         nonlocal kill_sent_at
@@ -192,8 +357,8 @@ async def run_background_task_worker(
         raise RuntimeError(f"Background worker {name} helper stopped unexpectedly")
 
     try:
-        output_path = store.output_path(task_id)
-        with output_path.open("ab") as output_file:
+        with output_path.open("ab") as opened_output:
+            output_file = opened_output
             env = get_clean_env()
             # Override SHELL so commands that read $SHELL see the bash we're
             # actually running, mirroring the foreground Shell tool's behavior.
@@ -232,22 +397,15 @@ async def run_background_task_worker(
             supervised = (process_wait_task, heartbeat_task, control_task)
             done, _ = await asyncio.wait(
                 supervised,
-                timeout=spec.timeout_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if not done:
-                timed_out = True
-                timeout_reason = f"Command timed out after {spec.timeout_s}s"
-                await _cleanup_process()
-                returncode = process.returncode
-            else:
-                # A failed heartbeat/control helper is as important as process
-                # completion: never leave the child unsupervised.
-                _raise_helper_failure(heartbeat_task, "heartbeat")
-                _raise_helper_failure(control_task, "control")
-                if process_wait_task not in done:
-                    raise RuntimeError("Background worker supervisor stopped without a process")
-                returncode = await process_wait_task
+            # A failed heartbeat/control helper is as important as process
+            # completion: never leave the child unsupervised.
+            _raise_helper_failure(heartbeat_task, "heartbeat")
+            _raise_helper_failure(control_task, "control")
+            if process_wait_task not in done:
+                raise RuntimeError("Background worker supervisor stopped without a process")
+            returncode = await process_wait_task
 
             # The leader can exit between a kill request and helper escalation.
             # Reap its remaining process group before publishing a terminal state.

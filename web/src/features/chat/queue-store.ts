@@ -11,6 +11,12 @@ import {
   withActiveQueue,
 } from "./queue-state";
 
+function newItemId(): string {
+  // crypto.randomUUID is only exposed in secure contexts; plain-HTTP LAN
+  // deployments still need queue item ids.
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
 export type { QueuedItem };
 
 type QueueStore = QueueState & {
@@ -36,16 +42,16 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
   setActiveSession: (sessionId) => set((s) => selectSession(s, sessionId)),
   enqueue: (text) =>
     set((s) =>
-      withActiveQueue(s, (queue) => [...queue, { id: crypto.randomUUID(), text }]),
+      withActiveQueue(s, (queue) => [...queue, { id: newItemId(), text }]),
     ),
   requeueFront: (text) =>
     set((s) =>
-      withActiveQueue(s, (queue) => [{ id: crypto.randomUUID(), text }, ...queue]),
+      withActiveQueue(s, (queue) => [{ id: newItemId(), text }, ...queue]),
     ),
   enqueueFor: (sessionId, text) =>
-    set((s) => enqueueTo(s, sessionId, { id: crypto.randomUUID(), text })),
+    set((s) => enqueueTo(s, sessionId, { id: newItemId(), text })),
   requeueFrontFor: (sessionId, text) =>
-    set((s) => requeueFrontTo(s, sessionId, { id: crypto.randomUUID(), text })),
+    set((s) => requeueFrontTo(s, sessionId, { id: newItemId(), text })),
   removeFromQueue: (id) =>
     set((s) => withActiveQueue(s, (queue) => queue.filter((q) => q.id !== id))),
   editQueueItem: (id, text) =>

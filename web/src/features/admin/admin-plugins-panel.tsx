@@ -79,7 +79,8 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
         setError(t("plugins.urlRequired"));
         return;
       }
-      if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
+      const lowerUrl = trimmed.toLowerCase();
+      if (!(lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://"))) {
         setError(t("plugins.urlScheme"));
         return;
       }

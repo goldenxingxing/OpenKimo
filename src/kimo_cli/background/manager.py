@@ -106,6 +106,10 @@ class BackgroundTaskManager:
         # than doing substantive work — the wire server uses this to let a
         # new user prompt replace the parked turn instead of queueing.
         self._blocking_waits = 0
+        # Foreground tool calls currently executing for this manager's agent.
+        # While > 0 the turn is doing substantive foreground work; when 0 with
+        # active background tasks, the turn is treated as parked.
+        self._pending_tool_calls = 0
 
     @property
     def completion_event(self) -> asyncio.Event:
@@ -190,6 +194,10 @@ class BackgroundTaskManager:
                 str(self._config.wait_poll_interval_ms),
                 "--kill-grace-period-ms",
                 str(self._config.kill_grace_period_ms),
+                "--stall-warn-s",
+                str(self._config.worker_stall_warn_s),
+                "--stall-kill-s",
+                str(self._config.worker_stall_kill_s),
             ]
         return [
             sys.executable,
@@ -204,6 +212,10 @@ class BackgroundTaskManager:
             str(self._config.wait_poll_interval_ms),
             "--kill-grace-period-ms",
             str(self._config.kill_grace_period_ms),
+            "--stall-warn-s",
+            str(self._config.worker_stall_warn_s),
+            "--stall-kill-s",
+            str(self._config.worker_stall_kill_s),
         ]
 
     def _launch_worker(self, task_dir: Path) -> int:
@@ -226,7 +238,8 @@ class BackgroundTaskManager:
         *,
         command: str,
         description: str,
-        timeout_s: int,
+        timeout_s: int | None = None,
+        expected_duration_s: int | None = None,
         tool_call_id: str,
         shell_name: str,
         shell_path: str,
@@ -252,6 +265,7 @@ class BackgroundTaskManager:
             shell_path=shell_path,
             cwd=cwd,
             timeout_s=timeout_s,
+            expected_duration_s=expected_duration_s,
         )
         self._store.create_task(spec)
         from kimo_cli.telemetry import track
@@ -305,12 +319,9 @@ class BackgroundTaskManager:
             raise RuntimeError("Too many background tasks are already running.")
 
         task_id = generate_task_id("agent")
-        # Explicit None check — the falsy idiom ``timeout_s or default``
-        # would silently promote a caller-supplied ``0`` to the agent
-        # default, matching the analogous fix in Print's wait-cap reader.
-        effective_timeout = (
-            timeout_s if timeout_s is not None else self._config.agent_task_timeout_s
-        )
+        # Background agents default to unlimited runtime (None); hangs are
+        # caught by the output-activity watchdog in BackgroundAgentRunner.
+        # An explicitly supplied timeout still acts as a hard cap.
         spec = TaskSpec(
             id=task_id,
             kind="agent",
@@ -318,11 +329,7 @@ class BackgroundTaskManager:
             description=description,
             tool_call_id=tool_call_id,
             owner_role="root",
-            # Persist the effective timeout so downstream readers (e.g. the
-            # Print-mode ``print_wait_ceiling_s`` cap calculation) can honour
-            # an explicit per-agent timeout instead of always falling back to
-            # ``config.background.agent_task_timeout_s``.
-            timeout_s=effective_timeout,
+            timeout_s=timeout_s,
             kind_payload={
                 "agent_id": agent_id,
                 "subagent_type": subagent_type,
@@ -346,7 +353,7 @@ class BackgroundTaskManager:
                 subagent_type=subagent_type,
                 prompt=prompt,
                 model_override=model_override,
-                timeout_s=effective_timeout,
+                timeout_s=timeout_s,
                 resumed=resumed,
             ).run()
         )
@@ -515,6 +522,60 @@ class BackgroundTaskManager:
     def has_blocking_wait(self) -> bool:
         """Whether the current turn is parked in a blocking wait on background task(s)."""
         return self._blocking_waits > 0
+
+    def reset_watchdog(self, task_id: str) -> bool:
+        """Give a running task a fresh no-progress window after agent review.
+
+        Used when the agent receives task.stalled and judges the task is
+        legitimately waiting/slow (e.g. a slow HTTP response) rather than hung.
+        """
+        runtime = self._store.read_runtime(task_id)
+        if is_terminal_status(runtime.status):
+            return False
+        now = time.time()
+        runtime.last_progress_at = now
+        runtime.stalled_at = None
+        runtime.stall_diagnostics = None
+        runtime.updated_at = now
+        # Re-read right before writing so a heartbeat written between our
+        # read and write is not clobbered by the stale snapshot.
+        latest = self._store.read_runtime(task_id)
+        if is_terminal_status(latest.status):
+            return False
+        if latest.heartbeat_at is not None and (
+            runtime.heartbeat_at is None or latest.heartbeat_at > runtime.heartbeat_at
+        ):
+            runtime.heartbeat_at = latest.heartbeat_at
+        self._store.write_runtime(task_id, runtime)
+        return True
+
+    def begin_tool_call(self) -> None:
+        """Track a foreground tool call owned by this manager's agent."""
+        self._pending_tool_calls += 1
+
+    def end_tool_call(self) -> None:
+        self._pending_tool_calls = max(0, self._pending_tool_calls - 1)
+
+    @property
+    def has_pending_tool_calls(self) -> bool:
+        return self._pending_tool_calls > 0
+
+    @property
+    def can_replace_parked_turn(self) -> bool:
+        """Whether a user prompt may interrupt the current turn without losing
+        substantive foreground work.
+
+        True either when the agent explicitly parks in TaskOutput(block=true),
+        or when background tasks are running while the agent has no pending
+        foreground tool call (e.g. it is generating between steps). A turn
+        actively executing a foreground tool (such as a foreground Shell
+        command) is still protected.
+        """
+        if self.has_blocking_wait:
+            return True
+        if self._pending_tool_calls > 0:
+            return False
+        return self._owner_role == "root" and self.has_active_tasks()
 
     async def wait(self, task_id: str, *, timeout_s: int = 30) -> TaskView:
         self._blocking_waits += 1
@@ -690,7 +751,74 @@ class BackgroundTaskManager:
 
     def reconcile(self, *, limit: int | None = None) -> list[str]:
         self.recover()
+        self.publish_stalled_notifications(limit=limit)
         return self.publish_terminal_notifications(limit=limit)
+
+    def publish_stalled_notifications(self, *, limit: int | None = None) -> list[str]:
+        """Publish one deduplicated task.stalled event per stall episode.
+
+        The worker records ``runtime.stalled_at`` + diagnostics once a task
+        exceeds ``worker_stall_warn_s`` without progress. Dedupe key includes
+        the stall timestamp so a later stall episode (after progress resumed)
+        can warn again.
+        """
+        published: list[str] = []
+        for view in self._store.list_views():
+            if len(published) >= (limit if limit is not None else 1000):
+                break
+            if is_terminal_status(view.runtime.status) or not view.spec.notify_on_terminal:
+                continue
+            stalled_at = view.runtime.stalled_at
+            if stalled_at is None or view.runtime.stall_diagnostics is None:
+                continue
+            dedupe_key = f"background_task:{view.spec.id}:stalled:{stalled_at:.6f}"
+            if self._notifications.find_by_dedupe_key(dedupe_key) is not None:
+                continue
+            diag = view.runtime.stall_diagnostics
+            elapsed_s = max(
+                0.0,
+                stalled_at - (view.runtime.started_at or view.spec.created_at),
+            )
+            body_lines = [
+                f"Task ID: {view.spec.id}",
+                f"Description: {view.spec.description}",
+                (
+                    f"No progress observed for {diag.get('idle_s', '?')}s "
+                    f"(elapsed {format_elapsed(elapsed_s)}); still running. "
+                    "Decide whether to keep waiting, extend, or stop it."
+                ),
+                f"Process states: {', '.join(diag.get('process_states') or []) or 'unknown'}",
+                f"CPU total: {diag.get('cpu_total_s', '?')}s",
+                f"I/O bytes: {diag.get('io_bytes', '?')}",
+                f"Output bytes: {diag.get('out_bytes', '?')}",
+                f"Group processes: {diag.get('child_count', '?')}",
+            ]
+            log_tail = diag.get("log_tail")
+            if isinstance(log_tail, str) and log_tail.strip():
+                body_lines.append(f"Output tail:\n{log_tail}")
+            self._notifications.publish(
+                NotificationEvent(
+                    id=self._notifications.new_id(),
+                    category="task",
+                    type="task.stalled",
+                    source_kind="background_task",
+                    source_id=view.spec.id,
+                    title=f"Background task stalled: {view.spec.description}",
+                    body="\n".join(body_lines),
+                    severity="warning",
+                    payload={
+                        "task_id": view.spec.id,
+                        "task_kind": view.spec.kind,
+                        "status": view.runtime.status,
+                        "description": view.spec.description,
+                        "stalled_at": stalled_at,
+                        "diagnostics": diag,
+                    },
+                    dedupe_key=dedupe_key,
+                )
+            )
+            published.append(view.spec.id)
+        return published
 
     def publish_terminal_notifications(self, *, limit: int | None = None) -> list[str]:
         published: list[str] = []

@@ -185,6 +185,39 @@ class BackgroundConfig(BaseModel):
     worker_heartbeat_interval_ms: int = Field(default=5_000, ge=100)
     worker_stale_after_ms: int = Field(default=15_000, ge=1000)
     kill_grace_period_ms: int = Field(default=2_000, ge=100)
+    worker_stall_warn_s: float = Field(
+        default=60.0,
+        ge=1.0,
+        description=(
+            "Seconds without any task-group progress (CPU/IO/output/child change) "
+            "before a soft task.stalled notification is published. Does not kill."
+        ),
+    )
+    worker_stall_kill_s: float = Field(
+        default=120.0,
+        ge=2.0,
+        description=(
+            "Seconds without any task-group progress before the worker terminates "
+            "a suspected-hung task. Total runtime alone never kills a task."
+        ),
+    )
+    agent_stall_warn_s: float = Field(
+        default=300.0,
+        ge=10.0,
+        description=(
+            "Seconds without subagent output/wire progress before task.stalled. "
+            "Higher than bash because a subagent's own foreground Shell call "
+            "can run up to 300s silently."
+        ),
+    )
+    agent_stall_kill_s: float = Field(
+        default=600.0,
+        ge=30.0,
+        description=(
+            "Seconds without subagent output/wire progress before terminating "
+            "a suspected-hung subagent. Approval waits are excluded."
+        ),
+    )
     auto_followup: bool = Field(
         default=True,
         description=(
@@ -432,8 +465,6 @@ def get_config_file() -> Path:
 
 def get_default_config() -> Config:
     """Get the default configuration."""
-    import os
-
     default_thinking = os.environ.get("LLM_THINKING", "false").lower() == "true"
     return Config(
         default_model="",

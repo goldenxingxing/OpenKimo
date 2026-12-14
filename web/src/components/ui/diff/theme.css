@@ -909,6 +909,9 @@
 
 tr[data-comment-highlight="true"] {
   background-color: rgba(234, 179, 8, 0.2);
+}
+
+tr[data-comment-highlight="true"]:hover {
   transition: background-color 150ms ease;
 }
 

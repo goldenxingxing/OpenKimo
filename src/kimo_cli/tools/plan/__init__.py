@@ -149,8 +149,9 @@ class ExitPlanMode(CallableTool2[Params]):
                 brief="Empty plan file",
             )
         if not plan_content:
+            target = str(plan_path) if plan_path is not None else "the active plan file"
             return ToolError(
-                message=f"No plan file found. Write your plan to {plan_path} first, "
+                message=f"No plan file found. Write your plan to {target} first, "
                 "then call ExitPlanMode.",
                 brief="No plan file",
             )

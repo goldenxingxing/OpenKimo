@@ -110,7 +110,7 @@ jobs:
   build:
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
@@ -237,8 +237,11 @@ jobs:
 
       - name: Show version bump info
         if: steps.version.outputs.bump == 'true'
+        env:
+          BASE_VERSION: ${{ steps.version.outputs.base_version }}
+          HEAD_VERSION: ${{ steps.version.outputs.head_version }}
         run: |
-          echo "version bump: ${{ steps.version.outputs.base_version }} -> ${{ steps.version.outputs.head_version }}"
+          echo "version bump: $BASE_VERSION -> $HEAD_VERSION"
 
       - name: Check dependency versions
         if: steps.version.outputs.bump == 'true'
@@ -256,7 +259,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04

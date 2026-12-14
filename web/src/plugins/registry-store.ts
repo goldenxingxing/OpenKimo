@@ -168,9 +168,18 @@ export interface ImportResult {
  * The module must export a default object with at minimum: id, name, version, events.
  */
 export async function importPluginFromUrl(url: string): Promise<ImportResult> {
+  // Plugins execute arbitrary JS in the page context: only allow remote ESM
+  // over https: (or http: on loopback for local development).
+  const parsed = new URL(url, window.location.href);
+  const isLoopbackHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]");
+  if (parsed.protocol !== "https:" && !isLoopbackHttp) {
+    throw new Error(`Plugin URL must use https: (or http: on localhost): ${url}`);
+  }
   let mod: unknown;
   try {
-    mod = await import(/* @vite-ignore */ url);
+    mod = await import(/* @vite-ignore */ parsed.href);
   } catch (err) {
     throw new Error(
       i18n.t("errors:plugin.loadFailed", {

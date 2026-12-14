@@ -268,3 +268,123 @@ async def test_cancel_disarms_auto_followup(runtime: Runtime, tmp_path: Path) ->
     # sets it back to True. Confirm that a background completion while
     # _followup_armed is False is ignored.
     assert await _drive(server, runtime, pending=True) == []
+
+
+@pytest.mark.asyncio
+async def test_running_tasks_snapshot_is_published_on_change(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """The loop advertises the running background task set as it changes.
+
+    Without this, a client whose turn ended cannot tell a background subagent
+    is still at work. Publishes only on change, wrapped like every other
+    status event — the web server discards bare wire messages on stdout.
+    """
+    from kimo_cli.wire.jsonrpc import JSONRPCEventMessage
+    from kimo_cli.wire.serde import deserialize_wire_message
+    from kimo_cli.wire.types import BackgroundTaskSummary, StatusUpdate
+
+    server = WireServer(_make_soul(runtime, tmp_path))
+    server._followup_armed = True
+    runtime.config.background.wait_poll_interval_ms = 20
+    runtime.config.background.auto_followup_coalesce_ms = 0
+    runtime.notifications.has_pending_for_sink = lambda sink: False  # type: ignore[method-assign]
+
+    sent: list[object] = []
+
+    async def capture(msg: object) -> None:
+        sent.append(msg)
+
+    server._send_msg = capture  # type: ignore[method-assign]
+
+    one = (BackgroundTaskSummary(id="agent-1", kind="agent", description="调研代码库"),)
+    two = (*one, BackgroundTaskSummary(id="bash-1", kind="bash", description="sleep 60"))
+    snapshots = [one, one, two, two, (), ()]
+    polls = {"n": 0}
+
+    def fake_snapshot() -> tuple[BackgroundTaskSummary, ...]:
+        snapshot = snapshots[min(polls["n"], len(snapshots) - 1)]
+        polls["n"] += 1
+        return snapshot
+
+    server._running_background_tasks = fake_snapshot  # type: ignore[method-assign]
+
+    task = asyncio.create_task(server._background_followup_loop())
+    # poll interval is clamped to >= 0.1s, so allow enough polls to sample
+    # every snapshot in the sequence
+    await asyncio.sleep(0.9)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    bg_msgs = [
+        msg
+        for msg in sent
+        if isinstance(msg, JSONRPCEventMessage)
+        and isinstance(msg.params, StatusUpdate)
+        and msg.params.background_tasks is not None
+    ]
+    # None-start → one, one → two, two → (): three publishes, no repeats.
+    assert [[t.id for t in msg.params.background_tasks or []] for msg in bg_msgs] == [
+        ["agent-1"],
+        ["agent-1", "bash-1"],
+        [],
+    ]
+    for msg in bg_msgs:
+        dumped = json.loads(msg.model_dump_json())
+        assert dumped["method"] == "event"
+        revived = deserialize_wire_message(dumped["params"])
+        assert isinstance(revived, StatusUpdate)
+
+
+def test_running_background_tasks_filters_terminal(runtime: Runtime, tmp_path: Path) -> None:
+    """Only non-terminal tasks are advertised; finished ones leave the list."""
+    from types import SimpleNamespace
+
+    server = WireServer(_make_soul(runtime, tmp_path))
+    running = SimpleNamespace(
+        spec=SimpleNamespace(id="a1", kind="agent", description="调研代码库"),
+        runtime=SimpleNamespace(status="running"),
+    )
+    done = SimpleNamespace(
+        spec=SimpleNamespace(id="b1", kind="bash", description="sleep 60"),
+        runtime=SimpleNamespace(status="completed"),
+    )
+    runtime.background_tasks.list_tasks = lambda status=None, limit=20: [running, done]  # type: ignore[method-assign]
+
+    snapshot = server._running_background_tasks()
+
+    assert [(t.id, t.kind, t.description) for t in snapshot] == [("a1", "agent", "调研代码库")]
+
+
+@pytest.mark.asyncio
+async def test_waiting_on_background_with_active_task_and_no_pending_tool(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """Active background task + no foreground tool in flight -> prompt can
+    interrupt the turn immediately instead of being refused after 2s."""
+    server = WireServer(_make_soul(runtime, tmp_path))
+    server._cancel_event = asyncio.Event()  # streaming
+
+    runtime.background_tasks.create_bash_task(
+        command="sleep 30",
+        description="bg",
+        tool_call_id="tool-bg",
+        shell_name="bash",
+        shell_path="/bin/bash",
+        cwd=str(tmp_path),
+    )
+    try:
+        assert server._waiting_on_background() is True
+
+        # A foreground tool call in flight protects the turn.
+        runtime.background_tasks.begin_tool_call()
+        assert server._waiting_on_background() is False
+        runtime.background_tasks.end_tool_call()
+
+        # Without an active turn, nothing to interrupt.
+        server._cancel_event = None
+        assert server._waiting_on_background() is False
+    finally:
+        runtime.background_tasks.kill_all_active(reason="test cleanup")
+        runtime.background_tasks.reconcile()

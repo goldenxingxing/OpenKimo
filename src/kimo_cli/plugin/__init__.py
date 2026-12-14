@@ -87,6 +87,8 @@ def inject_config(plugin_dir: Path, spec: PluginSpec, values: dict[str, str]) ->
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise PluginError(f"Failed to read config file {config_path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise PluginError(f"Config file must be a JSON object: {config_path}")
 
     for target_path, source_key in spec.inject.items():
         if source_key not in values:
@@ -106,6 +108,8 @@ def write_runtime(plugin_dir: Path, runtime: PluginRuntime) -> None:
         data = json.loads(plugin_json_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise PluginError(f"Failed to read {plugin_json_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PluginError(f"plugin.json must be an object in {plugin_json_path}")
     data["runtime"] = runtime.model_dump()
     plugin_json_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2),

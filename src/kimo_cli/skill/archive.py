@@ -61,6 +61,8 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise ValueError("invalid ZIP archive") from exc
+    except (EOFError, OSError, RuntimeError, NotImplementedError) as exc:
+        raise ValueError(f"corrupt ZIP archive: {exc}") from exc
 
     with archive:
         entries = archive.infolist()
@@ -99,6 +101,7 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
             created_directories.update(missing)
 
         try:
+            actual_expanded = 0
             for entry, parts in safe_entries:
                 target = destination.joinpath(*parts)
                 resolved = target.resolve()
@@ -114,7 +117,11 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
                 else:
                     created_files.add(target)
                 with archive.open(entry) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    while chunk := source.read(1024 * 1024):
+                        actual_expanded += len(chunk)
+                        if actual_expanded > limits.max_expanded_bytes:
+                            raise ValueError("archive expanded size exceeds limit")
+                        output.write(chunk)
 
             roots = {parts[0] for _, parts in safe_entries}
             if len(roots) == 1 and not (destination / "SKILL.md").is_file():
@@ -131,10 +138,20 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
             normalize_managed_skill_name(name)
             return PreparedSkill(name=name, directory=skill_dir)
         except BaseException:
+            from kimo_cli.utils.logging import logger
+
             for path in created_files:
-                path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
             for path, content in original_files.items():
-                path.write_bytes(content)
+                try:
+                    path.write_bytes(content)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to restore {path} during archive rollback: {error}",
+                        path=path,
+                        error=exc,
+                    )
             for path in sorted(created_directories, key=lambda p: len(p.parts), reverse=True):
                 with contextlib.suppress(OSError):
                     path.rmdir()

@@ -82,10 +82,12 @@ class JupyterKernel:
                 if time.time() - start_time > timeout:
                     raise Exception("Timeout waiting for kernel to start")
                 try:
-                    self.kc.wait_for_ready(timeout=timeout)
+                    self.kc.wait_for_ready(timeout=5)
                     break
                 except Exception as e:
-                    if "Timeout" not in str(e):
+                    # jupyter_client raises RuntimeError("Kernel didn't respond
+                    # in X seconds") on timeout; retry within the deadline.
+                    if "Timeout" not in str(e) and "didn't respond" not in str(e):
                         raise
                     continue
 
@@ -549,8 +551,6 @@ plt.rcParams['axes.unicode_minus'] = False
 
             # 方法3: 通过 kernel_id 和系统进程查找
             if hasattr(self.km, "kernel_id") and self.km.kernel_id:
-                import psutil
-
                 # 查找包含 kernel_id 的 python 进程
                 for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                     try:
@@ -565,8 +565,6 @@ plt.rcParams['axes.unicode_minus'] = False
             # 方法4: 通过连接文件查找相关进程
             if hasattr(self.km, "connection_file") and self.km.connection_file:
                 import os
-
-                import psutil
 
                 connection_file = os.path.basename(self.km.connection_file)
                 kernel_name = connection_file.replace("kernel-", "").replace(

@@ -144,7 +144,7 @@ function getContextToolCallIds(msg: ContextMessage): string[] {
   if (msg.tool_call_id) ids.push(msg.tool_call_id);
   if (msg.tool_calls) {
     for (const tc of msg.tool_calls) {
-      ids.push(tc.id);
+      if (tc.id) ids.push(tc.id);
     }
   }
   return ids;
@@ -185,7 +185,7 @@ export function DualView({ sessionId, refreshKey = 0, agentScope }: DualViewProp
     ctxFetch
       .then((res) => {
         if (!cancelled) {
-          setContextMessages(res.messages.filter((m) => !m.role.startsWith("_")));
+          setContextMessages(res.messages.filter((m) => typeof m.role !== "string" || !m.role.startsWith("_")));
         }
       })
       .catch((err) => { if (!cancelled) setContextError(err.message); })

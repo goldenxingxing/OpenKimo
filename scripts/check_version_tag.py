@@ -28,7 +28,7 @@ def main() -> int:
     parser.add_argument("--expected-version", required=True)
     args = parser.parse_args()
 
-    semver_re = re.compile(r"^\d+\.\d+\.\d+$")
+    semver_re = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
     if not semver_re.match(args.expected_version):
         print(
             f"error: expected version must include patch (x.y.z): {args.expected_version}",

@@ -139,7 +139,14 @@ class Print:
                             # to the agent default (900s), contradicting
                             # the caller's explicit intent.
                             task_timeouts = [
-                                v.spec.timeout_s if v.spec.timeout_s is not None else agent_default
+                                (
+                                    # expected_duration_s is UI-display-only
+                                    # ("never kills"); only timeout_s bounds
+                                    # how long the task is allowed to run.
+                                    v.spec.timeout_s
+                                    if isinstance(v.spec.timeout_s, int)
+                                    else agent_default
+                                )
                                 for v in initial_views
                             ]
                             wait_cap = min(max(task_timeouts), bg_config.print_wait_ceiling_s)

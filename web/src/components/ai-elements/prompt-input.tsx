@@ -1065,15 +1065,22 @@ export const PromptInput = ({
     };
   }, [add, globalDrop]);
 
+  // Revoke blob object URLs only on unmount. `remove`/`clear` already revoke
+  // URLs of files that leave the list; revoking here on every `files` change
+  // would break previews of attachments that are still present.
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const usingProviderRef = useRef(usingProvider);
+  usingProviderRef.current = usingProvider;
   useEffect(
     () => () => {
-      if (!usingProvider) {
-        for (const f of files) {
+      if (!usingProviderRef.current) {
+        for (const f of filesRef.current) {
           if (f.url) URL.revokeObjectURL(f.url);
         }
       }
     },
-    [usingProvider, files],
+    [],
   );
 
   const handleChange: ChangeEventHandler<HTMLInputElement> = (event) => {
@@ -1159,9 +1166,15 @@ export const PromptInput = ({
               .then(() => {
                 clear();
                 if (usingProvider) {
-                  controller.textInput.clear();
+                  // The user may have typed more while the async submit was
+                  // in flight; only clear if the box still holds our text.
+                  if (controller.textInput.value === text) {
+                    controller.textInput.clear();
+                    releasePastes();
+                  }
+                } else {
+                  releasePastes();
                 }
-                releasePastes();
               })
               .catch(() => {
                 // Don't clear on error - user may want to retry

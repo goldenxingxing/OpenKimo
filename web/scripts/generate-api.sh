@@ -28,10 +28,22 @@ if ! command -v docker &> /dev/null; then
     exit 1
 fi
 
-echo "Removing old API client..."
-rm -rf src/lib/api
+echo "Generating into staging directory..."
+rm -rf src/lib/api.staging
 
-# Try docker without sudo first, fall back to sudo if needed
+$DOCKER_CMD run --rm \
+    -v "$PROJECT_DIR:/local" \
+    --network host \
+    openapitools/openapi-generator-cli:v7.17.0 generate \
+    -i /local/openapi.json \
+    -g typescript-fetch \
+    -o /local/src/lib/api.staging \
+    --additional-properties=supportsES6=true,npmVersion=10.9.0,typescriptThreePlus=true
+
+# Only swap in the new client after generation succeeded, so a failed run
+# never leaves the checkout without src/lib/api.
+rm -rf src/lib/api
+mv src/lib/api.staging src/lib/api
 DOCKER_CMD="docker"
 if ! docker info &> /dev/null; then
     if ! command -v sudo &> /dev/null; then

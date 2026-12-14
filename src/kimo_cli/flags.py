@@ -129,11 +129,14 @@ def reset_cache() -> None:
 def _get_config_overrides() -> dict[str, bool]:
     global _config_overrides
     if _config_overrides is None:
-        _config_overrides = _load_overrides_from_disk()
+        overrides = _load_overrides_from_disk()
+        if overrides is None:
+            return {}  # transient failure: retry on next read instead of caching {}
+        _config_overrides = overrides
     return _config_overrides
 
 
-def _load_overrides_from_disk() -> dict[str, bool]:
+def _load_overrides_from_disk() -> dict[str, bool] | None:
     # Imported lazily to avoid a heavy/circular import at module load time.
     try:
         from kimo_cli.config import load_config
@@ -143,7 +146,7 @@ def _load_overrides_from_disk() -> dict[str, bool]:
         from kimo_cli.utils.logging import logger
 
         logger.warning("Failed to load experimental flag overrides: {error}", error=exc)
-        return {}
+        return None
 
 
 # ---------------------------------------------------------------------------

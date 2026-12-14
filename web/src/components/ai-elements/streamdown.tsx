@@ -280,12 +280,20 @@ function OpenPathAnchor({
     : resolveLocalLinkPath(href, workDir);
   if (path === null) {
     // Regular web link: reproduce Streamdown's own anchor styling,
-    // which our override would otherwise swallow.
+    // which our override would otherwise swallow. Reject script schemes
+    // (`javascript:`, `vbscript:`, `data:`) from AI-generated markdown.
+    const normalizedHref = href?.trim().toLowerCase() ?? "";
+    const safeHref =
+      normalizedHref.startsWith("javascript:") ||
+      normalizedHref.startsWith("vbscript:") ||
+      normalizedHref.startsWith("data:")
+        ? undefined
+        : href;
     return (
       <a
         className={cn("wrap-anywhere font-medium text-primary underline", props.className)}
         data-streamdown="link"
-        href={href}
+        href={safeHref}
         rel="noreferrer"
         target="_blank"
         {...props}

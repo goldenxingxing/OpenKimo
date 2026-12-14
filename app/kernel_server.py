@@ -40,10 +40,16 @@ async def lifespan(app: FastAPI):
         logger.error(f"初始化失败: {str(e)}")
         raise
     finally:
-        if kernel_instance:
-            logger.info("正在关闭 Jupyter Kernel...")
-            kernel_instance.shutdown()
-            logger.info("Jupyter Kernel 已关闭")
+        # reset/interrupt 在线程池里持同一把锁重建或打断 km/kc（jupyter_client
+        # 的 KernelManager/KernelClient 非线程安全），关闭也必须串行进去，
+        # 否则可能和一次进行中的 reset 同时拆/建同一内核。置 None 让晚到的
+        # 请求直接失败，而不是在关闭后把内核又拉起来。
+        with _kernel_mutation_lock:
+            if kernel_instance:
+                logger.info("正在关闭 Jupyter Kernel...")
+                kernel_instance.shutdown()
+                kernel_instance = None
+                logger.info("Jupyter Kernel 已关闭")
 
 
 # 创建 FastAPI 应用
@@ -360,6 +366,11 @@ if __name__ == "__main__":
     parser.add_argument("--log-level", default="info", help="Log level")
 
     args = parser.parse_args()
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            f"Binding notebook kernel server to non-loopback host {args.host}; "
+            "the /connection-info endpoint is unauthenticated."
+        )
 
     logger.info("启动 Jupyter Kernel Management Server...")
     logger.info(f"服务地址: http://{args.host}:{args.port}")

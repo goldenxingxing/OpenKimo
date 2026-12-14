@@ -194,7 +194,7 @@ function ToolUsageChart({
 }) {
   if (tools.length === 0) return null;
 
-  const maxCount = tools[0].count;
+  const maxCount = Math.max(1, ...tools.map((t) => t.count));
 
   return (
     <div className="rounded-lg border p-4">

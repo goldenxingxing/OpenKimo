@@ -52,6 +52,9 @@ class TaskSpec(BaseModel):
     shell_path: str | None = None
     cwd: str | None = None
     timeout_s: int | None = None
+    """Display-only reference for bash tasks (never kills a progressing task)."""
+    expected_duration_s: int | None = None
+    """Estimated duration in seconds for UI progress display only; never kills."""
     kind_payload: dict[str, Any] | None = None
     notify_on_terminal: bool = True
     """Whether terminal completion should publish a background-task notification."""
@@ -73,6 +76,17 @@ class TaskRuntime(BaseModel):
     timed_out: bool = False
     failure_reason: str | None = None
     failure_brief: str | None = None
+    last_progress_at: float | None = None
+    """Last time the worker observed progress in the task's process group."""
+    last_cpu_total: float | None = None
+    last_io_bytes: int | None = None
+    last_out_bytes: int | None = None
+    last_child_count: int | None = None
+    stalled_at: float | None = None
+    """Set while the task has no observed progress beyond the warn threshold;
+    cleared when progress resumes so a later stall can warn again."""
+    stall_diagnostics: dict[str, Any] | None = None
+    """Snapshot captured when stalled_at was set, for task.stalled notifications."""
 
 
 class TaskControl(BaseModel):

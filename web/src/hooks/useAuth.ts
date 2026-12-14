@@ -21,10 +21,14 @@ function loadCachedUser(): UserInfo | null {
 }
 
 function saveUser(user: UserInfo | null): void {
-  if (user) {
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
-  } else {
-    localStorage.removeItem(CURRENT_USER_KEY);
+  try {
+    if (user) {
+      localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
+    } else {
+      localStorage.removeItem(CURRENT_USER_KEY);
+    }
+  } catch {
+    // Storage may be blocked (Safari private mode); auth still works in-memory.
   }
 }
 

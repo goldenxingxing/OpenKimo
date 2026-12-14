@@ -286,13 +286,21 @@ async def _list_models(
             continue
         raw_display_name = item.get("display_name")
         display_name = str(raw_display_name) if raw_display_name else None
+
+        # Some providers serialize capability flags as strings; bool("false")
+        # would otherwise coerce to True.
+        def _as_bool(v: Any) -> bool:
+            if isinstance(v, str):
+                return v.strip().lower() in {"true", "1", "yes"}
+            return v is True or v == 1
+
         result.append(
             ModelInfo(
                 id=str(model_id),
                 context_length=_parse_context_length(item.get("context_length")),
-                supports_reasoning=bool(item.get("supports_reasoning")),
-                supports_image_in=bool(item.get("supports_image_in")),
-                supports_video_in=bool(item.get("supports_video_in")),
+                supports_reasoning=_as_bool(item.get("supports_reasoning")),
+                supports_image_in=_as_bool(item.get("supports_image_in")),
+                supports_video_in=_as_bool(item.get("supports_video_in")),
                 display_name=display_name,
             )
         )

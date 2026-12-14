@@ -27,6 +27,7 @@ export function ToolMessage({ message }: ToolMessageProps) {
   return (
     <div className="my-1 ml-10 rounded-md border bg-muted/20 px-3 py-2">
       <button
+        type="button"
         onClick={() => setExpanded(!expanded)}
         className="flex items-center gap-1.5 text-xs"
       >
@@ -82,7 +83,7 @@ export function ToolMessage({ message }: ToolMessageProps) {
             </pre>
           ) : (
             <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-muted-foreground max-h-96">
-              {message.content == null ? "No content" : JSON.stringify(message.content, null, 2)}
+              {message.content === null || message.content === undefined ? "No content" : JSON.stringify(message.content, null, 2)}
             </pre>
           )}
         </div>

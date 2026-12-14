@@ -131,14 +131,16 @@ async def judge(client, sem, turns, retrieved):
         marks = [m.upper() for m in re.findall(r"[YN]", reply or "", re.I)][: len(hits)]
         total += len(marks)
         good += sum(1 for m in marks if m == "Y")
-        for i, mark in enumerate(marks):
-            if i < TOP_K:
-                at[i][1] += 1
-                at[i][0] += mark == "Y"
+        for i in range(min(len(hits), TOP_K)):
+            at[i][1] += 1  # every retrieved hit was shown; missing mark = N
+            if i < len(marks):
+                at[i][0] += marks[i] == "Y"
     return good, total, at
 
 
 async def main() -> None:
+    if len(sys.argv) < 3:
+        sys.exit("Usage: python benchmarks/dense_vs_lexical.py <store.json> <turns.json>")
     store = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     turns = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
     print(f"记忆库 {len(store)} 条 · 真实发言 {len(turns)} 条 · 每轮 top-{TOP_K}\n")

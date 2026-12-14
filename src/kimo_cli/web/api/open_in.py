@@ -128,7 +128,8 @@ def _mdfind_by_basename(root: Path, name: str) -> Path | None:
     # recent macOS; querying the stem does hit the file. The exact-basename
     # filter below keeps a stem query from matching near-misses.
     query = Path(name).stem or name
-    prefix = str(root) + os.sep
+    root_str = str(root)
+    prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
     best: Path | None = None
     best_depth = -1
     for candidate in _mdfind_matches(query):
@@ -228,7 +229,8 @@ def _mdfind_by_fragments(root: Path, frags: list[str]) -> Path | None:
     """
     if sys.platform != "darwin":
         return None
-    prefix = str(root) + os.sep
+    root_str = str(root)
+    prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
     best: Path | None = None
     best_depth = -1
     queries = {Path(f).stem or f for f in frags}
@@ -264,6 +266,34 @@ def _find_by_basename(root: Path, name: str) -> Path | None:
     if frags is not None:
         return _mdfind_by_fragments(root, frags)
     return None
+
+
+def _mdfind_global_by_basename(root: Path, name: str) -> Path | None:
+    """Find ``name`` anywhere on the disk via Spotlight (sibling-workspace fallback).
+
+    Only runs after the work-directory search failed, so a file the agent
+    actually wrote into its own tree is never shadowed by a same-named file
+    from elsewhere. Among global hits the shallowest path wins — the likeliest
+    project root — and anything under ``root`` is excluded because that tree
+    was already searched exhaustively above.
+    """
+    if sys.platform != "darwin":
+        return None
+    query = Path(name).stem or name
+    root_str = str(root)
+    prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    best: Path | None = None
+    best_depth = -1
+    for candidate in _mdfind_matches(query):
+        path = Path(candidate)
+        if str(path).startswith(prefix):
+            continue
+        if path.name != name or not path.exists():
+            continue
+        depth = len(path.parts)
+        if best is None or depth < best_depth:
+            best, best_depth = path, depth
+    return best
 
 
 def _resolve_path(path: str) -> Path:
@@ -509,10 +539,14 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     # could match an unrelated same-named file and shadow the work-dir
     # search below. They are anchored at the work directory instead.
     for variant in variants:
-        if not Path(variant).expanduser().is_absolute():
+        try:
+            expanded = Path(variant).expanduser()
+        except RuntimeError:
+            continue
+        if not expanded.is_absolute():
             continue
         try:
-            resolved = Path(variant).expanduser().resolve()
+            resolved = expanded.resolve()
         except (OSError, RuntimeError, ValueError):
             # Same degrade-not-500 rule as the work_root resolve below: a
             # symlink loop (RuntimeError) or an embedded NUL (ValueError) in
@@ -586,6 +620,26 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
                 # _find_by_basename can hand back a symlink loop or an
                 # unresolvable entry; degrade to the unresolved path instead
                 # of letting the error escape as a 500.
+                resolved_match = match
+            return ResolvePathResponse(found=True, resolved=str(resolved_match))
+
+    # Sibling-workspace fallback: the reply may cite a file from another
+    # project (``white_glam/docs/...`` from a ``local_agent_work`` session)
+    # that was never registered as a work directory. Spotlight answers across
+    # the whole disk in well under a second, so a same-named file elsewhere
+    # is still the referent. Anything under ``work_root`` is excluded — that
+    # tree was already searched exhaustively above.
+    for variant in variants:
+        match = await asyncio.to_thread(
+            _mdfind_global_by_basename,
+            work_root,
+            Path(variant).name,
+        )
+        if match is not None:
+            try:
+                resolved_match = match.resolve()
+            except (OSError, RuntimeError, ValueError):
+                # Same degrade-not-500 rule as the basename search above.
                 resolved_match = match
             return ResolvePathResponse(found=True, resolved=str(resolved_match))
     return ResolvePathResponse(found=False)

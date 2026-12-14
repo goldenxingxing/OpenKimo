@@ -72,7 +72,7 @@ function InputGroupAddon({
       {...props}
       onClick={(e) => {
         onClick?.(e);
-        if ((e.target as HTMLElement).closest("button")) {
+        if ((e.target as HTMLElement).closest("button, a, input, select, textarea, [role='button']")) {
           return;
         }
         e.currentTarget.parentElement

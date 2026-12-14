@@ -12,6 +12,7 @@ from kimo_cli.wire.serde import deserialize_wire_message, serialize_wire_message
 from kimo_cli.wire.types import (
     ApprovalRequest,
     ApprovalResponse,
+    BackgroundTaskSummary,
     BriefDisplayBlock,
     CompactionBegin,
     CompactionEnd,
@@ -221,6 +222,7 @@ async def test_wire_message_serde():
                     ],
                 },
                 "waiting_on_background": None,
+                "background_tasks": None,
             },
         }
     )
@@ -667,6 +669,7 @@ def test_wire_message_type_alias():
 
     _NON_WIRE_TYPES = {
         WireMessageEnvelope,
+        BackgroundTaskSummary,
         MCPServerSnapshot,
         MCPStatusSnapshot,
         QuestionOption,

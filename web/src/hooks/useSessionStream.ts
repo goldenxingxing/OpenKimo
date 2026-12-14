@@ -134,6 +134,7 @@ import {
 import { getAuthToken } from "@/lib/auth";
 import { shouldClearSubagentRunning } from "./subagent-state";
 import {
+  type BackgroundTaskSummary,
   type ContentPart,
   type TokenUsage,
   type WireMessage,
@@ -361,6 +362,13 @@ type UseSessionStreamReturn = {
    * replace the parked turn instead of queueing.
    */
   waitingOnBackground: boolean;
+  /**
+   * The session's currently running background tasks (subagents and shell),
+   * as last pushed by the worker. Drives the toolbar's live indicator, which
+   * is the only place a user can tell a background subagent is still working
+   * once the turn that started it has ended.
+   */
+  backgroundTasks: BackgroundTaskSummary[];
   /** Current token usage for the active step, if available */
   tokenUsage: TokenUsage | null;
   /** Current step number */
@@ -575,6 +583,11 @@ export function useSessionStream(
   // on background task(s) (TaskOutput block=true). Input may then be sent
   // directly — the server replaces the parked turn instead of refusing busy.
   const [waitingOnBackground, setWaitingOnBackground] = useState(false);
+  // Latest worker-pushed snapshot of running background tasks. Empty by
+  // default; replaced wholesale whenever a StatusUpdate carries the list.
+  const [backgroundTasks, setBackgroundTasks] = useState<
+    BackgroundTaskSummary[]
+  >([]);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage | null>(null);
   const [planMode, setPlanMode] = useState(false);
   const [yolo, setYolo] = useState(false);
@@ -1547,6 +1560,7 @@ export function useSessionStream(
     }
     setAwaitingFirstResponse(false);
     setWaitingOnBackground(false);
+    setBackgroundTasks([]);
     // Reset first turn tracking
     hasTurnStartedRef.current = false;
     firstTurnCompleteCalledRef.current = false;
@@ -1675,11 +1689,16 @@ export function useSessionStream(
           }
 
           case "ToolCallPart": {
-            const tcp = innerPayload as { arguments_part: string };
-            // Find the last running tool-call step and append arguments
+            const tcp = innerPayload as { arguments_part: string; tool_call_id?: string | null };
+            // Route by tool_call_id when the provider interleaves parallel
+            // calls; otherwise append to the most recent running tool call.
             for (let i = steps.length - 1; i >= 0; i--) {
               const step = steps[i];
-              if (step.kind === "tool-call" && step.status === "running") {
+              if (
+                step.kind === "tool-call" &&
+                step.status === "running" &&
+                (!tcp.tool_call_id || step.toolCallId === tcp.tool_call_id)
+              ) {
                 const newArgs = (step.rawArgs ?? "") + tcp.arguments_part;
                 let parsedInput: unknown;
                 try {
@@ -2128,10 +2147,9 @@ export function useSessionStream(
         }
 
         case "ToolCallPart": {
-          if (currentToolCallIdRef.current) {
-            const tc = currentToolCallsRef.current.get(
-              currentToolCallIdRef.current,
-            );
+          const targetId = event.payload.tool_call_id ?? currentToolCallIdRef.current;
+          if (targetId) {
+            const tc = currentToolCallsRef.current.get(targetId);
             if (tc) {
               tc.arguments += event.payload.arguments_part;
 
@@ -2261,9 +2279,15 @@ export function useSessionStream(
                 ...msg,
                 toolCall: {
                   ...msg.toolCall,
-                  state: return_value.is_error
-                    ? ("output-error" as ToolUIPart["state"])
-                    : ("output-available" as ToolUIPart["state"]),
+                  // A background wait that ended because the user sent a new
+                  // message is a designed handoff, not an error: the worker
+                  // marks the compensating result with extras.outcome and the
+                  // card gets a neutral "yielded" finish instead of a red X.
+                  state: return_value.extras?.outcome === "yielded"
+                    ? ("output-yielded" as ToolUIPart["state"])
+                    : return_value.is_error
+                      ? ("output-error" as ToolUIPart["state"])
+                      : ("output-available" as ToolUIPart["state"]),
                   // Aligned with backend ToolReturnValue
                   output: outputStr || undefined,
                   message: messageStr || undefined,
@@ -2727,6 +2751,11 @@ export function useSessionStream(
           const nextWaitingOnBackground = event.payload.waiting_on_background;
           if (typeof nextWaitingOnBackground === "boolean") {
             setWaitingOnBackground(nextWaitingOnBackground);
+          }
+
+          const nextBackgroundTasks = event.payload.background_tasks;
+          if (Array.isArray(nextBackgroundTasks)) {
+            setBackgroundTasks(nextBackgroundTasks);
           }
 
           // Server-side thinking suppression (e.g. Kimo-for-Coding skipping
@@ -3815,8 +3844,19 @@ export function useSessionStream(
       ? new Map(pendingQuestionRequestsRef.current)
       : null;
 
+    const retainedPlanMode = preserveSessionState ? planModeRef.current : null;
+    const retainedYolo = preserveSessionState ? yoloRef.current : null;
+
     awaitingIdleRef.current = false;
     resetState(true);
+    if (retainedPlanMode !== null) {
+      planModeRef.current = retainedPlanMode;
+      setPlanMode(retainedPlanMode);
+    }
+    if (retainedYolo !== null) {
+      yoloRef.current = retainedYolo;
+      setYolo(retainedYolo);
+    }
     if (retainedApprovals) {
       pendingApprovalRequestsRef.current = retainedApprovals;
     }
@@ -4444,6 +4484,7 @@ export function useSessionStream(
     setIsReplayingHistory(false);
     setHistoryLoadedFor(sessionIdRef.current ?? null);
     setWaitingOnBackground(false);
+    setBackgroundTasks([]);
     return () => {
       disconnectRef.current();
     };
@@ -4493,6 +4534,7 @@ export function useSessionStream(
     isAwaitingFirstResponse,
     contextUsage,
     waitingOnBackground,
+    backgroundTasks,
     tokenUsage,
     currentStep,
     isConnected,

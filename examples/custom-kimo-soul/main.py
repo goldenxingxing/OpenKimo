@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shlex
 from pathlib import Path
 from typing import override
 
@@ -79,8 +80,9 @@ class MyBashTool(CallableTool2):
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
-                params.command,
-                shell=True,
+                # Execute directly without a shell so prompt-injected shell
+                # operators (`;`, `|`, `$()`, backticks) are not interpreted.
+                shlex.split(params.command),
                 capture_output=True,
                 text=True,
                 timeout=120,

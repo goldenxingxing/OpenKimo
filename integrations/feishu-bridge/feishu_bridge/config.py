@@ -1,4 +1,5 @@
 """配置加载：config.json（不入库），缺失字段用默认值。"""
+
 from __future__ import annotations
 
 import json
@@ -21,9 +22,12 @@ def load_config(base_dir: Path) -> dict:
     path = base_dir / "config.json"
     if path.exists():
         try:
-            cfg.update(json.loads(path.read_text(encoding="utf-8")))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("config.json root must be a JSON object")
+            cfg.update(data)
         except Exception as e:
-            raise SystemExit(f"配置文件解析失败 {path}: {e}")
+            raise SystemExit(f"配置文件解析失败 {path}: {e}") from e
     if not cfg["feishu_app_id"] or not cfg["feishu_app_secret"]:
         raise SystemExit(
             f"请先在 {path} 填入 feishu_app_id / feishu_app_secret"

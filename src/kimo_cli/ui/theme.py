@@ -312,7 +312,7 @@ def get_diff_colors() -> DiffColors:
 
 
 def _rich_bg(value: str | None, fallback: RichStyle) -> RichStyle:
-    return RichStyle(bgcolor=value) if value else fallback
+    return RichStyle(bgcolor=value) if value is not None else fallback
 
 
 def get_task_browser_style() -> PTKStyle:

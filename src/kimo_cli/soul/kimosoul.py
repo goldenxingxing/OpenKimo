@@ -21,7 +21,7 @@ from kosong.chat_provider import (
     RetryableChatProvider,
 )
 from kosong.message import Message, ThinkPart, ToolCall
-from kosong.tooling import ToolError
+from kosong.tooling import BriefDisplayBlock, ToolError, ToolReturnValue
 from kosong.tooling.empty import EmptyToolset
 from tenacity import (
     RetryCallState,
@@ -449,6 +449,12 @@ class KimoSoul:
         # the start of every turn.
         self._issued_tool_calls: set[str] = set()
         self._completed_tool_calls: set[str] = set()
+        # Set by the wire server when a user prompt replaces a turn parked in
+        # a blocking background wait: the turn ends by design, so the
+        # compensating ToolResult for the interrupted wait must not read as
+        # an error (the red-X path) — the wait yielded, the tasks keep running.
+        # Written through mark_user_takeover/clear_user_takeover only.
+        self._user_takeover_pending = False
         # Snapshot the session's work dir (the user's workspace), not the
         # process cwd. For web-API workers the cwd is OpenKimo's own data
         # directory (Roaming\OpenKimo), where git snapshotting is both wrong
@@ -875,6 +881,25 @@ class KimoSoul:
         """Queue a steer message for injection into the current turn."""
         self._steer_queue.put_nowait(content)
 
+    def mark_user_takeover(self) -> None:
+        """Mark the in-flight cancel as a designed user takeover.
+
+        Called by the wire server when a new user prompt replaces a turn
+        parked in a blocking background wait. The turn's compensating
+        ToolResults then report a neutral yield instead of an error.
+        """
+        self._user_takeover_pending = True
+
+    def clear_user_takeover(self) -> None:
+        """Withdraw a takeover mark whose interrupt did not go through.
+
+        Called by the wire server when the parked turn failed to unwind in
+        time: the takeover was reported as failed, so the mark must not
+        leak into whatever eventually ends the turn — a later stop or an
+        error unwind is a plain cancellation, not a yield.
+        """
+        self._user_takeover_pending = False
+
     async def _consume_pending_steers(self) -> bool:
         """Drain the steer queue and inject as follow-up user messages.
 
@@ -1137,6 +1162,17 @@ class KimoSoul:
             # Only outstanding ids, never re-emitted ones, so a background
             # Agent tool's already-sent dispatch ToolResult is not double-
             # compensated. Sort for deterministic wire order under cancel.
+            # A user prompt that replaced a turn parked in a blocking
+            # background wait (TaskOutput) ends the wait by design — not
+            # a failure. Report it as a neutral yield so the UI does not
+            # paint the wait's tool card with the error red-X; the
+            # background tasks themselves keep running either way.
+            #
+            # Read and clear unconditionally at turn end: the flag must
+            # not leak into the next turn when this turn had no
+            # outstanding tool calls to compensate.
+            takeover = self._user_takeover_pending
+            self._user_takeover_pending = False
             outstanding_tool_calls = self._issued_tool_calls - self._completed_tool_calls
             if outstanding_tool_calls:
                 logger.warning(
@@ -1146,15 +1182,38 @@ class KimoSoul:
                     reason=interrupt_reason or "error",
                 )
                 for tc_id in sorted(outstanding_tool_calls):
-                    wire_send(
-                        ToolResult(
-                            tool_call_id=tc_id,
-                            return_value=ToolError(
-                                message="Tool call was cancelled before returning a result.",
-                                brief="Cancelled",
-                            ),
+                    if takeover:
+                        wire_send(
+                            ToolResult(
+                                tool_call_id=tc_id,
+                                return_value=ToolReturnValue(
+                                    is_error=False,
+                                    output="",
+                                    message=(
+                                        "The wait on background task(s) ended because the user "
+                                        "sent a new message. The background task(s) keep running; "
+                                        "their results will arrive via notifications."
+                                    ),
+                                    display=[
+                                        BriefDisplayBlock(
+                                            text="Yielded to your new message — "
+                                            "background task(s) keep running"
+                                        )
+                                    ],
+                                    extras={"outcome": "yielded"},
+                                ),
+                            )
                         )
-                    )
+                    else:
+                        wire_send(
+                            ToolResult(
+                                tool_call_id=tc_id,
+                                return_value=ToolError(
+                                    message="Tool call was cancelled before returning a result.",
+                                    brief="Cancelled",
+                                ),
+                            )
+                        )
 
             if turn_started and not turn_finished:
                 wire_send(TurnEnd(interrupt_reason=interrupt_reason or "error"))

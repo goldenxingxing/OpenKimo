@@ -28,5 +28,5 @@ fi
 echo "pre-commit: ruff"
 # --no-sync skips installing the project environment, so a fresh clone has
 # no ruff and every commit fails to spawn it. Plain `uv run` syncs on demand.
-uv run ruff check src tests benchmarks
-uv run ruff format --check src tests benchmarks
+uv run --locked ruff check src tests benchmarks
+uv run --locked ruff format --check src tests benchmarks

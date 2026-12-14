@@ -4,7 +4,8 @@ TMP_DIR := $(THIS_DIR)/tmp
 
 # Allow override via environment: RG_VERSION=15.0.0 make download-ripgrep
 RG_VERSION ?= 15.0.0
-# Optional sha256 of the downloaded archive; set it to enforce verification.
+# Optional sha256 of the downloaded archive; defaults to the official
+# ripgrep 15.0.0 release checksums below (assigned after RG_TARGET mapping).
 RG_SHA256 ?=
 OS := $(shell uname -s)
 ARCH := $(shell uname -m | tr '[:upper:]' '[:lower:]')
@@ -50,6 +51,23 @@ endif
 RG_ARCHIVE := ripgrep-$(RG_VERSION)-$(RG_TARGET).$(RG_ARCHIVE_EXT)
 RG_URL := https://github.com/BurntSushi/ripgrep/releases/download/$(RG_VERSION)/$(RG_ARCHIVE)
 
+# Default to the official release SHA-256 unless the caller overrides it.
+ifeq ($(origin RG_SHA256), file)
+  ifeq ($(RG_TARGET),aarch64-apple-darwin)
+    override RG_SHA256 := 98bb2e61e7277ba0ea72d2ae2592497fd8d2940934a16b122448d302a6637e3b
+  else ifeq ($(RG_TARGET),x86_64-apple-darwin)
+    override RG_SHA256 := 44128c733d127ddbda461e01225a68b5f9997cfe7635242a797f645ca674a71a
+  else ifeq ($(RG_TARGET),x86_64-unknown-linux-musl)
+    override RG_SHA256 := 253ad0fd5fef0d64cba56c70dccdacc1916d4ed70ad057cc525fcdb0c3bbd2a7
+  else ifeq ($(RG_TARGET),aarch64-unknown-linux-gnu)
+    override RG_SHA256 := 15f8cc2fab12d88491c54d49f38589922a9d6a7353c29b0a0856727bcdf80754
+  else ifeq ($(RG_TARGET),x86_64-pc-windows-msvc)
+    override RG_SHA256 := 21a98bf42c4da97ca543c010e764cc6dec8b9b7538d05f8d21874016385e0860
+  else ifeq ($(RG_TARGET),aarch64-pc-windows-msvc)
+    override RG_SHA256 := 572709c8770cb7f9385d725cb06d2bcd9537ec24d4dd17b1be1d65a876f8b591
+  endif
+endif
+
 
 .PHONY: download-ripgrep
 download-ripgrep:
@@ -64,7 +82,7 @@ download-ripgrep:
 			curl -L --fail -o "$$ARCHIVE_PATH" "$(RG_URL)"; \
 		else \
 			if command -v wget >/dev/null 2>&1; then \
-				wget -O "$$ARCHIVE_PATH" "$(RG_URL)"; \
+				wget --content-on-error -O "$$ARCHIVE_PATH" "$(RG_URL)"; \
 			else \
 				echo "Error: neither curl nor wget is available" && exit 1; \
 			fi; \
@@ -76,7 +94,7 @@ download-ripgrep:
 			echo "WARNING: RG_SHA256 is unset; the ripgrep archive is not verified" >&2; \
 		fi; \
 		if [ "$(RG_ARCHIVE_EXT)" = "zip" ]; then \
-			ARCHIVE_PATH="$$ARCHIVE_PATH" TMP_DIR="$(TMP_DIR)" python -c "import os, zipfile; zipfile.ZipFile(os.environ['ARCHIVE_PATH']).extractall(os.environ['TMP_DIR'])"; \
+			ARCHIVE_PATH="$$ARCHIVE_PATH" TMP_DIR="$(TMP_DIR)" python3 -c "import os, zipfile; zipfile.ZipFile(os.environ['ARCHIVE_PATH']).extractall(os.environ['TMP_DIR'])"; \
 		else \
 			tar -xzf "$$ARCHIVE_PATH" -C "$(TMP_DIR)"; \
 		fi; \
@@ -132,7 +150,7 @@ download-busybox:
 			curl -L --fail -o "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
 		else \
 			if command -v wget >/dev/null 2>&1; then \
-				wget -O "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
+				wget --content-on-error -O "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
 			else \
 				echo "Error: neither curl nor wget is available" && exit 1; \
 			fi; \

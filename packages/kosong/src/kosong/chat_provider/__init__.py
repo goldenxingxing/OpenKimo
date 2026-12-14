@@ -296,7 +296,7 @@ def parse_retry_after(headers: Mapping[str, Any] | None) -> float | None:
         pass
     try:
         when = parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)

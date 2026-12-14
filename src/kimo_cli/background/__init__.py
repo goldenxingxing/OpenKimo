@@ -13,7 +13,13 @@ from .models import (
 )
 from .status_counts import background_status_counts
 from .store import BackgroundTaskStore
-from .summary import build_active_task_snapshot, format_task, format_task_list, list_task_views
+from .summary import (
+    build_active_task_snapshot,
+    format_progress_lines,
+    format_task,
+    format_task_list,
+    list_task_views,
+)
 from .worker import run_background_task_worker
 
 __all__ = [
@@ -29,6 +35,7 @@ __all__ = [
     "TaskView",
     "background_status_counts",
     "build_active_task_snapshot",
+    "format_progress_lines",
     "format_task",
     "format_task_list",
     "generate_task_id",

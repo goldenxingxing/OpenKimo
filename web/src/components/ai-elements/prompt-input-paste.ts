@@ -127,7 +127,13 @@ export function markAttachments(text: string, indexOf: (id: number) => number | 
 export function nameAttachments(text: string, nameOf: (index: number) => string | undefined): string {
   return text.replace(ATTACHMENT_INDEX_MARKER, (_marker, raw: string) => {
     const name = nameOf(Number(raw));
-    return name === undefined ? "" : `<attachment file="${name.replace(/"/g, "")}"/>`;
+    return name === undefined
+      ? ""
+      : `<attachment file="${name
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")}"/>`;
   });
 }
 
@@ -152,7 +158,7 @@ export function expandPastes(text: string, contentOf: (id: number) => string | u
     const content = contentOf(id);
     if (content === undefined) return token;
     if (!order.has(id)) order.set(id, order.size + 1);
-    return `<pasted_text index="${order.get(id)}">${content}</pasted_text>`;
+    return `<pasted_text index="${order.get(id)}">${content.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pasted_text>`;
   });
 }
 
@@ -212,7 +218,11 @@ export function splitPastedBlocks(message: string): MessageSegment[] {
     if (match.index > last) {
       segments.push({ kind: "text", text: message.slice(last, match.index) });
     }
-    segments.push({ kind: "paste", index: Number(match[1]), content: match[2] });
+    segments.push({
+      kind: "paste",
+      index: Number(match[1]),
+      content: match[2].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"),
+    });
     last = match.index + match[0].length;
   }
   if (last < message.length) {

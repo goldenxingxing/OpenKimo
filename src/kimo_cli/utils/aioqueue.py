@@ -42,14 +42,23 @@ else:
                 try:
                     super().put_nowait(_SHUTDOWN)
                 except asyncio.QueueFull:
-                    self._queue.clear()
-                    super().put_nowait(_SHUTDOWN)
+                    # A full queue means no getters are waiting right now, and
+                    # once drained, get()/get_nowait() observe _shutdown. Never
+                    # clear real items on a graceful (non-immediate) shutdown.
+                    break
+
+        def _requeue_sentinel(self) -> None:
+            # Wake one more waiting getter when the queue held more waiting
+            # getters than maxsize: the sentinel just popped frees a slot.
+            if self._shutdown and getattr(self, "_getters", None):
+                self._enqueue_shutdown(1)
 
         async def get(self) -> T:
             if self._shutdown and self.empty():
                 raise QueueShutDown
             item = await super().get()
             if isinstance(item, _Shutdown):
+                self._requeue_sentinel()
                 raise QueueShutDown
             return item
 
@@ -58,6 +67,7 @@ else:
                 raise QueueShutDown
             item = super().get_nowait()
             if isinstance(item, _Shutdown):
+                self._requeue_sentinel()
                 raise QueueShutDown
             return item
 

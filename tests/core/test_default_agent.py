@@ -361,7 +361,7 @@ When calling explore, specify the desired thoroughness in the prompt:
                         {"type": "null"},
                     ],
                     "default": None,
-                    "description": "Timeout in seconds for the agent task. Foreground: no default timeout (runs until completion), max 3600s (1hr). Background: default from config (15min), max 3600s (1hr). The agent is stopped if it exceeds this limit.",
+                    "description": "Timeout in seconds for the agent task. Foreground: no default timeout (runs until completion), max 3600s (1hr). Background: no default hard cap — a no-progress watchdog warns after 300s and terminates after 600s without subagent output/wire progress. Explicit timeout (max 3600s) acts as a hard cap.",
                 },
             },
             "required": ["description", "prompt"],

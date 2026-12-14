@@ -74,7 +74,9 @@ function EditingItemRow({ item, onDone }: { item: QueuedItem; onDone: () => void
   const editQueueItem = useQueueStore((s) => s.editQueueItem);
 
   const handleSave = useCallback(() => {
-    if (text.trim()) editQueueItem(item.id, text.trim());
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    editQueueItem(item.id, trimmed);
     onDone();
   }, [text, item.id, editQueueItem, onDone]);
 

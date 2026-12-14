@@ -91,7 +91,9 @@ class Terminal(CallableTool2[ShellParams]):
         if not approval_result:
             return approval_result.rejection_error()
 
-        timeout_seconds = float(params.timeout)
+        # Params.timeout is None when unset (the shell tool defaults
+        # foreground execution to 60s); mirror that default here.
+        timeout_seconds = float(params.timeout if params.timeout is not None else 60)
         timeout_label = f"{timeout_seconds:g}s"
         terminal_id: str | None = None
         exit_status: (
@@ -133,10 +135,13 @@ class Terminal(CallableTool2[ShellParams]):
                     )
             except TimeoutError:
                 timed_out = True
-                await self._acp_conn.kill_terminal(
-                    session_id=self._acp_session_id,
-                    terminal_id=terminal_id,
-                )
+                # Best-effort kill: a dropped connection here must not mask the
+                # timeout result; `release_terminal` in `finally` still runs.
+                with suppress(Exception):
+                    await self._acp_conn.kill_terminal(
+                        session_id=self._acp_session_id,
+                        terminal_id=terminal_id,
+                    )
 
             output_response = await self._acp_conn.terminal_output(
                 session_id=self._acp_session_id,

@@ -161,7 +161,8 @@ def main() -> int:
     # Second spin after explicit layout request, in case the first frame
     # was still in the "intrinsic only" state.
     win = controller.window()
-    win.layoutIfNeeded()
+    # layoutIfNeeded is an NSView method; NSWindow does not respond to it.
+    win.contentView().layoutIfNeeded()
     win.contentView().layoutSubtreeIfNeeded()
     _spin(0.8)
 

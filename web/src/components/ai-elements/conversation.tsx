@@ -85,7 +85,8 @@ export const ConversationScrollButton = ({
   return (
     !isAtBottom && (
       <Button
-        aria-label={t("conversation.scrollToBottom")}
+        {...props}
+        aria-label={props["aria-label"] ?? t("conversation.scrollToBottom")}
         className={cn(
           "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full",
           className,
@@ -94,7 +95,6 @@ export const ConversationScrollButton = ({
         size="icon"
         type="button"
         variant="outline"
-        {...props}
       >
         <ArrowDownIcon className="size-4" />
       </Button>

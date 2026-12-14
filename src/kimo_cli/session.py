@@ -112,7 +112,10 @@ class Session:
 
     async def refresh(self) -> None:
         self.title = "Untitled"
-        self.updated_at = self.context_file.stat().st_mtime if self.context_file.exists() else 0.0
+        try:
+            self.updated_at = self.context_file.stat().st_mtime
+        except OSError:
+            self.updated_at = 0.0
 
         if self.state.custom_title:
             self.title = self.state.custom_title

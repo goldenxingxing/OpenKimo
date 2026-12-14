@@ -144,8 +144,11 @@ function truncate(s: string, max: number): string {
 function summarizeUserInput(input: unknown): string {
   if (typeof input === "string") return truncate(input, 120);
   if (Array.isArray(input) && input.length > 0) {
-    const first = input[0] as Record<string, unknown>;
-    return truncate(String(first.text ?? ""), 120);
+    const first = input[0];
+    return truncate(
+      String(first && typeof first === "object" ? (first as Record<string, unknown>).text ?? "" : first ?? ""),
+      120,
+    );
   }
   return "";
 }
@@ -169,7 +172,11 @@ function getSummary(event: WireEvent): string {
       const name = fn.name as string;
       let detail = "";
       try {
-        const args = JSON.parse(fn.arguments as string) as Record<string, unknown>;
+        const parsed: unknown =
+          typeof fn.arguments === "string"
+            ? JSON.parse(fn.arguments)
+            : fn.arguments;
+        const args = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
         if (name === "ReadFile" || name === "ReadMediaFile" || name === "PlanModeReadFile") {
           detail = ` ${args.path}`;
           if (args.line_offset || args.n_lines) detail += ` [${args.line_offset ?? 1}:${(args.n_lines as number) ?? ""}]`;

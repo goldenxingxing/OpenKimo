@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -116,12 +117,16 @@ def parse(raw: str, cap: int) -> list[str]:
 
 
 async def extract(model, client, sample, *, prompt: str, cap: int) -> list[str]:
+    # 线上提示词里有 {today} 占位符（见 carryover.extract.EXTRACTION_PROMPT），
+    # 缺了这个参数 production/wide 两个变体第一轮就 KeyError。
+    today = time.strftime("%Y-%m-%d", time.localtime())
+
     async def one(chunk: str) -> list[str]:
         body = prompt.replace("at most 5 objects", f"at most {cap} objects")
         body = (
-            body.format(conversation=chunk, cap=cap)
+            body.format(conversation=chunk, cap=cap, today=today)
             if "{cap}" in body
-            else body.format(conversation=chunk)
+            else body.format(conversation=chunk, today=today)
         )
         return parse(await model.ask(client, body), cap)
 

@@ -16,7 +16,7 @@ def ensure_new_line() -> None:
     needs_break = True
     if sys.platform == "win32":
         column = _cursor_column_windows()
-        needs_break = column not in (None, 0)
+        needs_break = column not in (None, 1)
     else:
         column = _cursor_column_unix()
         needs_break = column not in (None, 1)

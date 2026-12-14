@@ -677,8 +677,8 @@ async def update_config_toml(
     except HTTPException:
         raise
     except Exception as e:
-        logger.warning(f"Failed to update config.toml: {e}")
-        return UpdateConfigTomlResponse(success=False, error=str(e))
+        logger.warning("Failed to update config.toml: {error}", error=e)
+        return UpdateConfigTomlResponse(success=False, error="Failed to save configuration")
 
     # Config only reaches a session worker when it (re)starts; restart
     # idle workers so provider edits apply to live sessions instead of

@@ -239,6 +239,10 @@ body {
     box-sizing: border-box;
     @apply border-border outline-ring/50;
   }
+  html {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
 
   /* Typography */
   h1 {

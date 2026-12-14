@@ -8,6 +8,7 @@ except ModuleNotFoundError as exc:
 
 import copy
 import json
+import logging
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, Unpack, cast
@@ -92,6 +93,8 @@ from kosong.message import (
     ToolCallPart,
 )
 from kosong.tooling import Tool
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
 
@@ -414,8 +417,18 @@ class Anthropic:
         # pre-4.6 models (Sonnet 4, Sonnet 4.5, Haiku 4.5, Claude 3.x) omit it
         # to avoid 400 validation errors on models that don't accept it.
         budgets: dict[str, int] = {"low": 1024, "medium": 4096, "high": 32_000}
+        budget = budgets[effective]
+        max_tokens = self._generation_kwargs.get("max_tokens")
+        if isinstance(max_tokens, int):
+            # Anthropic requires 1024 <= budget_tokens < max_tokens.
+            if max_tokens < 2048:
+                raise ChatProviderError(
+                    f"Thinking requires max_tokens >= 2048 (got {max_tokens}); "
+                    "increase max_tokens or disable thinking."
+                )
+            budget = min(budget, max_tokens - 1024)
         kwargs: dict[str, Any] = {
-            "thinking": {"type": "enabled", "budget_tokens": budgets[effective]},
+            "thinking": {"type": "enabled", "budget_tokens": budget},
         }
         if _supports_effort_param(self._model):
             kwargs["output_config"] = output_config
@@ -481,6 +494,12 @@ class Anthropic:
                 if part.encrypted is None:
                     # missing signature, strip this thinking block.
                     continue
+                elif part.redacted:
+                    from anthropic.types import RedactedThinkingBlockParam
+
+                    blocks.append(
+                        RedactedThinkingBlockParam(type="redacted_thinking", data=part.encrypted)
+                    )
                 else:
                     blocks.append(
                         ThinkingBlockParam(
@@ -488,6 +507,10 @@ class Anthropic:
                         )
                     )
             else:
+                logger.warning(
+                    "Anthropic provider dropping unsupported content part: %s",
+                    getattr(part, "type", type(part).__name__),
+                )
                 continue
         for tool_call in message.tool_calls or []:
             if tool_call.function.arguments:
@@ -584,7 +607,7 @@ class AnthropicStreamedMessage:
                 case "thinking":
                     yield ThinkPart(think=block.thinking, encrypted=block.signature)
                 case "redacted_thinking":
-                    yield ThinkPart(think="", encrypted=block.data)
+                    yield ThinkPart(think="", encrypted=block.data, redacted=True)
                 case "tool_use":
                     yield ToolCall(
                         id=block.id,
@@ -605,6 +628,7 @@ class AnthropicStreamedMessage:
         # into whichever tool call happened to be pending, appending a server
         # tool's arguments onto a real one and corrupting both.
         ignored_blocks: set[int] = set()
+        tool_call_ids: dict[int, str] = {}
 
         try:
             async with manager as stream:
@@ -622,13 +646,14 @@ class AnthropicStreamedMessage:
                             case "thinking":
                                 yield ThinkPart(think=block.thinking)
                             case "redacted_thinking":
-                                yield ThinkPart(think="", encrypted=block.data)
+                                yield ThinkPart(think="", encrypted=block.data, redacted=True)
                             case "tool_use":
+                                tool_call_ids[event.index] = block.id
                                 yield ToolCall(
                                     id=block.id,
                                     function=ToolCall.FunctionBody(name=block.name, arguments=""),
                                 )
-                            case "server_tool_use" | "web_search_tool_result":
+                            case "server_tool_use" | "web_search_tool_result" | "mcp_tool_use":
                                 # ignore, and remember to ignore its deltas too
                                 ignored_blocks.add(event.index)
                                 continue
@@ -642,7 +667,10 @@ class AnthropicStreamedMessage:
                             case "thinking_delta":
                                 yield ThinkPart(think=delta.thinking)
                             case "input_json_delta":
-                                yield ToolCallPart(arguments_part=delta.partial_json)
+                                yield ToolCallPart(
+                                    arguments_part=delta.partial_json,
+                                    tool_call_id=tool_call_ids.get(event.index),
+                                )
                             case "signature_delta":
                                 yield ThinkPart(think="", encrypted=delta.signature)
                             case "citations_delta":

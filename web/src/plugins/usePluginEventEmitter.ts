@@ -35,6 +35,9 @@ export function usePluginEventEmitter() {
   const activeSubagentsRef = useRef<Map<string, { agentType: string | null; parentToolCallId: string }>>(new Map());
   // Track agent ToolCall events for subagent:stop cleanup
   const pendingAgentToolCallsRef = useRef<Map<string, { toolCallId: string; agentType: string | null }>>(new Map());
+  // Maps a subagent's parent tool_call_id to its canonical agent_id once the
+  // SubagentEvent TurnBegin arrives, so start/stop/cluster all use one id.
+  const toolCallToAgentRef = useRef<Map<string, string>>(new Map());
   // Accumulates ALL agents seen in the current turn (ToolCall + SubagentEvent paths)
   // NOT cleared by ToolResult, only by TurnBegin/StepInterrupted or after cluster fires
   const clusterWindowAgentsRef = useRef<Map<string, { agentId: string; agentType: string | null }>>(new Map());
@@ -139,8 +142,11 @@ export function usePluginEventEmitter() {
             const toolCallId = tc.payload.id;
             pendingAgentToolCallsRef.current.set(toolCallId, { toolCallId, agentType });
             // Add to cluster window — persists for the whole turn so sequential
-            // background agents (launched in separate LLM steps) are counted
-            clusterWindowAgentsRef.current.set(toolCallId, { agentId: toolCallId, agentType });
+            // background agents (launched in separate LLM steps) are counted.
+            // If SubagentEvent already supplied the canonical agent_id, keep
+            // that key instead of registering the same agent a second time.
+            const canonicalId = toolCallToAgentRef.current.get(toolCallId) ?? toolCallId;
+            clusterWindowAgentsRef.current.set(canonicalId, { agentId: canonicalId, agentType });
 
             emit({
               type: "subagent:start",
@@ -164,8 +170,11 @@ export function usePluginEventEmitter() {
             emit({
               type: "subagent:stop",
               sessionId,
-              agentId: tr.payload.tool_call_id,
+              agentId:
+                toolCallToAgentRef.current.get(tr.payload.tool_call_id) ??
+                tr.payload.tool_call_id,
             });
+            toolCallToAgentRef.current.delete(tr.payload.tool_call_id);
           }
           break;
         }
@@ -212,6 +221,7 @@ export function usePluginEventEmitter() {
 
           if (innerType === "TurnBegin") {
             const agentType = sub.payload.subagent_type ?? null;
+            if (parentToolCallId) toolCallToAgentRef.current.set(parentToolCallId, agentId);
             activeSubagentsRef.current.set(agentId, { agentType, parentToolCallId });
             // The ToolCall path already registered this agent under its tool
             // call id. Replace that entry instead of adding a second one —
@@ -245,6 +255,7 @@ export function usePluginEventEmitter() {
         case "TurnBegin": {
           activeSubagentsRef.current.clear();
           pendingAgentToolCallsRef.current.clear();
+          toolCallToAgentRef.current.clear();
           clusterWindowAgentsRef.current.clear();
           clusterEmittedRef.current = false;
           if (clusterTimerRef.current) {
@@ -255,9 +266,11 @@ export function usePluginEventEmitter() {
           break;
         }
 
+        case "TurnEnd":
         case "StepInterrupted": {
           activeSubagentsRef.current.clear();
           pendingAgentToolCallsRef.current.clear();
+          toolCallToAgentRef.current.clear();
           clusterWindowAgentsRef.current.clear();
           clusterEmittedRef.current = false;
           if (clusterTimerRef.current) {

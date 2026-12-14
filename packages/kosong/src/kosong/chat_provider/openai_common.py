@@ -51,7 +51,15 @@ def close_openai_client(client: AsyncOpenAI) -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        if hasattr(result, "close"):
+        # No running loop: closing a coroutine without awaiting it never runs
+        # the body, so the underlying HTTP client would leak. Drive it to
+        # completion on a temporary loop instead.
+        if inspect.iscoroutine(result):
+            try:
+                asyncio.run(cast(Awaitable[object], result))
+            except Exception:
+                return
+        elif hasattr(result, "close"):
             result.close()  # type: ignore[attr-defined]
         return
     loop.create_task(_drain_awaitable(cast(Awaitable[object], result)))

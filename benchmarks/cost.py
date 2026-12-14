@@ -83,6 +83,9 @@ def measure_ours(turns, queries):
         times.append((time.perf_counter() - t0) * 1000)
 
     # The claim being checked: a write does not cost a rebuild.
+    if not queries:
+        print("No queries selected; skipping cost benchmark.")
+        return 0.0, 0.0, 0, 0.0
     entries.append(MemoryEntry(kind="project", scope="persistent", content="新增一条记忆"))
     src.write_text("x" * (len(turns) + 1), encoding="utf-8")
     t0 = time.perf_counter()

@@ -80,7 +80,7 @@
               };
               pythonSet = (callPackage pyproject-nix.build.packages { inherit python; }).overrideScope (
                 lib.composeManyExtensions [
-                  pyproject-build-systems.overlays.wheel
+                  pyproject-build-systems.overlays.default
                   overlay
                   extraBuildOverlay
                 ]
@@ -92,6 +92,7 @@
               version = pyproject.project.version;
 
               dontUnpack = true;
+              dontBuild = true;
 
               nativeBuildInputs = [ makeWrapper ];
               buildInputs = [ ripgrep ];

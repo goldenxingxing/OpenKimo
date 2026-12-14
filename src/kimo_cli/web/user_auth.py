@@ -11,8 +11,9 @@ from kimo_cli import logger
 from kimo_cli.web.auth import parse_bearer_token
 from kimo_cli.web.db.crud import get_user_session
 from kimo_cli.web.db.database import get_db
+from kimo_cli.web.session_policy import COOKIE_NAME
 
-_COOKIE_NAME = "kimo_session"
+_COOKIE_NAME = COOKIE_NAME
 
 
 def session_token_from_connection(connection: HTTPConnection) -> str | None:

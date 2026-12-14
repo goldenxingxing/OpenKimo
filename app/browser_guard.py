@@ -112,7 +112,7 @@ class BrowserGuard:
             # Build environment-aware identity
             locale = os.getenv("CHROME_LOCALE", "zh-CN")
             tz = os.getenv("TZ", "Asia/Shanghai")
-            chromium_version = _get_chromium_version()
+            chromium_version = await asyncio.to_thread(_get_chromium_version)
             user_agent = _build_user_agent(chromium_version, locale)
             ua_ch = _build_ua_ch_headers(chromium_version)
 
@@ -420,7 +420,7 @@ class BrowserCDPGuard:
 
             return await asyncio.wait_for(wait_for_response(), timeout)
 
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             logger.error(f"CDP 命令超时: {command} (id={message['id']})")
             return None
         except websockets.exceptions.ConnectionClosed:
@@ -503,7 +503,8 @@ class BrowserCDPGuard:
                 await asyncio.sleep(0.5 * ((1.2) ** (count + 1)))
 
                 # 检查浏览器是否成功启动
-                if not self._is_browser_running():
+                # to_thread：requests.get 带 5s 超时，直接调会把事件循环停住。
+                if not await asyncio.to_thread(self._is_browser_running):
                     count += 1
                     self.browser_process.kill()
                     # wait() 之后进程才真正被回收；不 wait 的话每次重试和每次
@@ -557,7 +558,11 @@ class BrowserCDPGuard:
     async def get_cdp_tabs(self):
         """获取所有标签页"""
         try:
-            response = requests.get(f"{self.cdp_url}/json/list", timeout=5)
+            # to_thread：同步 requests 调用带 5s 超时，监控循环每轮都走这里，
+            # 直接调会在 CDP 无响应时把事件循环按住。
+            response = await asyncio.to_thread(
+                requests.get, f"{self.cdp_url}/json/list", timeout=5
+            )
             if response.status_code != 200:
                 raise ValueError(f"获取标签页失败，状态码: {response.status_code}")
 
@@ -571,8 +576,12 @@ class BrowserCDPGuard:
         """打开新标签页"""
         try:
             # 使用 PUT 方法创建新标签页
-            response = requests.put(
-                f"{self.cdp_url}/json/new", json={"url": url}, timeout=5
+            # to_thread：同 get_cdp_tabs，别把事件循环按住。
+            response = await asyncio.to_thread(
+                requests.put,
+                f"{self.cdp_url}/json/new",
+                json={"url": url},
+                timeout=5,
             )
             if response.status_code != 200:
                 logger.error(response.text)

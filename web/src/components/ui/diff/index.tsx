@@ -56,7 +56,14 @@ function hastToReact(
 
 function highlight(code: string, lang: string): React.ReactNode[] {
   const id = `${lang}:${code}`;
-  const tree = refractor.highlight(code, lang);
+  let tree: ReturnType<typeof refractor.highlight>;
+  try {
+    tree = refractor.highlight(code, lang);
+  } catch {
+    // guessLang() can return languages refractor does not bundle (e.g.
+    // mermaid, csv, gitignore); fall back to unhighlighted plain text.
+    return [code];
+  }
   const nodes = tree.children.map((c, i) => hastToReact(c, `${id}-${i}`));
   return nodes;
 }
@@ -95,10 +102,12 @@ export const Diff: React.FC<DiffProps> = ({
   hunks,
   className,
   children,
+  type: _fileType,
   ...props
 }) => {
+  const contextValue = React.useMemo(() => ({ language }), [language]);
   return (
-    <DiffContext.Provider value={{ language }}>
+    <DiffContext.Provider value={contextValue}>
       <table
         {...props}
         className={cn(

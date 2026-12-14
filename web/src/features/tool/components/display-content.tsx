@@ -864,6 +864,13 @@ function isImageSearchByImageResult(
 
   const first = data[0] as Record<string, unknown> | null;
   return (
+    data.every(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).link === "string" &&
+        typeof (item as Record<string, unknown>).title === "string",
+    ) &&
     typeof first === "object" &&
     first !== null &&
     "link" in first &&

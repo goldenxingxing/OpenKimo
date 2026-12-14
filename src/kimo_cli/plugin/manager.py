@@ -113,9 +113,14 @@ def install_plugin(
             dest.rename(backup)
         try:
             staging_plugin.rename(dest)
-        except Exception:
+        except Exception as swap_err:
             if backup is not None:
-                backup.rename(dest)
+                try:
+                    backup.rename(dest)
+                except OSError as rollback_err:
+                    raise RuntimeError(
+                        f"Plugin swap failed ({swap_err}) and rollback failed ({rollback_err})"
+                    ) from swap_err
             raise
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)

@@ -90,6 +90,7 @@
     "placeholderConnecting": "Connecting...",
     "placeholderStarting": "Starting environment...",
     "placeholderFollowUp": "Add a follow-up message...",
+    "placeholderWaitingBackground": "Waiting on background tasks — you can send a message...",
     "placeholderDefault": "Ask anything, / for commands, @ to mention files",
     "uploadingBadge": "Uploading files…",
     "expandInput": "Expand input",
@@ -332,6 +333,17 @@
     "submitting": "Submitting...",
     "submit": "Submit",
     "next": "Next"
+  },
+  "bgTasks": {
+    "toggle": "{{count}} background tasks running",
+    "count_one": "{{count}} Background",
+    "count_other": "{{count}} Background",
+    "kind": {
+      "bash": "Shell",
+      "agent": "Subagent"
+    },
+    "stalled": "Stalled",
+    "expected": "est. {{duration}}"
   },
   "queue": {
     "edit": "Edit",

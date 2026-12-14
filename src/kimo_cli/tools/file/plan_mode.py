@@ -33,7 +33,12 @@ def inspect_plan_edit_target(
         )
 
     canonical_plan_path = KaosPath(str(plan_path)).canonical()
-    if str(path) != str(canonical_plan_path):
+    # Canonicalize both sides: callers may pass a relative path or one with
+    # `..` segments (the edit tools canonicalize after this check).
+    canonical_target = (
+        path.canonical() if isinstance(path, KaosPath) else KaosPath(str(path)).canonical()
+    )
+    if str(canonical_target) != str(canonical_plan_path):
         return ToolError(
             message=(
                 "Plan mode is active. You may only edit the current plan file: "

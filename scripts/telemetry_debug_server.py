@@ -64,7 +64,14 @@ class TelemetryHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"ok\n")
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length")
+            return
+        if length < 0 or length > 16 * 1024 * 1024:
+            self.send_error(413, "Payload too large")
+            return
         raw_body = self.rfile.read(length)
 
         try:

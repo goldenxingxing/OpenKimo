@@ -28,6 +28,10 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("KIMO_SHARE_DIR", str(tmp_path))
     monkeypatch.setenv("KIMO_USE_CONTAINERS", "false")
     monkeypatch.delenv("KIMO_WEB_SESSION_TOKEN", raising=False)
+    # A developer shell running inside the desktop app exports this; local
+    # owner bypass would authenticate even the expired-cookie request and the
+    # 401 assertions below could never fire.
+    monkeypatch.delenv("KIMO_WEB_LOCAL_OWNER", raising=False)
     # The initial admin password is random unless it is set explicitly; a
     # test must not depend on a published default.
     monkeypatch.setenv("KIMO_INITIAL_ADMIN_PASSWORD", _TEST_ADMIN_PASSWORD)

@@ -355,8 +355,12 @@ export function AdminPage({ currentUser }: AdminPageProps) {
       const toml: ConfigToml = await apiClient.config.getConfigTomlApiConfigTomlGet();
       setTomlContent(toml.content);
       setTomlPath(toml.path);
+      setTomlError(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("models.tomlLoadFailed"));
+      const message = err instanceof Error ? err.message : t("models.tomlLoadFailed");
+      setTomlPath("");
+      setTomlError(message);
+      toast.error(message);
     }
   }, [t]);
 
@@ -696,7 +700,13 @@ export function AdminPage({ currentUser }: AdminPageProps) {
             )}
 
             {/* Config.toml editor dialog */}
-            <Dialog open={isEditingToml} onOpenChange={setIsEditingToml}>
+            <Dialog
+              open={isEditingToml}
+              onOpenChange={(open) => {
+                setIsEditingToml(open);
+                if (!open) setTomlError(null);
+              }}
+            >
               <DialogContent className="max-w-3xl">
                 <DialogHeader>
                   <DialogTitle>{t("models.editConfig")}</DialogTitle>
@@ -721,7 +731,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
                   <Button type="button" variant="outline" onClick={() => setIsEditingToml(false)} disabled={isSavingToml}>
                     {t("actions.cancel")}
                   </Button>
-                  <Button type="button" onClick={handleSaveToml} disabled={isSavingToml}>
+                  <Button type="button" onClick={handleSaveToml} disabled={isSavingToml || !tomlPath}>
                     {isSavingToml ? <><Loader2 className="animate-spin size-4" />{t("actions.saving")}</> : t("models.saveConfig")}
                   </Button>
                 </DialogFooter>

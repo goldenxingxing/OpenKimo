@@ -195,7 +195,7 @@ function sanitizeCodeForLineNumbers(raw: string): {
   }
   const numbers: number[] = new Array(lines.length)
     .fill(0)
-    .map((_, i) => (firstIdx >= 0 ? firstNum + (i - firstIdx) : i + 1));
+    .map((_, i) => Math.max(1, firstIdx >= 0 ? firstNum + (i - firstIdx) : i + 1));
 
   const stripped = lines.map((l) => l.replace(re, "")).join("\n");
   return { code: stripped, hadLineNumbers: true, numbers };

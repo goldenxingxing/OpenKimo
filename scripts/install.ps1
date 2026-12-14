@@ -5,13 +5,23 @@ function Install-Uv {
   # refuse an empty or unexpected response. Piping a live network response
   # straight into Invoke-Expression runs whatever the endpoint returns.
   $installer = Join-Path $env:TEMP "uv-install.ps1"
-  $installerScript = Invoke-RestMethod -Uri "https://astral.sh/uv/install.ps1"
+  # Pin the installer release and verify its SHA-256 before executing.
+  $installerUrl = "https://astral.sh/uv/0.13.15/install.ps1"
+  $expectedSha256 = "ab1a3b4b52f2dd7637847cfab4e04f8d83b3b9f300e343dca89b69e1d67263ee"
+  $installerScript = Invoke-RestMethod -Uri $installerUrl
   if (-not $installerScript -or $installerScript.Length -lt 100 -or $installerScript -notmatch 'uv') {
     throw "Refusing to run an unexpected uv installer payload"
   }
   Set-Content -Path $installer -Value $installerScript -Encoding UTF8
-  Write-Host "uv installer saved to $installer"
-  & $installer
+  try {
+    $actualSha256 = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualSha256 -ne $expectedSha256) {
+      throw "uv installer SHA-256 mismatch (expected $expectedSha256, got $actualSha256)"
+    }
+    & $installer
+  } finally {
+    Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
+  }
 
   # Update the PATH environment variable for the current session
   $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')

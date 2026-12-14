@@ -109,10 +109,14 @@ def normalize_mcp_document(document: dict[str, Any]) -> dict[str, Any]:
 
 def _read_mcp_document() -> dict[str, Any]:
     mcp_file = get_global_mcp_config_file()
-    if not mcp_file.exists():
-        return {"mcpServers": {}}
     try:
-        document = json.loads(mcp_file.read_text(encoding="utf-8"))
+        if not mcp_file.exists():
+            return {"mcpServers": {}}
+        raw = mcp_file.read_text(encoding="utf-8")
+    except OSError as e:
+        raise MCPConfigFileError(f"Failed to read MCP config file '{mcp_file}': {e}") from e
+    try:
+        document = json.loads(raw)
     except json.JSONDecodeError as e:
         raise MCPConfigFileError(f"Invalid JSON in MCP config file '{mcp_file}': {e}") from e
     except UnicodeDecodeError as e:
@@ -198,6 +202,7 @@ def save_mcp_document(document: dict[str, Any]) -> None:
             current = _read_mcp_document()
             if current != document.base:
                 normalized = _merge_changes(document.base, normalized, current)
+        validate_mcp_document(normalized)
         save_mcp_text(json.dumps(normalized, indent=2, ensure_ascii=False))
 
 
@@ -230,7 +235,7 @@ def save_mcp_text(content: str) -> None:
                     os.close(dir_fd)
     finally:
         # Gone already on the success path, where os.replace moved it.
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):
             os.unlink(temp_name)
 
 

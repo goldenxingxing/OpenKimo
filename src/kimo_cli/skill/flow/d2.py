@@ -328,7 +328,7 @@ def _parse_node_id(text: str, line_no: int, *, allow_inline_label: bool) -> str:
 
 def _is_property_path(node_id: str) -> bool:
     parts = [part for part in node_id.split(".") if part]
-    return any(part in _PROPERTY_SEGMENTS or part.startswith("style") for part in parts)
+    return any(part in _PROPERTY_SEGMENTS for part in parts)
 
 
 def _parse_label(text: str, line_no: int) -> str:

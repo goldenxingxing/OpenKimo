@@ -18,7 +18,7 @@ export function suggestSlug(title: string): string {
     .trim()
     .replace(SLUG_BREAK, "-")
     .replace(REPEATED_HYPHENS, "-")
-    .replace(EDGE_HYPHENS, "");
+    .replace(EDGE_HYPHENS, "") || "untitled";
 }
 
 /** Comma-separated, either width of comma; blanks and repeats dropped, order kept. */

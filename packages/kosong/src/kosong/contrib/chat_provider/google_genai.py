@@ -682,6 +682,15 @@ def message_to_google_genai(message: Message) -> Content:
             "to preserve tool-call ordering and tool-response packing."
         )
 
+    if role == "system":
+        # GoogleGenAI does not support system messages in the conversation
+        # (Content.role accepts only "user" and "model"). Map it to a special
+        # user message, like the Anthropic provider does.
+        return Content(
+            role="user",
+            parts=[Part.from_text(text=f"<system>{message.extract_text(sep='\n')}</system>")],
+        )
+
     # GoogleGenAI uses: "user" and "model" (not "assistant")
     google_genai_role = "model" if role == "assistant" else role
     parts: list[Part] = []

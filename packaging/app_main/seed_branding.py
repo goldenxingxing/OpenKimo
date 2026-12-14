@@ -77,6 +77,8 @@ def _load_seed(p: AppPaths) -> dict[str, str] | None:
     except (OSError, ValueError) as e:
         log.warning("brand.json unreadable: %s", e)
         return None
+    if not isinstance(data, dict):
+        return None
     seed = data.get("branding_seed")
     if not isinstance(seed, dict):
         return None
@@ -87,6 +89,8 @@ def _load_legacy_asset_hashes(p: AppPaths) -> frozenset[str]:
     try:
         data = json.loads(p.brand_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(data, dict):
         return frozenset()
     values = data.get("branding_legacy_asset_sha256")
     if not isinstance(values, list):
@@ -115,7 +119,11 @@ def _data_url_sha256(value: str) -> str | None:
 def _connect(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db))
-    conn.execute(_CREATE_BRANDING_TABLE)
+    try:
+        conn.execute(_CREATE_BRANDING_TABLE)
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 

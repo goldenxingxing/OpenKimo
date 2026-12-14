@@ -1,7 +1,9 @@
 """飞书用户 open_id -> OpenKimo session_id 映射持久化。"""
+
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -23,10 +25,14 @@ class SessionMap:
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
+            # 原子写：先写同目录临时文件再 os.replace，避免进程中途崩溃把
+            # JSON 截成半个文件——下次 _load() 会静默重置为 {}，丢掉全部映射。
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(
                 json.dumps(self._map, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp, self.path)
         except Exception as e:
             print(f"[session_map] persist failed: {e}")
 
