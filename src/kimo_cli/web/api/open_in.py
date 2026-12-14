@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Literal
@@ -294,6 +295,118 @@ def _mdfind_global_by_basename(root: Path, name: str) -> Path | None:
         if best is None or depth < best_depth:
             best, best_depth = path, depth
     return best
+
+
+def _windows_install_runtime_anchor() -> Path | None:
+    """The OpenKimo install-root ``runtime`` directory, if detectable.
+
+    When the agent cites a bare directory name like ``runtime/``, the most
+    likely referent is the OpenKimo installation's own ``runtime`` directory
+    — the agent routinely talks about the program it is running inside.
+    That directory is derivable from ``sys.executable``: a packaged install
+    places the interpreter at ``<install-root>/runtime/python/python.exe``,
+    so ``runtime`` is two levels up. Checking it first makes the Windows
+    global search land on the real target instantly instead of wandering a
+    whole disk full of unrelated same-named directories (Feishu, torch,
+    anaconda … all ship a ``runtime``).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        exe = Path(sys.executable).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    runtime = exe.parent.parent
+    if runtime.name.lower() == "runtime" and runtime.is_dir():
+        return runtime
+    return None
+
+
+def _enumerate_windows_drives() -> list[Path]:
+    """The fixed drive roots of this machine, e.g. ``[C:\\, D:\\]``.
+
+    ``os.environ`` variables like ``%USERPROFILE%`` cannot be trusted here:
+    a user profile can live on a non-system drive (D:) while the env var
+    points at C: — the OpenKimo install in question lives under
+    ``D:\\Users\\...`` while ``USERPROFILE=C:\\Users\\...``. Only an actual
+    enumeration of the mounted drives sees the real target.
+    """
+    try:
+        proc = subprocess.run(
+            ["wmic", "logicaldisk", "get", "name"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    drives: list[Path] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if len(line) == 2 and line[1] == ":":
+            drives.append(Path(line + os.sep))
+    return drives
+
+
+def _windows_global_by_basename(name: str) -> Path | None:
+    """Find ``name`` across the machine on Windows (Spotlight-less fallback).
+
+    macOS has Spotlight (``mdfind``) to answer a whole-disk same-name search
+    in milliseconds; Windows has no equivalent index available here, so this
+    walks a bounded set of high-probability roots. The OpenKimo install root
+    is tried first because an agent citing ``runtime/`` is usually talking
+    about the program it is running inside. A bounded BFS over the user
+    profile directories on each drive covers the general case; both the
+    anchor and the walk respect a wall-clock budget so the click stays
+    snappy.
+    """
+    deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+
+    # The install root first: an agent citing ``runtime/`` usually means the
+    # OpenKimo installation's own runtime, which answers instantly.
+    anchor = _windows_install_runtime_anchor()
+    if anchor is not None:
+        if anchor.name.lower() == name.lower():
+            return anchor
+        candidate = anchor / name
+        if candidate.exists():
+            return candidate
+        hit = _bfs_by_basename(anchor, name)
+        if hit is not None:
+            return hit
+
+    # General case: bounded walk over the current user's profile on every
+    # drive, preferring the locations where a program install is likely.
+    user = os.environ.get("USERNAME", "")
+    roots: list[Path] = []
+    for drive in _enumerate_windows_drives():
+        if user:
+            roots += [
+                drive / "Users" / user / "AppData" / "Local" / "Programs",
+                drive / "Users" / user / "AppData" / "Local",
+                drive / "Users" / user / "AppData" / "Roaming",
+                drive / "Users" / user,
+            ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        hit = _bfs_by_basename(root, name)
+        if hit is not None:
+            return hit
+        if time.monotonic() > deadline:
+            return None
+    return None
+
+
+def _global_by_basename(root: Path, name: str) -> Path | None:
+    """Whole-disk same-name search, dispatched by platform.
+
+    macOS answers through Spotlight (``mdfind``); Windows has no such index
+    here, so it walks a bounded root set anchored at the OpenKimo install.
+    """
+    if sys.platform == "win32":
+        return _windows_global_by_basename(name)
+    return _mdfind_global_by_basename(root, name)
 
 
 def _resolve_path(path: str) -> Path:
@@ -631,7 +744,7 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     # tree was already searched exhaustively above.
     for variant in variants:
         match = await asyncio.to_thread(
-            _mdfind_global_by_basename,
+            _global_by_basename,
             work_root,
             Path(variant).name,
         )

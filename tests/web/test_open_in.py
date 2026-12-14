@@ -482,6 +482,76 @@ async def test_resolve_reports_missing_without_work_dir(tmp_path) -> None:
 
 
 @pytest.mark.anyio
+async def test_windows_global_fallback_finds_install_runtime(tmp_path, monkeypatch) -> None:
+    """On Windows the whole-disk fallback must land on the OpenKimo install
+    root's own ``runtime`` directory when the agent cites ``runtime/`` — the
+    reported failure: the literal path (work_dir + runtime) does not exist,
+    the work-dir tree has no ``runtime``, and the mdfind path is macOS-only.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+
+    install_runtime = tmp_path / "Programs" / "OpenKimo" / "runtime"
+    install_runtime.mkdir(parents=True)
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(
+        open_in_api, "_windows_install_runtime_anchor", lambda: install_runtime
+    )
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "runtime"), work_dir=str(work_dir))
+    )
+
+    assert response.found is True
+    assert response.resolved == str(install_runtime.resolve())
+
+
+@pytest.mark.anyio
+async def test_windows_global_fallback_returns_none_when_missing(tmp_path, monkeypatch) -> None:
+    """A plain missing name stays missing on Windows: the fallback walks a
+    bounded root set and answers only for a name it actually resolves.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: None)
+    monkeypatch.setattr(open_in_api, "_enumerate_windows_drives", lambda: [])
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "gone.md"), work_dir=str(work_dir))
+    )
+
+    assert response.found is False
+    assert response.resolved is None
+
+
+@pytest.mark.anyio
+async def test_windows_global_fallback_never_shadows_work_dir_tree(tmp_path, monkeypatch) -> None:
+    """The Windows global fallback must not surface a same-named dir from
+    elsewhere while one under the work directory is the real referent.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    nested = work_dir / "output" / "runtime"
+    nested.mkdir(parents=True)
+    # A decoy runtime lives outside the work dir (the install root).
+    outside = tmp_path / "Programs" / "OpenKimo" / "runtime"
+    outside.mkdir(parents=True)
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: outside)
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "runtime"), work_dir=str(work_dir))
+    )
+
+    # The work-dir tree search runs first; its answer always wins.
+    assert response.found is True
+    assert response.resolved == str(nested.resolve())
+
+
+@pytest.mark.anyio
 async def test_resolve_finds_a_sibling_project_outside_the_work_dir(tmp_path, monkeypatch) -> None:
     """The reported failure: a session works in `local_agent_work` while the
     reply cites a file from `white_glam` — a sibling project never registered
