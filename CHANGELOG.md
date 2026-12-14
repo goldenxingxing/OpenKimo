@@ -8,22 +8,22 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **后台任务看门狗**：后台代理/Shell 任务带输出活动看门狗（`worker_stall_warn_s` / `worker_stall_kill_s`），卡死先告警（`task.stalled`，附诊断信息）再超时终止；agent runner 的卡死异常（`_AgentStalledError`）与任务级超时分离，`reset_watchdog` 可刷新计时，避免误杀长任务。
-- **等待后台任务时直接插话**：用户提示词可接管被 park 的 turn（`can_replace_parked_turn`），不再因后台完成抢占未决的审批弹窗；插话经 kimosoul 用户接管（`mark_user_takeover` / `clear_user_takeover`）与设计性取消区分开。
-- **工具调用取消补偿**：被取消的工具调用在错误卸载时补偿（tool call cancelled before returning），不再残留悬挂中的工具调用。
-- **wire 记录器同步**：合并消息发布与落盘计数对齐，客户端回放前 `wait_recorder_synced` 等待记录器写完；记录器退出时解除全部等待，避免挂起。
-- **重连回放准备**：Web 会话重连回放前 `prepare_replay` flush 未落盘消息并清空回放积压，回放不再滞后。
+- **Background task watchdog**: worker stall warn/kill watchdog (`worker_stall_warn_s` / `worker_stall_kill_s`) with diagnostics; the agent runner separates `_AgentStalledError` from task timeout; `reset_watchdog` refreshes the timer so slow tasks are not mis-killed.
+- **Interrupt while waiting on a background task**: user prompts can take over a parked turn (`can_replace_parked_turn`), no longer clobbering a pending approval draft; kimosoul user-takeover marking (`mark_user_takeover` / `clear_user_takeover`) distinguishes it from a designed cancel.
+- **Tool-call cancel compensation**: cancelled tool calls are compensated on error unwind (tool call cancelled before returning a result), no stale in-flight tool calls left behind.
+- **Wire recorder sync**: merged-message publish/write counts are aligned; clients call `wait_recorder_synced` before replay; recorder exit unblocks every waiter instead of hanging.
+- **Reconnect replay prep**: `prepare_replay` flushes pending messages and clears the replay backlog before a reconnect replay, so replay no longer lags.
 
 ### Fixed
 
-- **tooling 分支匹配**：`_branch_accepts` 修复——JSON schema 分支接受判定不再误拒（递归分支、数组分支正确匹配）；`display_block` 注册加既有检查，同名重复注册不再覆盖。
-- **前端代码高亮回退**：未知语言（mermaid、csv、gitignore 等）不再使代码高亮抛错，回退为纯文本；注释高亮 hover 样式修复。
-- **打包最低 macOS 校验**：`_macho_min_os` 只收 LC_BUILD_VERSION 的 `minos`（部署下限），排除 SDK `version`（如 1267.0），不再误判全部二进制超标而拒绝打包。
-- **CI 工作流校准**：ci-docs / ci-kimo-cli / docs-pages / release 工作流适应当前仓库布局，版本对比（BASE/HEAD）与 Ruff / Pyright 关卡校准到能拦真缺陷的规则集。
+- **Tooling branch matching**: `_branch_accepts` no longer mis-rejects schema branches (recursive and array branches matched correctly); `display_block` registration guards against duplicate names instead of overwriting.
+- **Code highlight fallback**: unknown languages (mermaid, csv, gitignore, …) fall back to plain text instead of throwing; comment-highlight hover style fixed.
+- **Packaging min-macOS check**: `_macho_min_os` reads only the LC_BUILD_VERSION `minos` (deployment floor), excluding the SDK `version` (e.g. 1267.0) that was mis-treated as a minos and rejected every binary.
+- **CI workflow calibration**: ci-docs / ci-kimo-cli / docs-pages / release workflows match the current repository layout; BASE/HEAD version compare and Ruff / Pyright gates calibrated.
 
 ### Changed
 
-- **venvstacks 构建**：`venvstacks.resolved.toml` 改为构建时生成（不再入库），打包依赖锁定收敛到构建流程。
+- **venvstacks build**: `venvstacks.resolved.toml` is generated at build time (no longer committed).
 
 ## [v0.5.1] — 2026-11-18
 
