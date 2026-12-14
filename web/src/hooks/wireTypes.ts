@@ -98,6 +98,8 @@ export type ContentPartEvent = {
     audio_url?: { url: string; id?: string | null };
     video_url?: { url: string; id?: string | null };
     encrypted?: string | null;
+    /** The agent's working directory when this part was produced. */
+    cwd?: string | null;
   };
 };
 

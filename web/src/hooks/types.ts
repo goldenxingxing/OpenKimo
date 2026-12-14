@@ -58,6 +58,8 @@ export type LiveMessage = {
   turnIndex?: number;
   role: "user" | "assistant";
   content?: string;
+  /** The agent's working directory when this message was produced. */
+  cwd?: string;
   /** Completion time for an assistant text message, Unix milliseconds. */
   completedAt?: number;
   attachments?: MessageAttachmentPart[];

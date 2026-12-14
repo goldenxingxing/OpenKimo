@@ -120,6 +120,104 @@ class Shell(CallableTool2[Params]):
         """
         return rewrite_windows_null_redirect(command, on_windows=self._on_windows)
 
+    async def _apply_leading_cd(self, command: str) -> str:
+        """Persist top-level ``cd`` commands into this worker's own cwd.
+
+        Each shell tool call runs in a *fresh* ``bash -c`` subprocess whose cwd
+        does not carry over (see the tool docstring), so an agent that writes
+        ``cd /path && cmd`` leaves the next call back at the session work dir.
+        That makes the worker's ``Path.cwd()`` diverge from where the agent
+        thinks it is — and a relative path mention in the reply then resolves
+        against the wrong directory.
+
+        This splits the command on top-level ``;`` / ``&&`` / ``||`` separators
+        (honouring quotes and subshell depth), and for every segment that is a
+        bare ``cd <path>`` it performs a real ``kaos.chdir`` on this worker
+        process. The ``cd`` segments are then dropped from the command (their
+        effect now lives in the process cwd); the remaining segments are
+        rejoined with the separators that joined them, so control flow is
+        preserved. A ``cd`` that fails (bad path) is left in place so the shell
+        reports the error as it always did.
+
+        ``cd`` is intentionally *not* parsed when it is not a top-level segment
+        — e.g. ``ls; cd B`` persists, but ``echo \"cd C\"`` does not, and a
+        ``cd`` inside a subshell ``( cd D )`` is not touched. ``cd`` with no
+        argument (``cd`` alone → HOME) and ``cd -`` are also persisted.
+        """
+        if not command.strip():
+            return command
+
+        # Split into (segment, separator) pairs at top level. The separator is
+        # the full run of ; & | characters, so &&, || and ;; stay whole. Quotes
+        # and subshell parens shield nested separators from the split.
+        segments: list[str] = []
+        seps: list[str] = []
+        buf: list[str] = []
+        depth = 0
+        quote: str | None = None
+        i = 0
+        n = len(command)
+        while i < n:
+            ch = command[i]
+            if quote:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0 and ch in (";", "&", "|"):
+                segments.append("".join(buf).strip())
+                buf = []
+                # Consume the whole run of separator chars.
+                j = i
+                while j < n and command[j] in (";", "&", "|"):
+                    j += 1
+                seps.append(command[i:j])
+                i = j
+                continue
+            buf.append(ch)
+            i += 1
+        segments.append("".join(buf).strip())
+
+        kept: list[str] = []
+        kept_seps: list[str] = []
+        for idx, seg in enumerate(segments):
+            stripped = seg.strip()
+            # A bare ``cd`` (no target → HOME) or ``cd <target>``.
+            is_cd = stripped == "cd" or stripped.startswith("cd ")
+            if is_cd:
+                target = stripped[2:].strip()
+                try:
+                    await kaos.chdir(target if target else str(Path.home()))
+                    continue  # dropped; cwd already applied on this process
+                except Exception:
+                    # Leave a failing cd in place so the shell reports the
+                    # error (path not found, etc.) exactly as before.
+                    pass
+            kept.append(stripped)
+            if idx < len(seps):
+                kept_seps.append(seps[idx])
+
+        if not kept:
+            return ""  # every segment was a persisted cd
+        rebuilt = kept[0]
+        for k, sep in enumerate(kept_seps):
+            if k + 1 < len(kept):
+                # Re-join with a space on each side of the separator. This is
+                # token-for-token identical to the original (``a&&b`` ≡
+                # ``a && b``) and keeps the rebuilt command readable.
+                rebuilt += f" {sep} " + kept[k + 1]
+        return rebuilt
+
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
         builder = ToolResultBuilder()
@@ -134,6 +232,12 @@ class Shell(CallableTool2[Params]):
             return await self._run_in_background(params)
 
         command = self.preprocess_command(params.command)
+        command = await self._apply_leading_cd(command)
+
+        if not command.strip():
+            # Every top-level segment was a persisted cd: the cwd change is
+            # already applied to this worker, so there is nothing left to run.
+            return builder.ok(f"Directory is now {Path.cwd()}")
 
         result = await self._approval.request(
             self.name,
@@ -197,6 +301,7 @@ class Shell(CallableTool2[Params]):
             )
 
         command = self.preprocess_command(params.command)
+        command = await self._apply_leading_cd(command)
 
         result = await self._approval.request(
             self.name,
