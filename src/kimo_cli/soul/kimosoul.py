@@ -1975,27 +1975,67 @@ class KimoSoul:
                 wire_send(msg)
 
             step_timeout = self._loop_control.step_timeout_s
+
+            # Idle (inactivity) timeout: the countdown resets whenever the
+            # provider emits ANY output -- thinking, text, a tool call, or a
+            # tool result -- so a long full-thinking generation is never cut
+            # off mid-stream.  A step only times out when it is genuinely
+            # SILENT for a full `step_timeout` window (a hung provider call).
+            last_output = [time.monotonic()]
+
+            def _activity_wire_send(msg: Any) -> None:
+                last_output[0] = time.monotonic()
+                _tracked_wire_send(msg)
+
             step_coro = kosong.step(
                 request_chat_provider,
                 self._agent.system_prompt,
                 self._agent.toolset,
                 effective_history,
-                on_message_part=_tracked_wire_send,
-                on_tool_result=_tracked_wire_send,
+                on_message_part=_activity_wire_send,
+                on_tool_result=_activity_wire_send,
             )
-            if step_timeout is None:
-                return await step_coro
-            try:
-                return await asyncio.wait_for(step_coro, timeout=step_timeout)
-            except TimeoutError as e:
-                # A provider request that hangs without responding is
-                # indistinguishable from a dead connection: surface it as the
-                # retryable timeout the step-retry machinery already knows,
-                # instead of waiting forever.
-                raise APITimeoutError(
-                    f"LLM step produced no response within {step_timeout:.0f}s"
-                    " (hung provider call); treating as a retryable timeout"
-                ) from e
+
+            async def _run_step_with_idle_timeout() -> StepResult:
+                """Run one LLM step under an idle (inactivity) timeout.
+
+                `step_timeout` measures SILENCE, not wall-clock duration: any
+                streamed output (including reasoning content) resets the
+                countdown, so a slow-but-productive generation is never cut
+                off, while a provider call that truly hangs (no output at all)
+                is still surfaced as a retryable timeout.
+                """
+                if step_timeout is None:
+                    return await step_coro
+                task = asyncio.ensure_future(step_coro)
+                try:
+                    while True:
+                        idle = time.monotonic() - last_output[0]
+                        remaining = step_timeout - idle
+                        if remaining <= 0:
+                            # Silent for a full window -> treat as a hung call.
+                            if task.done():
+                                return task.result()
+                            task.cancel()
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                pass
+                            raise APITimeoutError(
+                                f"LLM step produced no output within {step_timeout:.0f}s"
+                                " (idle provider call); treating as a retryable timeout"
+                            ) from None
+                        done, _ = await asyncio.wait({task}, timeout=remaining)
+                        if task in done:
+                            return task.result()
+                        # The wait elapsed without the task finishing; loop and
+                        # re-check `last_output`: either wait again (output
+                        # arrived during the wait) or cancel (silent long enough).
+                finally:
+                    if not task.done():
+                        task.cancel()
+
+            return await _run_step_with_idle_timeout()
 
         max_attempts = self._effective_max_step_attempts()
 

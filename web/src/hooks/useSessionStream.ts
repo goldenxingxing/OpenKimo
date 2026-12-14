@@ -1483,9 +1483,12 @@ export function useSessionStream(
   const discardRetryAttemptMessages = useCallback(() => {
     const messageIds = new Set<string>();
     const discardedToolCallIds = new Set<string>();
-    if (thinkingMessageIdRef.current) {
-      messageIds.add(thinkingMessageIdRef.current);
-    }
+    // Keep the thinking message (and its id) across the retry: dropping it is
+    // what made a model that fails mid-reasoning look like the reasoning was
+    // wiped and the retried attempt started thinking from scratch. We reset
+    // the accumulated buffers below but deliberately keep thinkingMessageIdRef
+    // so the retried attempt's reasoning *replaces* the old content inside the
+    // surviving message instead of appending a duplicate message.
     if (textMessageIdRef.current) {
       messageIds.add(textMessageIdRef.current);
     }
@@ -1503,7 +1506,13 @@ export function useSessionStream(
       }
     }
 
-    resetStepState();
+    // Reset the accumulated buffers but NOT thinkingMessageIdRef: the thinking
+    // message stays on screen, its content gets replaced by the retried
+    // attempt's reasoning. Clearing currentThinkingRef restarts accumulation
+    // fresh inside the surviving message.
+    currentThinkingRef.current = "";
+    currentTextRef.current = "";
+    textMessageIdRef.current = null;
     for (const id of discardedToolCallIds) {
       currentToolCallsRef.current.delete(id);
     }
@@ -1527,7 +1536,7 @@ export function useSessionStream(
     if (messageIds.size > 0) {
       setMessages((prev) => prev.filter((msg) => !messageIds.has(msg.id)));
     }
-  }, [resetStepState, setMessages]);
+  }, [setMessages]);
 
   // Reset all state. `resetReplayState` stays on for reconnect/session-switch
   // (history is about to replay); turning it off keeps the loaded session's
