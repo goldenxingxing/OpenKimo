@@ -413,7 +413,7 @@ export function AdminMcpPanel() {
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {
-          if (!open && !saving) setEditing(null);
+          if (!(open || saving)) setEditing(null);
         }}
       >
         <DialogContent className="max-w-xl">

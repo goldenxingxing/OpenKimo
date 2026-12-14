@@ -210,7 +210,7 @@ async def test_run_compensates_with_neutral_yield_on_user_takeover(
     tr = tool_results[0]
     assert tr.tool_call_id == "call_wait"
     assert tr.return_value.is_error is False, (
-        "a takeover yield must not surface as an error: " f"{tr.return_value}"
+        f"a takeover yield must not surface as an error: {tr.return_value}"
     )
     assert (tr.return_value.extras or {}).get("outcome") == "yielded"
     # The flag is consumed: a later plain cancel compensates as an error again.
@@ -248,6 +248,5 @@ async def test_run_compensates_with_error_after_takeover_mark_cleared(
     tr = tool_results[0]
     assert tr.tool_call_id == "call_wait"
     assert tr.return_value.is_error is True, (
-        "a cleared takeover mark must not turn a plain cancel into a yield: "
-        f"{tr.return_value}"
+        f"a cleared takeover mark must not turn a plain cancel into a yield: {tr.return_value}"
     )

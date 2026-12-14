@@ -256,8 +256,7 @@ def test_clear_context_rotates(tmp_path) -> None:
                         "thinking_suppressed": None,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -348,8 +347,7 @@ def test_manual_compact(tmp_path) -> None:
                         "thinking_suppressed": None,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -520,8 +518,7 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {
                     "method": "event",
@@ -556,8 +553,7 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

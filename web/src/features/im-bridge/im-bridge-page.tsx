@@ -290,7 +290,7 @@ export function ImBridgePage({
       toast.error(t("channel.fields.secretRequired"));
       return;
     }
-    if (!form.name.trim() || !form.app_id.trim()) {
+    if (!(form.name.trim() && form.app_id.trim())) {
       toast.error("Channel name and App ID are required");
       return;
     }

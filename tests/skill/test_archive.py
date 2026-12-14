@@ -80,17 +80,38 @@ def test_failed_extraction_rolls_back_only_changes_in_existing_destination(
     skill_file.write_text("original skill", encoding="utf-8")
     unrelated = tmp_path / "unrelated.txt"
     unrelated.write_text("keep", encoding="utf-8")
-    original_copy = archive_module.shutil.copyfileobj
-    copies = 0
+    real_open = archive_module.zipfile.ZipFile.open
+    opens = 0
 
-    def _fail_second_copy(source, output, length=0) -> None:
-        nonlocal copies
-        copies += 1
-        if copies == 2:
+    class _FailingReader:
+        def __init__(self, src):
+            self._src = src
+
+        def read(self, n=-1):
             raise OSError("disk full")
-        original_copy(source, output, length=length)
 
-    monkeypatch.setattr(archive_module.shutil, "copyfileobj", _fail_second_copy)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._src.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self._src, name)
+
+    def _fail_second_open(self, name, mode="r", pwd=None, *, force_zip64=False):
+        src = real_open(self, name, mode, pwd, force_zip64=force_zip64)
+        # Only the read path is intercepted: ``_zip`` also opens the archive for
+        # writing, and those open calls must not count toward "second file".
+        if mode != "r":
+            return src
+        nonlocal opens
+        opens += 1
+        if opens == 2:
+            return _FailingReader(src)
+        return src
+
+    monkeypatch.setattr(archive_module.zipfile.ZipFile, "open", _fail_second_open)
     data = _zip(
         {
             "demo/scripts/new.py": "new",

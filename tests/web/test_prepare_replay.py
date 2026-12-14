@@ -64,9 +64,7 @@ async def test_prepare_replay_sends_request_and_resolves_on_ack(
     payload = _sent_payload(process)
     assert payload["method"] == "prepare_replay"
     # Whatever is written must survive a round trip through the real parser.
-    assert isinstance(
-        JSONRPCInMessageAdapter.validate_python(payload), JSONRPCPrepareReplayMessage
-    )
+    assert isinstance(JSONRPCInMessageAdapter.validate_python(payload), JSONRPCPrepareReplayMessage)
 
     await session._handle_out_message(
         JSONRPCSuccessResponse(id=payload["id"], result={"status": "ok"})

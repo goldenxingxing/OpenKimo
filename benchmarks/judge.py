@@ -103,7 +103,9 @@ class Model:
                     return r.json()["choices"][0]["message"]["content"].strip()
                 except Exception:
                     if attempt == retries - 1:
-                        logger.warning("Judge request failed after %d attempts", retries, exc_info=True)
+                        logger.warning(
+                            "Judge request failed after %d attempts", retries, exc_info=True
+                        )
                         return ""
                     await asyncio.sleep(1.5 * (attempt + 1))
         return ""

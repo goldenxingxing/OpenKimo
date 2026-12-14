@@ -525,9 +525,7 @@ async def test_global_fallback_never_shadows_the_work_dir_tree(tmp_path, monkeyp
     outside.write_text("outside", encoding="utf-8")
 
     monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
-    monkeypatch.setattr(
-        open_in_api, "_mdfind_matches", lambda query: [str(real), str(outside)]
-    )
+    monkeypatch.setattr(open_in_api, "_mdfind_matches", lambda query: [str(real), str(outside)])
 
     response = await open_in_api.resolve_path(
         open_in_api.ResolvePathRequest(path=str(work_dir / "report.md"), work_dir=str(work_dir))

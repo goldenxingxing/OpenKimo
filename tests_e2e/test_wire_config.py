@@ -84,6 +84,7 @@ def test_config_string(tmp_path) -> None:
                         "yolo": None,
                         "mcp_status": None,
                         "waiting_on_background": None,
+                        "background_tasks": None,
                     },
                 },
                 {
@@ -181,6 +182,7 @@ def test_model_override(tmp_path) -> None:
                         "yolo": None,
                         "mcp_status": None,
                         "waiting_on_background": None,
+                        "background_tasks": None,
                     },
                 },
                 {

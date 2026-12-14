@@ -490,14 +490,16 @@ async def test_anthropic_with_thinking():
         provider = Anthropic(
             model="claude-sonnet-4-20250514",
             api_key="test-key",
-            default_max_tokens=1024,
+            # Thinking needs max_tokens >= 2048; 8192 clamps the high budget
+            # to 7168 (= 8192 - 1024), asserted below. Keeps medium at 4096.
+            default_max_tokens=8192,
             stream=False,
         ).with_thinking("high")
         stream = await provider.generate("", [], [Message(role="user", content="Think")])
         async for _ in stream:
             pass
         body = json.loads(mock.calls.last.request.content.decode())
-        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 32000})
+        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 7168})
 
 
 async def test_anthropic_opus_46_adaptive_thinking():
@@ -655,7 +657,7 @@ async def test_anthropic_sonnet_4_legacy_thinking_preserved():
         provider = Anthropic(
             model="claude-sonnet-4-20250514",
             api_key="test-key",
-            default_max_tokens=1024,
+            default_max_tokens=8192,
             stream=False,
         ).with_thinking("low")
         stream = await provider.generate("", [], [Message(role="user", content="Think")])
@@ -675,14 +677,14 @@ async def test_anthropic_claude_3_legacy_no_output_config():
         provider = Anthropic(
             model="claude-3-5-sonnet-20240620",
             api_key="test-key",
-            default_max_tokens=1024,
+            default_max_tokens=8192,
             stream=False,
         ).with_thinking("high")
         stream = await provider.generate("", [], [Message(role="user", content="Think")])
         async for _ in stream:
             pass
         body = json.loads(mock.calls.last.request.content.decode())
-        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 32000})
+        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 7168})
         assert "output_config" not in body
 
 
@@ -693,7 +695,7 @@ async def test_anthropic_haiku_45_legacy_no_output_config():
         provider = Anthropic(
             model="claude-haiku-4-5-20251001",
             api_key="test-key",
-            default_max_tokens=1024,
+            default_max_tokens=8192,
             stream=False,
         ).with_thinking("medium")
         stream = await provider.generate("", [], [Message(role="user", content="Think")])
@@ -713,14 +715,14 @@ async def test_anthropic_opus_45_legacy_xhigh_clamps_to_high():
         provider = Anthropic(
             model="claude-opus-4-5",
             api_key="test-key",
-            default_max_tokens=1024,
+            default_max_tokens=8192,
             stream=False,
         ).with_thinking("xhigh")
         stream = await provider.generate("", [], [Message(role="user", content="Think")])
         async for _ in stream:
             pass
         body = json.loads(mock.calls.last.request.content.decode())
-        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 32000})
+        assert body["thinking"] == snapshot({"type": "enabled", "budget_tokens": 7168})
         assert body["output_config"] == snapshot({"effort": "high"})
 
 

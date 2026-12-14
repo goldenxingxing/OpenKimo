@@ -94,8 +94,7 @@ def test_basic_prompt_events(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -303,8 +302,7 @@ def test_max_steps_reached(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {
                     "method": "event",
@@ -388,8 +386,7 @@ def test_status_update_fields(tmp_path) -> None:
                     "thinking_suppressed": False,
                     "yolo": None,
                     "mcp_status": None,
-                    "waiting_on_background": None,
-                },
+                    "waiting_on_background": None, "background_tasks": None},
             }
         )
     finally:
@@ -486,8 +483,7 @@ def test_concurrent_prompt_error(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {
                     "method": "request",
@@ -544,8 +540,7 @@ def test_concurrent_prompt_error(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None,
-                    },
+                        "waiting_on_background": None, "background_tasks": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

@@ -25,6 +25,9 @@ const TRAILING_SEPARATORS = /[\\/]+$/;
 const PATH_SEPARATOR = /[\\/]/;
 const BACKSLASH = /\\/g;
 
+/** Email addresses look like paths after the path regex but never are one. */
+const EMAIL_LIKE = /^[^/\\\s]+@[^/\\\s]+$/;
+
 /**
  * Extensions a bare (no directory component) filename must end with to count
  * as a file mention. Deliberately a whitelist: prose tokens like `7.4.8.1`
@@ -127,7 +130,7 @@ function isPlausiblePath(candidate: string): boolean {
   // A lone `/` or bare `~` is noise.
   if (candidate === "/" || candidate === "~") return false;
   // Emails look like paths after the regex but never are one.
-  if (/^[^/\\\s]+@[^/\\\s]+$/.test(candidate)) return false;
+  if (EMAIL_LIKE.test(candidate)) return false;
   return true;
 }
 
