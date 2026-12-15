@@ -72,6 +72,7 @@ from kimo_cli.wire.types import (
     SubagentEvent,
     ToolCall,
     ToolResult,
+    TurnBegin,
     TurnEnd,
 )
 
@@ -278,7 +279,8 @@ class SessionProcess:
       It may outlive worker restarts.
     - Liveness vs busy are separate:
       - `is_alive` / `is_running`: worker subprocess exists and has not exited.
-      - `is_busy`: there is at least one in-flight prompt id.
+      - `is_busy`: there is at least one in-flight prompt id or a worker-reported
+        active root turn (e.g. an autonomous background follow-up turn).
     - WebSocket fanout supports "join while running":
       - New clients replay `wire.jsonl` history first.
       - Live messages during replay are buffered per-WS and flushed afterwards.
@@ -298,6 +300,11 @@ class SessionProcess:
         """Initialize a session process."""
         self.session_id = session_id
         self._in_flight_prompt_ids: set[str] = set()
+        #: Worker-reported root turn activity from top-level TurnBegin/TurnEnd.
+        #: Covers turns without a runner prompt id (autonomous follow-ups), so
+        #: cancel and the cancel watchdog do not mistake them for an idle worker.
+        self._worker_turn_active = False
+        self._worker_turn_seq = 0
         #: In-flight ``prepare_replay`` requests: JSON-RPC id -> future that
         #: resolves True (worker flushed + recorder synced) or False.
         self._prepare_replay_waiters: dict[str, asyncio.Future[bool]] = {}
@@ -390,12 +397,13 @@ class SessionProcess:
 
     @property
     def is_busy(self) -> bool:
-        """Whether the session is currently processing a prompt."""
-        return len(self._in_flight_prompt_ids) > 0
+        """Whether the worker is processing a prompt or an autonomous turn."""
+        return bool(self._in_flight_prompt_ids) or self._worker_turn_active
 
     def clear_in_flight(self) -> None:
-        """Clear stale in-flight prompt IDs (e.g. after an error)."""
+        """Clear stale in-flight prompt IDs and turn state (e.g. after an error)."""
         self._in_flight_prompt_ids.clear()
+        self._worker_turn_active = False
         self._waiting_on_background = False
 
     @property
@@ -523,6 +531,26 @@ class SessionProcess:
         ):
             self._retrying = False
 
+    async def _track_worker_turn(self, message: JSONRPCOutMessage) -> None:
+        """Track top-level worker turns, including autonomous follow-up turns.
+
+        Subagent ``TurnBegin``/``TurnEnd`` events arrive wrapped in
+        ``SubagentEvent`` and are deliberately ignored: the root turn owns the
+        worker's streaming state.
+        """
+        if not isinstance(message, JSONRPCEventMessage):
+            return
+        event = message.params
+        if isinstance(event, TurnBegin):
+            self._worker_turn_active = True
+            self._worker_turn_seq += 1
+            if self._status.state != "busy":
+                await self._emit_status("busy", reason="worker_turn")
+        elif isinstance(event, TurnEnd):
+            self._worker_turn_active = False
+            if not self.is_busy and self._status.state == "busy":
+                await self._emit_status("idle", reason="worker_turn_end")
+
     async def cancel_turn(self, reason: str) -> None:
         """Stop the running turn exactly as the stop button does."""
         if not self.is_busy:
@@ -576,16 +604,26 @@ class SessionProcess:
         stays true, and the UI sits on its stopping state — the watchdog
         terminates the worker. ``prompt_ids`` is the set of in-flight prompts
         at cancel time: once those are answered the cancelled turn is over
-        (whether a new one started), and the watchdog stands down.
+        (whether a new one started), and the watchdog stands down. Autonomous
+        worker turns without a prompt id are tracked by turn sequence number.
         """
         if self._cancel_watchdog_task is not None:
             self._cancel_watchdog_task.cancel()
-        self._cancel_watchdog_task = asyncio.create_task(self._cancel_watchdog(prompt_ids))
+        worker_turn_seq = self._worker_turn_seq if self._worker_turn_active else None
+        self._cancel_watchdog_task = asyncio.create_task(
+            self._cancel_watchdog(prompt_ids, worker_turn_seq=worker_turn_seq)
+        )
 
-    async def _cancel_watchdog(self, prompt_ids: set[str]) -> None:
+    async def _cancel_watchdog(
+        self, prompt_ids: set[str], *, worker_turn_seq: int | None = None
+    ) -> None:
         deadline = time.monotonic() + CANCEL_WATCHDOG_S
         while True:
-            if not (prompt_ids & self._in_flight_prompt_ids):
+            prompt_live = bool(prompt_ids & self._in_flight_prompt_ids)
+            turn_live = worker_turn_seq is not None and (
+                self._worker_turn_active and self._worker_turn_seq == worker_turn_seq
+            )
+            if not (prompt_live or turn_live):
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -649,6 +687,7 @@ class SessionProcess:
 
         self._lifecycle_generation += 1
         self._in_flight_prompt_ids.clear()
+        self._worker_turn_active = False
         self._settle_prepare_replay_waiters(False)
         self._waiting_on_background = False
         self._background_tasks = []
@@ -968,6 +1007,7 @@ class SessionProcess:
                         # is_busy is already False when the frontend reacts
                         # to the error and sends a new prompt.
                         self._in_flight_prompt_ids.clear()
+                        self._worker_turn_active = False
                         self._settle_prepare_replay_waiters(False)
                         self._waiting_on_background = False
                         self._background_tasks = []
@@ -1075,6 +1115,7 @@ class SessionProcess:
         """Handle outbound message from worker."""
         self._track_awaiting(message)
         self._track_retrying(message)
+        await self._track_worker_turn(message)
         match message:
             case JSONRPCEventMessage() as event:
                 if isinstance(event.params, StatusUpdate):

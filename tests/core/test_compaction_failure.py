@@ -14,7 +14,7 @@ from typing import Self
 
 import pytest
 from kosong.chat_provider import StreamedMessagePart, ThinkingEffort, TokenUsage
-from kosong.message import Message, TextPart
+from kosong.message import ImageURLPart, Message, TextPart
 from kosong.tooling import Tool
 
 import kimo_cli.soul.kimosoul as kimosoul_module
@@ -125,3 +125,64 @@ async def test_a_failed_compaction_still_closes_its_begin_event(
 
     kinds = [type(event) for event in sent if isinstance(event, CompactionBegin | CompactionEnd)]
     assert kinds == [CompactionBegin, CompactionEnd]
+
+
+async def test_compaction_end_omits_note_when_unset() -> None:
+    assert "note" not in CompactionEnd(success=True).model_dump(mode="json")
+    assert "note" not in CompactionEnd(success=False).model_dump(mode="json")
+    dumped = CompactionEnd(success=False, note="stripping images").model_dump(mode="json")
+    assert dumped["note"] == "stripping images"
+
+
+async def test_oversized_self_heal_passes_note_and_strips_images(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _CompactionFails()
+    llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
+    soul = _make_soul(runtime, llm, KimoToolset(), tmp_path)
+    sent: list[object] = []
+    monkeypatch.setattr(kimosoul_module, "wire_send", sent.append)
+
+    for role, text in (("user", "q1"), ("assistant", "a1"), ("user", "q2"), ("assistant", "a2")):
+        await soul._context.append_message(Message(role=role, content=[TextPart(text=text)]))
+    await soul._context.append_message(
+        Message(
+            role="user",
+            content=[
+                TextPart(text="old image"),
+                ImageURLPart(image_url=ImageURLPart.ImageURL(url="data:image/png;base64,AAAA")),
+            ],
+        )
+    )
+    await soul._context.append_message(Message(role="user", content=[TextPart(text="latest")]))
+
+    original_compact = soul.compact_context
+    notes: list[str | None] = []
+
+    async def _failing_compact(
+        *args: object, failure_note: str | None = None, **kwargs: object
+    ) -> None:
+        notes.append(failure_note)
+        await original_compact(failure_note=failure_note)
+
+    replaced: list[list[Message]] = []
+
+    async def _recording_replace(new_history: list[Message]) -> None:
+        replaced.append(new_history)
+
+    monkeypatch.setattr(soul, "compact_context", _failing_compact)
+    monkeypatch.setattr(soul, "_replace_context_history", _recording_replace)
+
+    changed = await soul._self_heal_oversized_request()
+
+    assert changed is True
+    assert notes[0] is not None and "stripped" in notes[0]
+    assert replaced
+    images_left = [
+        part for msg in replaced[-1] for part in msg.content if isinstance(part, ImageURLPart)
+    ]
+    assert images_left == []
+    end_events = [e for e in sent if isinstance(e, CompactionEnd)]
+    assert end_events
+    assert end_events[0].success is False
+    assert end_events[0].note == notes[0]

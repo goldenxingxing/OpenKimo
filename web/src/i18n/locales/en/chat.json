@@ -82,7 +82,27 @@
       "WebFetch": "Fetching web content...",
       "WebSearch": "Searching the web...",
       "Task": "Running agent...",
-      "NotebookEdit": "Editing notebook..."
+      "NotebookEdit": "Editing notebook...",
+      "ReadFile": "Reading file...",
+      "WriteFile": "Writing file...",
+      "StrReplaceFile": "Editing file...",
+      "ReadMediaFile": "Reading media...",
+      "Shell": "Running command...",
+      "Agent": "Running agent...",
+      "FetchURL": "Fetching web content...",
+      "SetTodoList": "Updating todo list...",
+      "TaskList": "Listing background tasks...",
+      "TaskOutput": "Checking background task...",
+      "TaskStop": "Stopping background task...",
+      "AskUserQuestion": "Waiting for your answer...",
+      "EnterPlanMode": "Entering plan mode...",
+      "ExitPlanMode": "Waiting for plan review...",
+      "Think": "Thinking...",
+      "SendDMail": "Sending message...",
+      "Memory": "Updating memory...",
+      "Wiki": "Working with knowledge base...",
+      "ContextRetrieve": "Retrieving archived context...",
+      "InstallSkill": "Installing skill..."
     }
   },
   "composer": {

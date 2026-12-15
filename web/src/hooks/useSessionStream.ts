@@ -697,8 +697,12 @@ export function useSessionStream(
   // Turn counter for fork feature
   const turnCounterRef = useRef(0);
 
-  // Track compaction indicator message so we can remove it on CompactionEnd
+  // Track compaction indicator messages so we can close them on CompactionEnd.
+  // Keep every open id, not just the latest: a replay/live merge race or a
+  // reset ref must never orphan a "Compacting…" spinner that a later status
+  // sync could mislabel as failed after the backend already succeeded.
   const compactionMessageIdRef = useRef<string | null>(null);
+  const openCompactionIdsRef = useRef<Set<string>>(new Set());
 
   // Track MCP loading indicator message so we can remove it on MCPLoadingEnd
   const mcpLoadingMessageIdRef = useRef<string | null>(null);
@@ -760,22 +764,34 @@ export function useSessionStream(
     );
   }, [setMessages]);
 
-  // Resolve a dangling compaction indicator. The backend only emits
-  // CompactionEnd on success; if compaction fails or the turn is
-  // interrupted, the "Compacting conversation history…" status message
-  // would otherwise stay on screen forever.
-  const resolveStaleCompaction = useCallback(
+  // Close all open compaction indicators with a terminal status. Only used
+  // when the backend never delivered CompactionEnd — we cannot know whether
+  // the backend finished compacting, so callers must not claim it failed.
+  const closeCompactionIndicators = useCallback(
     (content: string) => {
-      const compactMsgId = compactionMessageIdRef.current;
-      if (!compactMsgId) return;
+      const openIds = openCompactionIdsRef.current;
+      if (openIds.size === 0) {
+        compactionMessageIdRef.current = null;
+        return;
+      }
+      const target = new Set(openIds);
+      openIds.clear();
       compactionMessageIdRef.current = null;
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === compactMsgId ? { ...m, content, isStreaming: false } : m,
+          target.has(m.id) ? { ...m, content, isStreaming: false } : m,
         ),
       );
     },
     [setMessages],
+  );
+
+  const resolveStaleCompaction = useCallback(
+    (content: string) => {
+      if (openCompactionIdsRef.current.size === 0) return;
+      closeCompactionIndicators(content);
+    },
+    [closeCompactionIndicators],
   );
 
   // Mark all non-terminal tool calls as interrupted and dismiss stale
@@ -906,7 +922,9 @@ export function useSessionStream(
       clearStepRetryStatus();
       setAwaitingFirstResponse(false);
       awaitingIdleRef.current = false;
-      resolveStaleCompaction("Compaction failed.");
+      resolveStaleCompaction(
+        "Compaction was interrupted before completion could be confirmed.",
+      );
       completeStreamingMessages();
     },
     [
@@ -1001,7 +1019,9 @@ export function useSessionStream(
           clearStepRetryStatus();
           setAwaitingFirstResponse(false);
           awaitingIdleRef.current = false;
-          resolveStaleCompaction("Compaction did not complete.");
+          resolveStaleCompaction(
+            "Compaction was interrupted before completion could be confirmed.",
+          );
           completeStreamingMessages();
           // A bare "idle" may be a post-restart snapshot where the backend
           // lost its in-flight set but the worker can still re-issue pending
@@ -1592,6 +1612,7 @@ export function useSessionStream(
     resetStepState();
     stepRetryStatusMessageIdRef.current = null;
     compactionMessageIdRef.current = null;
+    openCompactionIdsRef.current.clear();
     mcpLoadingMessageIdRef.current = null;
     currentToolCallsRef.current?.clear();
     currentToolCallIdRef.current = null;
@@ -2878,8 +2899,15 @@ export function useSessionStream(
         }
 
         case "CompactionBegin": {
+          // Close any unfinished compaction indicator first (replay/live merge
+          // race or repeated Begin) so it cannot be orphaned and later
+          // mislabeled as a failure.
+          if (openCompactionIdsRef.current.size > 0) {
+            closeCompactionIndicators("Compaction was superseded by a newer compaction.");
+          }
           const compactionMsgId = getNextMessageId("assistant");
           compactionMessageIdRef.current = compactionMsgId;
+          openCompactionIdsRef.current.add(compactionMsgId);
           setMessages((prev) => [
             ...prev,
             {
@@ -2926,29 +2954,18 @@ export function useSessionStream(
         }
 
         case "CompactionEnd": {
-          const compactMsgId = compactionMessageIdRef.current;
-          compactionMessageIdRef.current = null;
           // `success` defaults to true so older backends that don't emit it
           // still see the success text; new backends pass success=false when
-          // the compaction gave up, which lets us say so instead of
-          // claiming "compacted" on a session whose history is untouched.
+          // the compaction gave up. Close every open indicator, not just the
+          // last ref, so a raced Begin can never stay dangling.
           const success = event.payload?.success ?? true;
-          // Keep the conversation visible: history is preserved in wire.jsonl,
-          // so just flip the compaction indicator to a finished state instead
-          // of clearing all previous messages.
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === compactMsgId
-                ? {
-                    ...m,
-                    content: success
-                      ? "Conversation history compacted."
-                      : "Compaction failed after retries; the session continues with the un-compacted history.",
-                    isStreaming: false,
-                  }
-                : m,
-            ),
-          );
+          const note = event.payload?.note;
+          const content = success
+            ? "Conversation history compacted."
+            : note
+              ? `Compaction failed after retries: ${note}`
+              : "Compaction failed after retries; continuing without compaction.";
+          closeCompactionIndicators(content);
           break;
         }
 
@@ -3036,6 +3053,7 @@ export function useSessionStream(
       baseUrl,
       completeStreamingMessages,
       interruptStaleToolCalls,
+      closeCompactionIndicators,
     ],
   );
 
@@ -3242,7 +3260,9 @@ export function useSessionStream(
           isReplayingRef.current = false;
           setIsReplayingHistory(false);
           setHistoryLoadedFor(sessionIdRef.current ?? null);
-          resolveStaleCompaction("Compaction did not complete.");
+          resolveStaleCompaction(
+            "Compaction was interrupted before completion could be confirmed.",
+          );
           completeStreamingMessages();
           return;
         }
@@ -3268,6 +3288,7 @@ export function useSessionStream(
             "[SessionStream] History loaded, waiting for environment...",
           );
           isReplayingRef.current = false;
+          setIsReplayingHistory(false);
           setHistoryLoadedFor(sessionIdRef.current ?? null);
           // Keep status as "submitted" - input stays disabled until session_status
           setStatus((current) => (current === "ready" ? current : "submitted"));

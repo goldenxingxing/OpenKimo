@@ -1264,11 +1264,11 @@ describe("Batch 11 session stream fixes", () => {
 
     receive(ws, event("StatusUpdate", {
       background_tasks: [
-        { id: "agent-1", kind: "agent", description: "调研代码库" },
+        { id: "agent-1", kind: "agent", description: "research-codebase" },
       ],
     }));
     expect(result.current.backgroundTasks).toEqual([
-      { id: "agent-1", kind: "agent", description: "调研代码库" },
+      { id: "agent-1", kind: "agent", description: "research-codebase" },
     ]);
 
     // An update without the field leaves the list alone; an empty list is a
@@ -1291,8 +1291,8 @@ describe("Batch 11 session stream fixes", () => {
       return_value: {
         is_error: false,
         output: "",
-        message: "The wait ended because the user sent a new message.",
-        display: [{ type: "brief", text: "Yielded to your new message" }],
+        message: "yielded-wait-ended",
+        display: [{ type: "brief", text: "yielded-to-new-message" }],
         extras: { outcome: "yielded" },
       },
     }));
@@ -1302,5 +1302,93 @@ describe("Batch 11 session stream fixes", () => {
     );
     expect(card?.toolCall?.state).toBe("output-yielded");
     expect(card?.toolCall?.isError).toBe(false);
+  });
+});
+
+
+describe("Compaction indicators", () => {
+  it("keeps the success text when the session goes idle after CompactionEnd", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    receive(ws, event("CompactionBegin"));
+    receive(ws, event("CompactionEnd", { success: true }));
+    receive(ws, {
+      jsonrpc: "2.0",
+      method: "session_status",
+      params: { session_id: "session-1", state: "idle", seq: 1 },
+    });
+
+    const statusMsgs = result.current.messages.filter((m) => m.variant === "status");
+    expect(statusMsgs).toHaveLength(1);
+    expect(statusMsgs[0].content).toBe("Conversation history compacted.");
+    expect(statusMsgs[0].isStreaming).toBe(false);
+  });
+
+  it("closes every open compaction indicator when a raced Begin precedes one End", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    // Simulate a replay/live merge race that emits Begin twice before one End.
+    receive(ws, event("CompactionBegin"));
+    receive(ws, event("CompactionBegin"));
+    expect(
+      result.current.messages.filter((m) => m.content === "Compacting conversation history…"),
+    ).toHaveLength(1);
+
+    receive(ws, event("CompactionEnd", { success: true }));
+    receive(ws, {
+      jsonrpc: "2.0",
+      method: "session_status",
+      params: { session_id: "session-1", state: "idle", seq: 1 },
+    });
+
+    const statusMsgs = result.current.messages.filter((m) => m.variant === "status");
+    expect(statusMsgs.every((m) => !m.isStreaming)).toBe(true);
+    expect(
+      statusMsgs.filter(
+        (m) =>
+          m.content !== "Conversation history compacted." &&
+          m.content !== "Compaction was superseded by a newer compaction.",
+      ),
+    ).toHaveLength(0);
+    expect(statusMsgs.at(-1)?.content).toBe("Conversation history compacted.");
+  });
+
+  it("does not claim failure when CompactionEnd was missed before idle", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    receive(ws, event("CompactionBegin"));
+    receive(ws, {
+      jsonrpc: "2.0",
+      method: "session_status",
+      params: { session_id: "session-1", state: "idle", seq: 1 },
+    });
+
+    const statusMsg = result.current.messages.find((m) => m.variant === "status");
+    expect(statusMsg?.content).toBe(
+      "Compaction was interrupted before completion could be confirmed.",
+    );
+    expect(statusMsg?.isStreaming).toBe(false);
+  });
+
+  it("still reports an explicit CompactionEnd failure and optional note", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    receive(ws, event("CompactionBegin"));
+    receive(ws, event("CompactionEnd", { success: false, note: "images will be stripped" }));
+    receive(ws, {
+      jsonrpc: "2.0",
+      method: "session_status",
+      params: { session_id: "session-1", state: "idle", seq: 1 },
+    });
+
+    const statusMsg = result.current.messages.find((m) => m.variant === "status");
+    expect(statusMsg?.content).toBe(
+      "Compaction failed after retries: images will be stripped",
+    );
+    expect(statusMsg?.isStreaming).toBe(false);
   });
 });

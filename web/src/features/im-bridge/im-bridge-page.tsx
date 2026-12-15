@@ -291,7 +291,7 @@ export function ImBridgePage({
       return;
     }
     if (!(form.name.trim() && form.app_id.trim())) {
-      toast.error("Channel name and App ID are required");
+      toast.error(t("channel.fields.nameAndAppIdRequired"));
       return;
     }
     const parsedTimeout = Number(form.timeout_seconds);
@@ -301,7 +301,7 @@ export function ImBridgePage({
       parsedTimeout < 0 ||
       !Number.isInteger(parsedTimeout)
     ) {
-      toast.error("Timeout must be a non-negative integer");
+      toast.error(t("channel.fields.timeoutInvalid"));
       return;
     }
     setDialog({ ...dialog, saving: true });

@@ -237,10 +237,11 @@ export type CompactionRetryEvent = {
 export type CompactionEndEvent = {
   type: "CompactionEnd";
   payload?: {
-    /** When false the compaction exhausted its retries; the session
-     *  continues with the un-compacted history. Absent means true,
+    /** When false the compaction exhausted its retries. Absent means true,
      *  matching older backends. */
     success?: boolean;
+    /** Optional backend explanation (e.g. self-heal image stripping). */
+    note?: string | null;
   };
 };
 

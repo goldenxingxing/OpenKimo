@@ -14,6 +14,8 @@ async def callback[**Params, Return](
     context-local state (e.g. the current trace id) that ``asyncio.to_thread``
     would strand in a worker thread — the trace id callback is a plain
     ``ContextVar.set`` and must be visible to the caller immediately.
+    Synchronous callbacks must therefore be non-blocking; blocking work here
+    stalls the event loop.
     """
     if inspect.iscoroutinefunction(fn):
         return await cast(Awaitable[Return], fn(*args, **kwargs))

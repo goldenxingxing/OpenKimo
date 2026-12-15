@@ -23,11 +23,22 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 0
 fi
 
+# Web checks require npm; without it, run only the Python packages instead of
+# failing halfway through `make check` / `make test`.
+if command -v npm >/dev/null 2>&1; then
+    check_targets="check"
+    test_targets="test"
+else
+    echo "pre-push: npm not found, skipping web lint/build/tests (install Node.js to include them)." >&2
+    check_targets="check-kimo-cli check-kosong check-pykaos"
+    test_targets="test-kimo-cli test-kosong test-pykaos"
+fi
+
 # 1) Lint + typecheck for all four packages (ruff / pyright / ty / biome / tsc).
 #    pyright and ty are non-blocking here (|| true) exactly as CI allows, so the
 #    blocking CI checks they hide are re-run explicitly in step 2.
-echo "pre-push: make check (ruff/pyright/ty/biome/tsc, 4 packages)"
-env -u PYTHONPATH make check
+echo "pre-push: make $check_targets (ruff/pyright/ty/biome/tsc)"
+env -u PYTHONPATH make $check_targets
 
 # 2) CI-extra: pyright on src/kimo_cli/web/ is blocking in ci.yml.
 echo "pre-push: pyright src/kimo_cli/web/ (blocking in ci.yml)"
@@ -43,5 +54,5 @@ fi
 
 # 4) All four package test suites (snapshot-checked; e2e included, as ci.yml
 #    and ci-kimo-cli.yml run them).
-echo "pre-push: make test (4 package suites, snapshot-checked, e2e included)"
-env -u PYTHONPATH make test
+echo "pre-push: make $test_targets (snapshot-checked, e2e included)"
+env -u PYTHONPATH make $test_targets

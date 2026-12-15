@@ -101,7 +101,7 @@ test: test-kimo-cli test-kosong test-pykaos test-web ## Run all test suites.
 
 test-web: ## Run Web frontend tests.
 	@echo "==> Running Web tests"
-	@cd web && npm run typecheck && npm run test:unit
+	@cd web && npm run typecheck && npm run test:unit && npm run test:components
 
 test-kimo-cli: ## Run Kimo Code CLI tests.
 	@echo "==> Running Kimo Code CLI tests"

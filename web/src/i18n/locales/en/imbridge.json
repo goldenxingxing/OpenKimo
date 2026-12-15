@@ -31,6 +31,8 @@
       "appSecretPlaceholder": "Enter app secret",
       "secretUnchanged": "Leave empty to keep the current secret",
       "secretRequired": "App secret is required.",
+      "nameAndAppIdRequired": "Channel name and App ID are required.",
+      "timeoutInvalid": "Timeout must be a non-negative integer.",
       "timeout": "Timeout (seconds)",
       "showThinking": "Show thinking",
       "showThinkingHint": "Send intermediate thinking content to the chat.",

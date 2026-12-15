@@ -748,6 +748,13 @@ export const PromptInput = ({
   // Refs
   const inputRef = useRef<HTMLInputElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
+  // The controller is recreated whenever the text or attachments change, so a
+  // handleSubmit closure started before such a change would hold a stale one.
+  // The clear-on-resolve guard must read the *current* value, not the value
+  // that was on screen when the message was submitted — keep the latest
+  // controller in a ref for the async continuation to consult.
+  const controllerRef = useRef(controller);
+  controllerRef.current = controller;
 
   // ----- Local attachments (only used when no provider)
   const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
@@ -1128,6 +1135,7 @@ export const PromptInput = ({
     // Placeholders go out as the text they stand for, where they stand; a file
     // placeholder as a marker naming its place among this message's files.
     const positionOf = new Map(files.map((file, index) => [file.id, index]));
+    const submittedFileIds = files.map((file) => file.id);
     const text = usingProvider
       ? markAttachments(expandPastes(written, controller.pastes.get), (tokenId) => {
           const attachmentId = controller.fileTokens.attachmentOf(tokenId);
@@ -1164,15 +1172,34 @@ export const PromptInput = ({
           if (result instanceof Promise) {
             result
               .then(() => {
-                clear();
                 if (usingProvider) {
-                  // The user may have typed more while the async submit was
-                  // in flight; only clear if the box still holds our text.
-                  if (controller.textInput.value === text) {
-                    controller.textInput.clear();
+                  // The user may have typed more or attached new files while
+                  // the async submit was in flight; only clear if the box
+                  // still holds our text (attaching a file inserts its token
+                  // into the text, so the text guard also covers new files).
+                  // Compare against `written` (the raw text the composer held
+                  // at submit time, placeholders intact), not `text` (the
+                  // sent form with placeholders expanded into <pasted_text> /
+                  // <attachment> markers) — the box still shows the raw form,
+                  // so comparing against `text` never matches once the message
+                  // contains a placeholder and the input is never cleared.
+                  // Read the value through controllerRef: the controller in
+                  // this closure is the one from submit time, whose value is
+                  // always `written`; without the ref the guard would clear
+                  // even when the user has since typed more.
+                  const latest = controllerRef.current;
+                  if (latest && latest.textInput.value === written) {
+                    clear();
+                    latest.textInput.clear();
                     releasePastes();
                   }
                 } else {
+                  // Uncontrolled mode does not change the text when a file is
+                  // attached; remove only the submitted files, keeping any
+                  // added while the send was in flight.
+                  for (const id of submittedFileIds) {
+                    remove(id);
+                  }
                   releasePastes();
                 }
               })

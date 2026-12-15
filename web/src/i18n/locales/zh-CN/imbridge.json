@@ -31,6 +31,8 @@
       "appSecretPlaceholder": "请输入应用密钥",
       "secretUnchanged": "留空则不修改",
       "secretRequired": "必须填写应用密钥。",
+      "nameAndAppIdRequired": "必须填写渠道名称和 App ID。",
+      "timeoutInvalid": "超时时间必须为非负整数。",
       "timeout": "超时时间（秒）",
       "showThinking": "展示思考过程",
       "showThinkingHint": "将中间思考内容发送到会话中。",
