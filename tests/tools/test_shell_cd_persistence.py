@@ -1,95 +1,115 @@
-"""Tests for the shell tool's persisted leading ``cd`` handling.
+"""Tests for per-session foreground shell cwd tracking.
 
-``_apply_leading_cd`` parses top-level ``cd <path>`` segments out of a command
-and performs a real ``kaos.chdir`` on the worker process, so that the process
-cwd follows the agent and a later ``Path.cwd()`` (injected into wire messages)
-reflects where the agent actually is.
-
-These are pure-logic tests: they exercise the parser and the ``kaos.chdir``
-effect but never run a real shell command, so they are valid on Windows too.
+The Shell tool runs each command in the agent's tracked ``runtime.shell_cwd``
+and captures the real shell's final ``$PWD`` via a stripped sentinel line. It
+must preserve exact shell semantics (short-circuit, subshells, quotes) and must
+never mutate the worker process's global cwd or the history message objects.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from kimo_cli.tools.shell import Shell
+from kosong.message import TextPart
+
+from kimo_cli.soul.agent import Runtime
+from kimo_cli.tools.shell import Params, Shell
 
 
-async def _run_cd(shell_tool: Shell, command: str) -> tuple[str, Path]:
-    """Run _apply_leading_cd, returning ``(remaining, cwd_after)``.
+async def test_cd_persists_across_foreground_calls(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "marker.txt").write_text("found", encoding="utf-8")
+    worker_cwd = Path.cwd()
 
-    The worker cwd is restored afterwards so the pytest process is unaffected.
-    """
-    original = Path.cwd()
-    try:
-        remaining = await shell_tool._apply_leading_cd(command)
-        return remaining, Path.cwd()
-    finally:
-        os.chdir(original)
+    first = await shell_tool(Params(command=f"cd {sub} && pwd"))
+    assert not first.is_error
+    assert first.output == f"{sub}\n"
+    assert "__KIMO_CWD_" not in first.output
+    assert str(sub) in first.message
+    assert runtime.shell_cwd == str(sub)
 
+    # Next call starts in the persisted cwd without another cd.
+    second = await shell_tool(Params(command="cat marker.txt"))
+    assert not second.is_error
+    assert second.output == "found"
 
-async def test_leading_cd_is_persisted(shell_tool: Shell, tmp_path: Path):
-    """``cd <dir> && pwd`` drops the cd and applies the cwd change."""
-    target = tmp_path / "sub"
-    target.mkdir()
-    remaining, cwd_after = await _run_cd(shell_tool, f"cd {target} && pwd")
-    assert remaining == "pwd"
-    assert cwd_after == target
-
-
-async def test_consecutive_cd_applies_last(shell_tool: Shell, tmp_path: Path):
-    """``cd A; cd B; pwd`` persists both and lands on B."""
-    a = tmp_path / "a"
-    b = tmp_path / "b"
-    a.mkdir()
-    b.mkdir()
-    remaining, cwd_after = await _run_cd(shell_tool, f"cd {a}; cd {b}; pwd")
-    assert remaining == "pwd"
-    assert cwd_after == b
+    # The worker process's own cwd is untouched.
+    assert Path.cwd() == worker_cwd
 
 
-async def test_failing_cd_is_left_in_place(shell_tool: Shell):
-    """A cd to a missing directory is not stripped, so the shell reports it."""
-    original = Path.cwd()
-    remaining, cwd_after = await _run_cd(shell_tool, "cd /no/such/dir && pwd")
-    # The failing cd stays; the shell will surface the error.
-    assert remaining == "cd /no/such/dir && pwd"
-    assert cwd_after == original
+async def test_short_circuited_cd_does_not_change_cwd(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    runtime.shell_cwd = str(tmp_path)
+
+    result = await shell_tool(Params(command=f"false && cd {sub}"))
+    assert result.is_error
+    assert runtime.shell_cwd == str(tmp_path)
 
 
-async def test_quoted_cd_not_parsed(shell_tool: Shell):
-    """``echo "cd X"`` is not a top-level cd and must not be touched."""
-    remaining, _ = await _run_cd(shell_tool, 'echo "cd X"')
-    assert remaining == 'echo "cd X"'
+async def test_subshell_and_quoted_cd_do_not_change_cwd(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    runtime.shell_cwd = str(tmp_path)
+
+    subshell = await shell_tool(Params(command=f"( cd {sub} )"))
+    assert not subshell.is_error
+    assert runtime.shell_cwd == str(tmp_path)
+
+    quoted = await shell_tool(Params(command=f'echo "cd {sub}"'))
+    assert not quoted.is_error
+    assert quoted.output == f"cd {sub}\n"
+    assert runtime.shell_cwd == str(tmp_path)
 
 
-async def test_subshell_cd_not_parsed(shell_tool: Shell):
-    """A cd inside a subshell ``( cd D )`` is not a top-level segment."""
-    remaining, _ = await _run_cd(shell_tool, "( cd D )")
-    assert remaining == "( cd D )"
+async def test_failing_cd_reports_error_and_keeps_cwd(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    runtime.shell_cwd = str(tmp_path)
+    result = await shell_tool(Params(command="cd /no/such/dir && pwd"))
+    assert result.is_error
+    assert "No such file or directory" in result.output
+    assert runtime.shell_cwd == str(tmp_path)
 
 
-async def test_bare_cd_returns_empty(shell_tool: Shell, tmp_path: Path):
-    """A command that is only a persisted cd leaves nothing to run."""
-    remaining, cwd_after = await _run_cd(shell_tool, f"cd {tmp_path}")
-    assert remaining == ""
-    assert cwd_after == tmp_path
+async def test_exit_code_preserved_when_cwd_changes(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    runtime.shell_cwd = str(tmp_path)
+
+    result = await shell_tool(Params(command=f"cd {sub} && exit 7"))
+    assert result.is_error
+    assert "exit code: 7" in result.message
+    assert runtime.shell_cwd == str(sub)
 
 
-async def test_cd_with_semicolon_rejoin(shell_tool: Shell, tmp_path: Path):
-    """Non-cd segments rejoin with their original separators."""
-    a = tmp_path / "a"
-    a.mkdir()
-    remaining, _ = await _run_cd(shell_tool, f"cd {a} && echo hi; echo bye")
-    # The cd is dropped; the two echoes rejoin with the `&&` and `;` intact.
-    assert remaining == "echo hi ; echo bye"
+async def test_nonexistent_tracked_cwd_falls_back_to_work_dir(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    gone = tmp_path / "gone"
+    runtime.shell_cwd = str(gone)
+    result = await shell_tool(Params(command="pwd"))
+    assert not result.is_error
+    assert result.output == f"{runtime.session.work_dir}\n"
 
 
-async def test_cd_does_not_touch_cwd_when_absent(shell_tool: Shell):
-    """A command with no leading cd leaves the worker cwd unchanged."""
-    original = Path.cwd()
-    remaining, cwd_after = await _run_cd(shell_tool, "echo hello")
-    assert remaining == "echo hello"
-    assert cwd_after == original
+async def test_wire_soul_side_stamps_copy_without_mutating_part() -> None:
+    from kimo_cli.wire import Wire
+
+    part = TextPart(text="hi")
+    wire = Wire()
+    queue = wire._raw_queue.subscribe()
+    wire.soul_side.send(part)
+    received = await queue.get()
+
+    assert part.cwd is None
+    assert received.cwd == str(Path.cwd())

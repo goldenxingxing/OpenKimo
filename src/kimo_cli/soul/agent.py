@@ -235,8 +235,14 @@ class Runtime:
     """Folders and files the user named this session, trusted as Wiki evidence roots."""
     tool_output_offloader: ToolOutputOffloader | None = None
     """Overflowing tool output is persisted here so truncation loses nothing."""
+    shell_cwd: str | None = None
+    """Per-agent foreground shell working directory. Updated from the real shell's
+    final ``$PWD`` after each foreground Shell call (never mutates process cwd).
+    Subagents have their own Runtime, so their shell cwd stays isolated."""
 
     def __post_init__(self) -> None:
+        if self.shell_cwd is None:
+            self.shell_cwd = str(self.session.work_dir)
         if self.subagent_store is None:
             self.subagent_store = SubagentStore(self.session)
         if self.tool_output_offloader is None:

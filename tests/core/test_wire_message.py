@@ -822,7 +822,10 @@ def test_content_part_cwd_serialization() -> None:
     """``cwd`` appears in serialization only when set, and never by default."""
     plain = TextPart(text="hi")
     # Unset cwd is excluded: existing snapshots/consumers are unchanged.
-    assert serialize_wire_message(plain) == {"type": "ContentPart", "payload": {"type": "text", "text": "hi"}}
+    assert serialize_wire_message(plain) == {
+        "type": "ContentPart",
+        "payload": {"type": "text", "text": "hi"},
+    }
 
     tagged = TextPart(text="hi", cwd="D:/repo/sub")
     assert serialize_wire_message(tagged) == snapshot(

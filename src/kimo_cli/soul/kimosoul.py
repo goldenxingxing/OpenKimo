@@ -1972,6 +1972,15 @@ class KimoSoul:
                     self._issued_tool_calls.add(msg.id)
                 elif isinstance(msg, ToolResult):
                     self._completed_tool_calls.add(msg.tool_call_id)
+                elif (
+                    isinstance(msg, ContentPart)
+                    and msg.cwd is None
+                    and self._runtime.shell_cwd is not None
+                ):
+                    # Stamp a copy with this agent's tracked shell cwd so the
+                    # UI resolves relative paths against the right directory
+                    # without mutating the history message.
+                    msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
                 wire_send(msg)
 
             step_timeout = self._loop_control.step_timeout_s

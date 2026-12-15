@@ -2,8 +2,10 @@ import asyncio
 import codecs
 import contextlib
 import os
+import shlex
 import signal
 import subprocess
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Self, override
@@ -120,103 +122,45 @@ class Shell(CallableTool2[Params]):
         """
         return rewrite_windows_null_redirect(command, on_windows=self._on_windows)
 
-    async def _apply_leading_cd(self, command: str) -> str:
-        """Persist top-level ``cd`` commands into this worker's own cwd.
+    def _effective_cwd(self) -> str:
+        """This agent's tracked shell cwd, falling back to the session work dir."""
+        tracked = self._runtime.shell_cwd
+        if tracked and Path(tracked).is_dir():
+            return tracked
+        return str(self._runtime.session.work_dir)
 
-        Each shell tool call runs in a *fresh* ``bash -c`` subprocess whose cwd
-        does not carry over (see the tool docstring), so an agent that writes
-        ``cd /path && cmd`` leaves the next call back at the session work dir.
-        That makes the worker's ``Path.cwd()`` diverge from where the agent
-        thinks it is — and a relative path mention in the reply then resolves
-        against the wrong directory.
+    @staticmethod
+    def _new_cwd_sentinel() -> str:
+        return f"__KIMO_CWD_{uuid.uuid4().hex}__"
 
-        This splits the command on top-level ``;`` / ``&&`` / ``||`` separators
-        (honouring quotes and subshell depth), and for every segment that is a
-        bare ``cd <path>`` it performs a real ``kaos.chdir`` on this worker
-        process. The ``cd`` segments are then dropped from the command (their
-        effect now lives in the process cwd); the remaining segments are
-        rejoined with the separators that joined them, so control flow is
-        preserved. A ``cd`` that fails (bad path) is left in place so the shell
-        reports the error as it always did.
+    def _wrap_with_cwd_capture(self, command: str, sentinel: str) -> str:
+        """Run the command in the tracked cwd and report the shell's final $PWD.
 
-        ``cd`` is intentionally *not* parsed when it is not a top-level segment
-        — e.g. ``ls; cd B`` persists, but ``echo \"cd C\"`` does not, and a
-        ``cd`` inside a subshell ``( cd D )`` is not touched. ``cd`` with no
-        argument (``cd`` alone → HOME) and ``cd -`` are also persisted.
+        An EXIT trap captures the real shell's final ``$PWD`` even when the
+        command calls ``exit N`` (preserving the exit status), without
+        hand-parsing bash or mutating the worker process's global cwd. The
+        sentinel line is stripped from stdout before it reaches the model.
         """
-        if not command.strip():
-            return command
+        pwd_arg = '"$(cygpath -w "$PWD")"' if self._on_windows else '"$PWD"'
+        return (
+            f"cd {shlex.quote(self._effective_cwd())} || exit 1\n"
+            f"trap 'printf \"\\n{sentinel}%s\\n\" {pwd_arg}' EXIT\n"
+            f"{command}\n"
+        )
 
-        # Split into (segment, separator) pairs at top level. The separator is
-        # the full run of ; & | characters, so &&, || and ;; stay whole. Quotes
-        # and subshell parens shield nested separators from the split.
-        segments: list[str] = []
-        seps: list[str] = []
-        buf: list[str] = []
-        depth = 0
-        quote: str | None = None
-        i = 0
-        n = len(command)
-        while i < n:
-            ch = command[i]
-            if quote:
-                buf.append(ch)
-                if ch == quote:
-                    quote = None
-                i += 1
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-            if depth == 0 and ch in (";", "&", "|"):
-                segments.append("".join(buf).strip())
-                buf = []
-                # Consume the whole run of separator chars.
-                j = i
-                while j < n and command[j] in (";", "&", "|"):
-                    j += 1
-                seps.append(command[i:j])
-                i = j
-                continue
-            buf.append(ch)
-            i += 1
-        segments.append("".join(buf).strip())
-
-        kept: list[str] = []
-        kept_seps: list[str] = []
-        for idx, seg in enumerate(segments):
-            stripped = seg.strip()
-            # A bare ``cd`` (no target → HOME) or ``cd <target>``.
-            is_cd = stripped == "cd" or stripped.startswith("cd ")
-            if is_cd:
-                target = stripped[2:].strip()
-                try:
-                    await kaos.chdir(target if target else str(Path.home()))
-                    continue  # dropped; cwd already applied on this process
-                except Exception:
-                    # Leave a failing cd in place so the shell reports the
-                    # error (path not found, etc.) exactly as before.
-                    pass
-            kept.append(stripped)
-            if idx < len(seps):
-                kept_seps.append(seps[idx])
-
-        if not kept:
-            return ""  # every segment was a persisted cd
-        rebuilt = kept[0]
-        for k, sep in enumerate(kept_seps):
-            if k + 1 < len(kept):
-                # Re-join with a space on each side of the separator. This is
-                # token-for-token identical to the original (``a&&b`` ≡
-                # ``a && b``) and keeps the rebuilt command readable.
-                rebuilt += f" {sep} " + kept[k + 1]
-        return rebuilt
+    @staticmethod
+    def _extract_cwd_sentinel(raw_stdout: bytes, sentinel: str) -> tuple[bytes, str | None]:
+        """Strip the trailing sentinel line from stdout, returning ``(clean, cwd)``."""
+        text = raw_stdout.decode("utf-8", errors="replace")
+        marker = f"\n{sentinel}"
+        idx = text.rfind(marker)
+        if idx == -1:
+            return raw_stdout, None
+        tail = text[idx + 1 :]
+        if not tail.startswith(sentinel) or "\n" in tail.strip():
+            return raw_stdout, None
+        new_cwd = tail[len(sentinel) :].strip()
+        return text[:idx].encode("utf-8"), (new_cwd or None)
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -232,12 +176,6 @@ class Shell(CallableTool2[Params]):
             return await self._run_in_background(params)
 
         command = self.preprocess_command(params.command)
-        command = await self._apply_leading_cd(command)
-
-        if not command.strip():
-            # Every top-level segment was a persisted cd: the cwd change is
-            # already applied to this worker, so there is nothing left to run.
-            return builder.ok(f"Directory is now {Path.cwd()}")
 
         result = await self._approval.request(
             self.name,
@@ -253,20 +191,42 @@ class Shell(CallableTool2[Params]):
         if not result:
             return result.rejection_error()
 
-        def stdout_cb(line: bytes):
-            line_str = line.decode(encoding="utf-8", errors="replace")
-            builder.write(line_str)
+        sentinel = self._new_cwd_sentinel()
+        wrapped_command = self._wrap_with_cwd_capture(command, sentinel)
+        stdout_chunks: list[bytes] = []
+        previous_cwd = self._effective_cwd()
+
+        def stdout_cb(chunk: bytes):
+            # Buffered until exit so the cwd sentinel line never leaks into
+            # the model-visible output (not even under truncation).
+            stdout_chunks.append(chunk)
 
         def stderr_cb(line: bytes):
             line_str = line.decode(encoding="utf-8", errors="replace")
             builder.write(line_str)
 
+        def flush_stdout() -> str | None:
+            clean, new_cwd = self._extract_cwd_sentinel(b"".join(stdout_chunks), sentinel)
+            if clean:
+                builder.write(clean.decode("utf-8", errors="replace"))
+            return new_cwd
+
         fg_timeout = params.timeout if params.timeout is not None else 60
         try:
-            exitcode = await self._run_shell_command(command, stdout_cb, stderr_cb, fg_timeout)
+            exitcode = await self._run_shell_command(
+                wrapped_command, stdout_cb, stderr_cb, fg_timeout
+            )
+            new_cwd = flush_stdout()
+            cwd_changed = False
+            if new_cwd and new_cwd != previous_cwd and Path(new_cwd).is_dir():
+                self._runtime.shell_cwd = new_cwd
+                cwd_changed = True
 
             if exitcode == 0:
-                return builder.ok("Command executed successfully.")
+                message = "Command executed successfully."
+                if cwd_changed:
+                    message += f"\n[Current working directory: {new_cwd}]"
+                return builder.ok(message)
             else:
                 brief = f"Failed with exit code: {exitcode}"
                 tail = builder.tail()
@@ -277,6 +237,7 @@ class Shell(CallableTool2[Params]):
                     brief=brief,
                 )
         except TimeoutError:
+            flush_stdout()
             return builder.error(
                 f"Command killed by timeout ({fg_timeout}s)",
                 brief=f"Killed by timeout ({fg_timeout}s)",
@@ -301,7 +262,6 @@ class Shell(CallableTool2[Params]):
             )
 
         command = self.preprocess_command(params.command)
-        command = await self._apply_leading_cd(command)
 
         result = await self._approval.request(
             self.name,
@@ -326,7 +286,7 @@ class Shell(CallableTool2[Params]):
                 tool_call_id=tool_call.id,
                 shell_name=self._shell_name,
                 shell_path=str(self._shell_path),
-                cwd=str(self._runtime.session.work_dir),
+                cwd=self._effective_cwd(),
             )
         except Exception as exc:
             logger.error(

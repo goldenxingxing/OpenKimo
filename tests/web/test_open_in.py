@@ -495,9 +495,7 @@ async def test_windows_global_fallback_finds_install_runtime(tmp_path, monkeypat
     install_runtime.mkdir(parents=True)
 
     monkeypatch.setattr(open_in_api.sys, "platform", "win32")
-    monkeypatch.setattr(
-        open_in_api, "_windows_install_runtime_anchor", lambda: install_runtime
-    )
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: install_runtime)
 
     response = await open_in_api.resolve_path(
         open_in_api.ResolvePathRequest(path=str(work_dir / "runtime"), work_dir=str(work_dir))

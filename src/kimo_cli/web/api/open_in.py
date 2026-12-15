@@ -331,20 +331,23 @@ def _enumerate_windows_drives() -> list[Path]:
     ``D:\\Users\\...`` while ``USERPROFILE=C:\\Users\\...``. Only an actual
     enumeration of the mounted drives sees the real target.
     """
+    import ctypes
+
+    # ``wmic`` was removed by default in Windows 11 24H2; use the Win32 API
+    # directly (no subprocess, works on every supported Windows release).
     try:
-        proc = subprocess.run(
-            ["wmic", "logicaldisk", "get", "name"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        get_drives = ctypes.windll.kernel32.GetLogicalDriveStringsW
+    except AttributeError:
+        return []
+    buf = ctypes.create_unicode_buffer(512)
+    length = get_drives(len(buf), buf)
+    if not length:
         return []
     drives: list[Path] = []
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if len(line) == 2 and line[1] == ":":
-            drives.append(Path(line + os.sep))
+    for entry in buf.value.split("\x00"):
+        entry = entry.strip()
+        if len(entry) == 3 and entry[1:3] == ":\\":
+            drives.append(Path(entry))
     return drives
 
 
