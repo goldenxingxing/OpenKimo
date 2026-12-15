@@ -13,9 +13,11 @@ install-prek: ## Install prek and repo git hooks.
 	@uv tool run prek install
 
 .PHONY: prepare
-prepare: download-deps install-prek ## Sync dependencies for all workspace packages and install prek hooks.
+prepare: download-deps install-prek ## Sync dependencies for all workspace packages and install git hooks.
 	@echo "==> Syncing dependencies for all workspace packages"
 	@uv sync --frozen --all-extras --all-packages
+	@echo "==> Enabling repo git hooks (.githooks, including pre-push checks)"
+	@git config core.hooksPath .githooks
 
 .PHONY: prepare-build
 prepare-build: download-deps ## Sync dependencies for releases without workspace sources.
