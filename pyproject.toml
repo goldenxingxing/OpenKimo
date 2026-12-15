@@ -1,6 +1,6 @@
 [project]
 name = "kimo-cli"
-version = "0.5.9"
+version = "0.5.10"
 description = "OpenKimo is a general AI agent for the terminal, web and desktop, derived from Moonshot AI's Kimo Code CLI."
 readme = "README.md"
 requires-python = ">=3.12"
