@@ -35,14 +35,14 @@ else
 fi
 
 # 1) Lint + typecheck for all four packages (ruff / pyright / ty / biome / tsc).
-#    pyright and ty are non-blocking here (|| true) exactly as CI allows, so the
-#    blocking CI checks they hide are re-run explicitly in step 2.
+#    Blocking web pyright (ci.yml) is part of check-kimo-cli; full pyright and
+#    ty stay non-blocking (|| true).
 echo "pre-push: make $check_targets (ruff/pyright/ty/biome/tsc)"
 env -u PYTHONPATH make $check_targets
 
-# 2) CI-extra: pyright on src/kimo_cli/web/ is blocking in ci.yml.
-echo "pre-push: pyright src/kimo_cli/web/ (blocking in ci.yml)"
-env -u PYTHONPATH uv run pyright src/kimo_cli/web/
+# 2) Windows cross-check: type-check Windows-only branches without a Windows host.
+echo "pre-push: make check-windows (pyright --pythonplatform Windows)"
+env -u PYTHONPATH make check-windows
 
 # 3) CI-extra: the frontend build step in ci.yml.
 echo "pre-push: npm build (frontend build in ci.yml)"

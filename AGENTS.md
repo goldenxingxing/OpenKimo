@@ -4,8 +4,10 @@
 
 - `make prepare` (sync deps for all workspace packages and install git hooks)
 - `make format`
-- `make check`
-- `make test`
+- `make check` (includes the blocking `pyright src/kimo_cli/web/` gate from `ci.yml`)
+- `make test` (includes frontend unit + component tests)
+- `make check-windows` (static Windows-branch type check without a Windows host)
+- `make test-release` (kimo-cli tests + e2e on Python 3.12, matching the release build)
 - `make ai-test`
 - `make build` / `make build-bin`
 

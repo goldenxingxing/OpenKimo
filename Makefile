@@ -66,12 +66,23 @@ gen-docs: ## Generate user docs with Kimo Code CLI.
 check: check-kimo-cli check-kosong check-pykaos check-web ## Run linting and type checks for all packages.
 
 check-kimo-cli: ## Run linting and type checks for Kimo Code CLI.
-	@echo "==> Checking Kimo Code CLI (ruff blocking; pyright + ty non-blocking)"
+	@echo "==> Checking Kimo Code CLI (ruff + web pyright blocking; full pyright + ty non-blocking)"
 	@uv run ruff check src tests benchmarks
 	@uv run ruff format --check src tests benchmarks
 	@uv run ruff check --select E9,F63,F7,F82 app packaging scripts .github/scripts
+	@uv run pyright src/kimo_cli/web/
 	@uv run pyright || true
 	@uv run ty check || true
+
+.PHONY: check-windows test-release
+check-windows: ## Type-check Windows-only code paths without a Windows host.
+	@echo "==> Checking Windows platform branches (pyright --pythonplatform Windows)"
+	@uv run pyright --pythonplatform Windows --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/web/api/open_in.py src/kimo_cli/utils/shell_quoting.py
+
+test-release: ## Run kimo-cli tests + e2e on Python 3.12 (the release/CI interpreter).
+	@echo "==> Running Kimo Code CLI tests on Python 3.12 (release interpreter)"
+	@UV_PYTHON=3.12 uv run pytest tests -q --inline-snapshot=disable
+	@UV_PYTHON=3.12 uv run pytest tests_e2e -q --inline-snapshot=disable
 
 check-kosong: ## Run linting and type checks for kosong.
 	@echo "==> Checking kosong (ruff blocking; pyright + ty non-blocking)"
