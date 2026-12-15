@@ -1,16 +1,11 @@
 #!/bin/sh
-# The suite, minus e2e. About two and a half minutes for 3773 tests.
+# Pre-push: run the checks CI will run, locally, so a push doesn't come
+# back with failures. Covers ci.yml, ci-kimo-cli.yml, ci-kosong.yml,
+# ci-pykaos.yml and ci-cross-platform.yml for everything this machine can
+# run. Windows/Intel-only build and nix-test jobs still need CI.
 #
-# This suite reached forty-four failures because nothing ran it — not CI, which
-# runs the outer repository's tests, and not anybody locally. Two were real
-# defects that sat in main: a session listing blind to every session written
-# after sessions moved into the work directory, and a benchmark pinned to one
-# machine's absolute path. The first is covered by tests/vis, in this tier.
-#
-# e2e is left out: another three minutes for fifty-nine tests, and what broke
-# there today were symptoms of a cause this tier already catches. Run it before
-# a release:  uv run pytest tests/e2e -q
-#
+# Enable once per clone with:
+#   git config core.hooksPath .githooks
 # `git push --no-verify` skips this.
 set -e
 
@@ -24,18 +19,29 @@ cd "$root"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 
 if ! command -v uv >/dev/null 2>&1; then
-    echo "pre-push: uv not found, skipping tests. Install uv or use --no-verify." >&2
+    echo "pre-push: uv not found, skipping checks. Install uv or use --no-verify." >&2
     exit 0
 fi
 
-echo "pre-push: ruff"
-uv run ruff check src tests benchmarks
-uv run ruff format --check src tests benchmarks
+# 1) Lint + typecheck for all four packages (ruff / pyright / ty / biome / tsc).
+#    pyright and ty are non-blocking here (|| true) exactly as CI allows, so the
+#    blocking CI checks they hide are re-run explicitly in step 2.
+echo "pre-push: make check (ruff/pyright/ty/biome/tsc, 4 packages)"
+env -u PYTHONPATH make check
 
-# -n 4, not the machine's core count. It was chosen because at -n 8 the wiki
-# lock test that asserts a subprocess has exited found it still running under
-# CPU contention; that race is fixed in the test itself now, and -n 8 passes.
-# The number stays at 4 because raising it buys nothing: 37 seconds at -n 8
-# against 38 at -n 4.
-echo "pre-push: tests (excluding e2e; run them before a release)"
-uv run pytest tests --ignore=tests/e2e -q -n 4
+# 2) CI-extra: pyright on src/kimo_cli/web/ is blocking in ci.yml.
+echo "pre-push: pyright src/kimo_cli/web/ (blocking in ci.yml)"
+env -u PYTHONPATH uv run pyright src/kimo_cli/web/
+
+# 3) CI-extra: the frontend build step in ci.yml.
+echo "pre-push: npm build (frontend build in ci.yml)"
+if command -v npm >/dev/null 2>&1; then
+    npm --prefix web run build
+else
+    echo "pre-push: npm not found, skipping web build." >&2
+fi
+
+# 4) All four package test suites (snapshot-checked; e2e included, as ci.yml
+#    and ci-kimo-cli.yml run them).
+echo "pre-push: make test (4 package suites, snapshot-checked, e2e included)"
+env -u PYTHONPATH make test
