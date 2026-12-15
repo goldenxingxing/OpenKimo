@@ -343,8 +343,11 @@ def _enumerate_windows_drives() -> list[Path]:
 
     # ``wmic`` was removed by default in Windows 11 24H2; use the Win32 API
     # directly (no subprocess, works on every supported Windows release).
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None:
+        return []
     try:
-        get_drives = ctypes.windll.kernel32.GetLogicalDriveStringsW
+        get_drives = kernel32.GetLogicalDriveStringsW
     except AttributeError:
         return []
     buf = ctypes.create_unicode_buffer(512)
@@ -354,7 +357,7 @@ def _enumerate_windows_drives() -> list[Path]:
     # GetLogicalDriveStringsW writes a double-NUL-terminated multi-string;
     # buf.value would stop at the first NUL and silently drop all later drives.
     multi = ctypes.wstring_at(ctypes.addressof(buf), length)
-    get_drive_type = getattr(ctypes.windll.kernel32, "GetDriveTypeW", None)
+    get_drive_type = getattr(kernel32, "GetDriveTypeW", None)
     drives: list[Path] = []
     for entry in multi.split("\x00"):
         entry = entry.strip()

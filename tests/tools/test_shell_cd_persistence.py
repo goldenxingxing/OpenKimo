@@ -8,6 +8,8 @@ never mutate the worker process's global cwd or the history message objects.
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 from kosong.message import TextPart
@@ -24,9 +26,9 @@ async def test_cd_persists_across_foreground_calls(
     (sub / "marker.txt").write_text("found", encoding="utf-8")
     worker_cwd = Path.cwd()
 
-    first = await shell_tool(Params(command=f"cd {sub} && pwd"))
+    first = await shell_tool(Params(command=f'cd "{sub}" && pwd'))
     assert not first.is_error
-    assert first.output == f"{sub}\n"
+    assert _normalize_pwd(first.output) == os.path.normpath(str(sub))
     assert "__KIMO_CWD_" not in first.output
     assert str(sub) in first.message
     assert runtime.shell_cwd == str(sub)
@@ -47,7 +49,7 @@ async def test_short_circuited_cd_does_not_change_cwd(
     sub.mkdir()
     runtime.shell_cwd = str(tmp_path)
 
-    result = await shell_tool(Params(command=f"false && cd {sub}"))
+    result = await shell_tool(Params(command=f'false && cd "{sub}"'))
     assert result.is_error
     assert runtime.shell_cwd == str(tmp_path)
 
@@ -59,7 +61,7 @@ async def test_subshell_and_quoted_cd_do_not_change_cwd(
     sub.mkdir()
     runtime.shell_cwd = str(tmp_path)
 
-    subshell = await shell_tool(Params(command=f"( cd {sub} )"))
+    subshell = await shell_tool(Params(command=f'( cd "{sub}" )'))
     assert not subshell.is_error
     assert runtime.shell_cwd == str(tmp_path)
 
@@ -86,7 +88,7 @@ async def test_exit_code_preserved_when_cwd_changes(
     sub.mkdir()
     runtime.shell_cwd = str(tmp_path)
 
-    result = await shell_tool(Params(command=f"cd {sub} && exit 7"))
+    result = await shell_tool(Params(command=f'cd "{sub}" && exit 7'))
     assert result.is_error
     assert "exit code: 7" in result.message
     assert f"[Current working directory: {sub}]" in result.message
@@ -100,7 +102,7 @@ async def test_large_stdout_streams_and_strips_sentinel(
     sub.mkdir()
     runtime.shell_cwd = str(tmp_path)
 
-    result = await shell_tool(Params(command=f"cd {sub} && python3 -c 'print(\"x\" * 200000)'"))
+    result = await shell_tool(Params(command=f'cd "{sub}" && python3 -c \'print("x" * 200000)\''))
     assert not result.is_error
     assert "__KIMO_CWD_" not in result.output
     assert runtime.shell_cwd == str(sub)
@@ -113,7 +115,15 @@ async def test_nonexistent_tracked_cwd_falls_back_to_work_dir(
     runtime.shell_cwd = str(gone)
     result = await shell_tool(Params(command="pwd"))
     assert not result.is_error
-    assert result.output == f"{runtime.session.work_dir}\n"
+    assert _normalize_pwd(result.output) == os.path.normpath(str(runtime.session.work_dir))
+
+
+def _normalize_pwd(output: str) -> str:
+    """Normalize Git Bash's ``/c/...`` pwd output back to a native path."""
+    out = output.strip()
+    if sys.platform == "win32" and len(out) >= 3 and out[0] == "/" and out[2] == "/":
+        out = f"{out[1].upper()}:{out[2:]}"
+    return os.path.normpath(out)
 
 
 def test_windows_wrap_uses_cygpath_and_parses_windows_cwd(
