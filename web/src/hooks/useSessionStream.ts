@@ -1503,9 +1503,12 @@ export function useSessionStream(
   const discardRetryAttemptMessages = useCallback(() => {
     const messageIds = new Set<string>();
     const discardedToolCallIds = new Set<string>();
-    if (thinkingMessageIdRef.current) {
-      messageIds.add(thinkingMessageIdRef.current);
-    }
+    // Keep the thinking message (and its id) across the retry: dropping it is
+    // what made a model that fails mid-reasoning look like the reasoning was
+    // wiped and the retried attempt started thinking from scratch. We reset
+    // the accumulated buffers below but deliberately keep thinkingMessageIdRef
+    // so the retried attempt's reasoning *replaces* the old content inside the
+    // surviving message instead of appending a duplicate message.
     if (textMessageIdRef.current) {
       messageIds.add(textMessageIdRef.current);
     }
@@ -1523,7 +1526,13 @@ export function useSessionStream(
       }
     }
 
-    resetStepState();
+    // Reset the accumulated buffers but NOT thinkingMessageIdRef: the thinking
+    // message stays on screen, its content gets replaced by the retried
+    // attempt's reasoning. Clearing currentThinkingRef restarts accumulation
+    // fresh inside the surviving message.
+    currentThinkingRef.current = "";
+    currentTextRef.current = "";
+    textMessageIdRef.current = null;
     for (const id of discardedToolCallIds) {
       currentToolCallsRef.current.delete(id);
     }
@@ -1547,7 +1556,7 @@ export function useSessionStream(
     if (messageIds.size > 0) {
       setMessages((prev) => prev.filter((msg) => !messageIds.has(msg.id)));
     }
-  }, [resetStepState, setMessages]);
+  }, [setMessages]);
 
   // Reset all state. `resetReplayState` stays on for reconnect/session-switch
   // (history is about to replay); turning it off keeps the loaded session's
@@ -1958,6 +1967,14 @@ export function useSessionStream(
           // cancel's reply that clears the retry line live is not in the
           // history, so a replay would show "retry 11" for a turn long over.
           clearStepRetryStatus();
+          // An interrupted turn can end right after a thinking block without
+          // a following text/tool-call/StepBegin. During replay `statusRef`
+          // is not "streaming", so the busy-recovery branch below would skip
+          // `completeStreamingMessages` and leave it stuck at "thinking".
+          if (isReplay && thinkingMessageIdRef.current) {
+            const thinkingId = thinkingMessageIdRef.current;
+            setMessages((prev) => endThinking(prev, thinkingId));
+          }
           // The turn ended early — whatever the todo list shows is a frozen
           // mid-task frame, not a finish line. Mark it so the panel says
           // "interrupted" instead of silently pinning stale progress. A later
@@ -2028,6 +2045,12 @@ export function useSessionStream(
                 role: "assistant",
                 variant: "thinking",
                 thinking: currentThinkingRef.current,
+                // Replayed history is finished output: <Reasoning> times
+                // streaming blocks with Date.now(), so marking replayed blocks
+                // streaming would fabricate a "Thought for 1s" duration (or
+                // leave a zero-duration block stuck on the thinking shimmer).
+                // Live blocks start as still-thinking and are ended by
+                // text/tool-call/StepBegin/TurnEnd via endThinking.
                 isStreaming: !isReplay,
               };
               if (textMessageIdRef.current) {
@@ -2050,7 +2073,11 @@ export function useSessionStream(
               setMessages((prev) =>
                 prev.map((msg) =>
                   msg.id === thinkingMessageIdRef.current
-                    ? { ...msg, thinking: currentThinkingRef.current }
+                    ? {
+                        ...msg,
+                        thinking: currentThinkingRef.current,
+                        isStreaming: isReplay ? msg.isStreaming : true,
+                      }
                     : msg,
                 ),
               );
@@ -2792,6 +2819,8 @@ export function useSessionStream(
                 variant: "thinking",
                 thinking: "",
                 thinkingSuppressed: true,
+                // Same reasoning as above: replayed placeholders are static;
+                // live placeholders stay thinking until output ends them.
                 isStreaming: !isReplay,
               };
               if (textMessageIdRef.current) {

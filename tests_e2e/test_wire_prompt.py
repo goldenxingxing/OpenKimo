@@ -13,7 +13,6 @@ from tests_e2e.wire_helpers import (
     make_home_dir,
     make_work_dir,
     normalize_response,
-    read_response,
     send_initialize,
     start_wire,
     summarize_messages,
@@ -439,7 +438,16 @@ def test_concurrent_prompt_error(tmp_path) -> None:
                 "params": {"user_input": "second"},
             }
         )
-        prompt2_resp = normalize_response(read_response(wire, "prompt-2"))
+        # Collect prompt-2's error response without dropping interleaved events:
+        # on a busy runner the step-1 StatusUpdate can arrive right after
+        # ApprovalRequest while prompt-2 is being handled.
+        while True:
+            msg = wire.read_json()
+            if msg.get("method") in {"event", "request"}:
+                messages.append(msg)
+            if msg.get("id") == "prompt-2":
+                prompt2_resp = normalize_response(msg)
+                break
         assert prompt2_resp == snapshot(
             {
                 "error": {

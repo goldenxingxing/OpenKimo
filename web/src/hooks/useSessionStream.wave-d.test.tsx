@@ -1306,6 +1306,82 @@ describe("Batch 11 session stream fixes", () => {
 });
 
 
+describe("StepRetry thinking retention and replay", () => {
+  it("keeps the thinking message across StepRetry and replaces its content", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    receive(ws, event("TurnBegin", { user_input: "go", todos: null }));
+    receive(ws, event("StepBegin", { n: 1 }));
+    receive(ws, event("ContentPart", { type: "think", think: "old attempt" }));
+
+    const before = result.current.messages.find((m) => m.variant === "thinking");
+    expect(before?.thinking).toBe("old attempt");
+
+    receive(
+      ws,
+      event("StepRetry", {
+        n: 1,
+        next_attempt: 2,
+        max_attempts: 2,
+        wait_seconds: 0,
+        error_type: "APITimeoutError",
+        message: "timeout",
+      }),
+    );
+
+    // The surviving thinking message is not removed.
+    const surviving = result.current.messages.filter((m) => m.variant === "thinking");
+    expect(surviving).toHaveLength(1);
+    expect(surviving[0].id).toBe(before?.id);
+
+    // A step retry re-runs the same step without a new StepBegin.
+    receive(ws, event("ContentPart", { type: "think", think: "new attempt" }));
+    receive(ws, event("ContentPart", { type: "text", text: "done" }));
+
+    const after = result.current.messages.filter((m) => m.variant === "thinking");
+    expect(after).toHaveLength(1);
+    expect(after[0].id).toBe(before?.id);
+    expect(after[0].thinking).toBe("new attempt");
+    expect(after[0].isStreaming).toBe(false);
+  });
+
+  it("ends a replayed thinking block when an interrupted turn ends without text", async () => {
+    const { result, ws } = await setup();
+    openLive(ws);
+
+    receive(ws, event("TurnBegin", { user_input: "go", todos: null }));
+    receive(ws, event("StepBegin", { n: 1 }));
+    receive(ws, event("ContentPart", { type: "think", think: "halfway" }));
+    receive(ws, event("TurnEnd", { interrupt_reason: "user_cancelled" }));
+
+    const thinking = result.current.messages.find((m) => m.variant === "thinking");
+    expect(thinking?.thinking).toBe("halfway");
+    expect(thinking?.isStreaming).toBe(false);
+  });
+
+  it("renders replayed thinking blocks as static rather than timing them from replay", async () => {
+    const { result, ws } = await setup();
+    act(() => {
+      ws.open();
+      ws.receive(event("TurnBegin", { user_input: "go", todos: null }));
+      ws.receive(event("StepBegin", { n: 1 }));
+      ws.receive(event("ContentPart", { type: "think", think: "historical thought" }));
+      ws.receive(event("TurnEnd", {}));
+      ws.receive({ jsonrpc: "2.0", method: "history_complete" });
+      ws.receive({
+        jsonrpc: "2.0",
+        method: "session_status",
+        params: { session_id: "session-1", state: "idle", seq: 1 },
+      });
+    });
+
+    const thinking = result.current.messages.find((m) => m.variant === "thinking");
+    expect(thinking?.thinking).toBe("historical thought");
+    expect(thinking?.isStreaming).toBe(false);
+  });
+});
+
 describe("Compaction indicators", () => {
   it("keeps the success text when the session goes idle after CompactionEnd", async () => {
     const { result, ws } = await setup();

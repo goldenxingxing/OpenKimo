@@ -38,8 +38,10 @@ from kimo_cli.wire.types import StepBegin, StepRetry
 
 
 class StaticStreamedMessage:
-    def __init__(self, parts: Sequence[StreamedMessagePart]) -> None:
-        self._iter = self._to_stream(parts)
+    def __init__(
+        self, parts: Sequence[StreamedMessagePart], delays: Sequence[float] | None = None
+    ) -> None:
+        self._iter = self._to_stream(parts, delays)
 
     def __aiter__(self) -> Self:
         return self
@@ -48,9 +50,11 @@ class StaticStreamedMessage:
         return await self._iter.__anext__()
 
     async def _to_stream(
-        self, parts: Sequence[StreamedMessagePart]
+        self, parts: Sequence[StreamedMessagePart], delays: Sequence[float] | None
     ) -> AsyncIterator[StreamedMessagePart]:
-        for part in parts:
+        for index, part in enumerate(parts):
+            if delays is not None and index < len(delays) and delays[index] > 0:
+                await asyncio.sleep(delays[index])
             yield part
 
     @property
@@ -783,3 +787,170 @@ async def test_stopping_interrupts_the_wait_before_the_next_attempt(
     # is drawn from [0.25, 0.75]s and has no cancellation point inside it).
     assert provider.generate_attempts == 1
     assert cancel.is_set()
+
+
+class _SlowStreamingProvider:
+    """Yields thinking chunks slower than one idle window in total, but with gaps
+    shorter than the idle window — must never be cut off by the idle timeout."""
+
+    name = "slow-streaming"
+
+    def __init__(self) -> None:
+        self.generate_attempts = 0
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def thinking_effort(self) -> ThinkingEffort | None:
+        return None
+
+    async def generate(
+        self, system_prompt: str, tools: Sequence[Tool], history: Sequence[Message]
+    ) -> StaticStreamedMessage:
+        self.generate_attempts += 1
+        return StaticStreamedMessage(
+            [
+                ThinkPart(think="chunk-1"),
+                ThinkPart(think="chunk-2"),
+                ThinkPart(think="chunk-3"),
+                TextPart(text="done"),
+            ],
+            delays=(0.15, 0.15, 0.15, 0.15),
+        )
+
+    def with_thinking(self, effort: ThinkingEffort) -> Self:
+        return self
+
+
+class _CancelOnHangProvider:
+    """Hangs until the idle timeout cancels it, then requests an outer Stop while
+    the timeout handler is draining the cancelled task."""
+
+    name = "cancel-on-hang"
+
+    def __init__(self, cancel: asyncio.Event) -> None:
+        self.cancel = cancel
+        self.generate_attempts = 0
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def thinking_effort(self) -> ThinkingEffort | None:
+        return None
+
+    async def generate(
+        self, system_prompt: str, tools: Sequence[Tool], history: Sequence[Message]
+    ) -> StaticStreamedMessage:
+        self.generate_attempts += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cancel.set()
+        raise AssertionError("unreachable")
+
+    def with_thinking(self, effort: ThinkingEffort) -> Self:
+        return self
+
+
+@pytest.mark.asyncio
+async def test_idle_timeout_resets_on_streamed_thinking(runtime: Runtime, tmp_path: Path) -> None:
+    """A slow reasoning model whose total duration exceeds step_timeout_s must
+    still finish in one attempt as long as it keeps streaming output."""
+    runtime.config.loop_control.max_retries_per_step = 1
+    runtime.config.loop_control.step_timeout_s = 0.3
+    provider = _SlowStreamingProvider()
+    llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
+    soul, context = _make_soul(runtime, llm, tmp_path)
+
+    t0 = time.monotonic()
+    await run_soul(soul, "slow think", _drain_ui_messages, asyncio.Event())
+    elapsed = time.monotonic() - t0
+
+    assert provider.generate_attempts == 1
+    assert elapsed >= 0.45
+    assert context.history[-1].extract_text(" ").strip() == "done"
+
+
+@pytest.mark.asyncio
+async def test_outer_cancel_during_idle_timeout_drain_is_not_swallowed(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """An outer user cancellation arriving while the idle-timeout handler drains
+    the cancelled step task must surface as RunCancelled, not APITimeoutError."""
+    from kimo_cli.soul import RunCancelled
+
+    runtime.config.loop_control.max_retries_per_step = 2
+    runtime.config.loop_control.step_timeout_s = 0.2
+    cancel = asyncio.Event()
+    provider = _CancelOnHangProvider(cancel)
+    llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
+    soul, _ = _make_soul(runtime, llm, tmp_path)
+
+    with pytest.raises(RunCancelled):
+        await run_soul(soul, "stop during timeout drain", _drain_ui_messages, cancel)
+
+    assert provider.generate_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_outer_cancel_drains_step_cleanup_before_raising(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """User Stop while a step is hanging (before the idle timeout fires) must
+    wait for the provider's teardown before surfacing RunCancelled."""
+    from kimo_cli.soul import RunCancelled
+
+    class _SlowCleanupProvider:
+        name = "slow-cleanup"
+        cleaned_up = False
+
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        @property
+        def model_name(self) -> str:
+            return self.name
+
+        @property
+        def thinking_effort(self) -> ThinkingEffort | None:
+            return None
+
+        async def generate(
+            self, system_prompt: str, tools: Sequence[Tool], history: Sequence[Message]
+        ) -> StaticStreamedMessage:
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                self.cleaned_up = True
+            raise AssertionError("unreachable")
+
+        def with_thinking(self, effort: ThinkingEffort) -> Self:
+            return self
+
+    runtime.config.loop_control.max_retries_per_step = 1
+    runtime.config.loop_control.step_timeout_s = 30.0
+    provider = _SlowCleanupProvider()
+    llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
+    soul, _ = _make_soul(runtime, llm, tmp_path)
+    cancel = asyncio.Event()
+
+    async def _stop_soon() -> None:
+        # Wait until the provider call is actually in flight on slow CI runners
+        # instead of relying on a fixed sleep before tripping the cancel event.
+        await provider.started.wait()
+        cancel.set()
+
+    stop_task = asyncio.create_task(_stop_soon())
+    try:
+        with pytest.raises(RunCancelled):
+            await run_soul(soul, "stop mid-step", _drain_ui_messages, cancel)
+    finally:
+        await stop_task
+
+    assert provider.cleaned_up is True
