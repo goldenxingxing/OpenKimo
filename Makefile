@@ -13,9 +13,17 @@ install-prek: ## Install prek and repo git hooks.
 	@uv tool run prek install
 
 .PHONY: prepare
-prepare: download-deps install-prek ## Sync dependencies for all workspace packages and install git hooks.
+prepare: download-deps ## Sync dependencies for all workspace packages and install git hooks.
 	@echo "==> Syncing dependencies for all workspace packages"
 	@uv sync --frozen --all-extras --all-packages
+	@echo "==> Ensuring Python 3.12 is available (release/CI interpreter for make test-release)"
+	@uv python install 3.12
+	@if command -v npm >/dev/null 2>&1; then \
+		echo "==> Installing web dependencies (npm ci)"; \
+		npm --prefix web ci; \
+	else \
+		echo "==> npm not found, skipping web dependencies (install Node.js 24+ for web checks)"; \
+	fi
 	@echo "==> Enabling repo git hooks (.githooks, including pre-push checks)"
 	@git config core.hooksPath .githooks
 
