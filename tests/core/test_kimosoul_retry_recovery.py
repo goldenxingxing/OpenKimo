@@ -889,3 +889,57 @@ async def test_outer_cancel_during_idle_timeout_drain_is_not_swallowed(
         await run_soul(soul, "stop during timeout drain", _drain_ui_messages, cancel)
 
     assert provider.generate_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_outer_cancel_drains_step_cleanup_before_raising(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """User Stop while a step is hanging (before the idle timeout fires) must
+    wait for the provider's teardown before surfacing RunCancelled."""
+    from kimo_cli.soul import RunCancelled
+
+    class _SlowCleanupProvider:
+        name = "slow-cleanup"
+        cleaned_up = False
+
+        @property
+        def model_name(self) -> str:
+            return self.name
+
+        @property
+        def thinking_effort(self) -> ThinkingEffort | None:
+            return None
+
+        async def generate(
+            self, system_prompt: str, tools: Sequence[Tool], history: Sequence[Message]
+        ) -> StaticStreamedMessage:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                self.cleaned_up = True
+            raise AssertionError("unreachable")
+
+        def with_thinking(self, effort: ThinkingEffort) -> Self:
+            return self
+
+    runtime.config.loop_control.max_retries_per_step = 1
+    runtime.config.loop_control.step_timeout_s = 30.0
+    provider = _SlowCleanupProvider()
+    llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
+    soul, _ = _make_soul(runtime, llm, tmp_path)
+    cancel = asyncio.Event()
+
+    async def _stop_soon() -> None:
+        await asyncio.sleep(0.05)
+        cancel.set()
+
+    stop_task = asyncio.create_task(_stop_soon())
+    try:
+        with pytest.raises(RunCancelled):
+            await run_soul(soul, "stop mid-step", _drain_ui_messages, cancel)
+    finally:
+        await stop_task
+
+    assert provider.cleaned_up is True

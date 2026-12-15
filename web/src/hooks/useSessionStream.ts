@@ -2024,14 +2024,13 @@ export function useSessionStream(
                 role: "assistant",
                 variant: "thinking",
                 thinking: currentThinkingRef.current,
-                // Always start the block as still-thinking. During a history
-                // replay `isReplay` is true and the old `!isReplay` forced
-                // isStreaming to false, so a reasoning block that was still in
-                // flight when the user switched sessions came back labelled
-                // "已思考" instead of "思考中". A later text/tool-call/StepBegin
-                // ends it via endThinking regardless of replay; if the replay
-                // ends on this block it genuinely is still thinking.
-                isStreaming: true,
+                // Replayed history is finished output: <Reasoning> times
+                // streaming blocks with Date.now(), so marking replayed blocks
+                // streaming would fabricate a "Thought for 1s" duration (or
+                // leave a zero-duration block stuck on the thinking shimmer).
+                // Live blocks start as still-thinking and are ended by
+                // text/tool-call/StepBegin/TurnEnd via endThinking.
+                isStreaming: !isReplay,
               };
               if (textMessageIdRef.current) {
                 // Text message already exists, insert thinking before it
@@ -2053,7 +2052,11 @@ export function useSessionStream(
               setMessages((prev) =>
                 prev.map((msg) =>
                   msg.id === thinkingMessageIdRef.current
-                    ? { ...msg, thinking: currentThinkingRef.current }
+                    ? {
+                        ...msg,
+                        thinking: currentThinkingRef.current,
+                        isStreaming: isReplay ? msg.isStreaming : true,
+                      }
                     : msg,
                 ),
               );
@@ -2794,9 +2797,9 @@ export function useSessionStream(
                 variant: "thinking",
                 thinking: "",
                 thinkingSuppressed: true,
-                // Same reasoning as above: a suppressed-thinking placeholder
-                // must also read as still-thinking until output ends it.
-                isStreaming: true,
+                // Same reasoning as above: replayed placeholders are static;
+                // live placeholders stay thinking until output ends them.
+                isStreaming: !isReplay,
               };
               if (textMessageIdRef.current) {
                 // Text message already exists, insert thinking before it

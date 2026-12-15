@@ -2038,7 +2038,12 @@ class KimoSoul:
                         # arrived during the wait) or cancel (silent long enough).
                 finally:
                     if not task.done():
-                        task.cancel()
+                        if not task.cancelling():
+                            task.cancel()
+                        # Drain the inner step's teardown (closing the stream,
+                        # cancelling tool futures) before an outer Stop or
+                        # timeout propagates to the caller.
+                        await asyncio.gather(task, return_exceptions=True)
 
             return await _run_step_with_idle_timeout()
 

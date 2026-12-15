@@ -1359,4 +1359,25 @@ describe("StepRetry thinking retention and replay", () => {
     expect(thinking?.thinking).toBe("halfway");
     expect(thinking?.isStreaming).toBe(false);
   });
+
+  it("renders replayed thinking blocks as static rather than timing them from replay", async () => {
+    const { result, ws } = await setup();
+    act(() => {
+      ws.open();
+      ws.receive(event("TurnBegin", { user_input: "go", todos: null }));
+      ws.receive(event("StepBegin", { n: 1 }));
+      ws.receive(event("ContentPart", { type: "think", think: "historical thought" }));
+      ws.receive(event("TurnEnd", {}));
+      ws.receive({ jsonrpc: "2.0", method: "history_complete" });
+      ws.receive({
+        jsonrpc: "2.0",
+        method: "session_status",
+        params: { session_id: "session-1", state: "idle", seq: 1 },
+      });
+    });
+
+    const thinking = result.current.messages.find((m) => m.variant === "thinking");
+    expect(thinking?.thinking).toBe("historical thought");
+    expect(thinking?.isStreaming).toBe(false);
+  });
 });
