@@ -2,8 +2,10 @@ import asyncio
 import codecs
 import contextlib
 import os
+import shlex
 import signal
 import subprocess
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Self, override
@@ -29,6 +31,9 @@ from kimo_cli.utils.subprocess_env import get_noninteractive_env
 MAX_FOREGROUND_TIMEOUT = 5 * 60
 MAX_BACKGROUND_TIMEOUT = 24 * 60 * 60
 _STREAM_CHUNK_SIZE = 64 * 1024
+# Enough to hold the trailing ``\n<sentinel><path>\n`` line while the rest of
+# stdout streams straight into ToolResultBuilder's bounded buffer/offloader.
+_MAX_CWD_SENTINEL_TAIL = 16 * 1024
 _CLEANUP_GRACE_S = 0.2
 _PROCESS_WAIT_TIMEOUT_S = 5.0
 
@@ -120,6 +125,46 @@ class Shell(CallableTool2[Params]):
         """
         return rewrite_windows_null_redirect(command, on_windows=self._on_windows)
 
+    def _effective_cwd(self) -> str:
+        """This agent's tracked shell cwd, falling back to the session work dir."""
+        tracked = self._runtime.shell_cwd
+        if tracked and Path(tracked).is_dir():
+            return tracked
+        return str(self._runtime.session.work_dir)
+
+    @staticmethod
+    def _new_cwd_sentinel() -> str:
+        return f"__KIMO_CWD_{uuid.uuid4().hex}__"
+
+    def _wrap_with_cwd_capture(self, command: str, sentinel: str) -> str:
+        """Run the command in the tracked cwd and report the shell's final $PWD.
+
+        An EXIT trap captures the real shell's final ``$PWD`` even when the
+        command calls ``exit N`` (preserving the exit status), without
+        hand-parsing bash or mutating the worker process's global cwd. The
+        sentinel line is stripped from stdout before it reaches the model.
+        """
+        pwd_arg = '"$(cygpath -w "$PWD")"' if self._on_windows else '"$PWD"'
+        return (
+            f"cd {shlex.quote(self._effective_cwd())} || exit 1\n"
+            f"trap 'printf \"\\n{sentinel}%s\\n\" {pwd_arg}' EXIT\n"
+            f"{command}\n"
+        )
+
+    @staticmethod
+    def _extract_cwd_sentinel(raw_stdout: bytes, sentinel: str) -> tuple[bytes, str | None]:
+        """Strip the trailing sentinel line from stdout, returning ``(clean, cwd)``."""
+        text = raw_stdout.decode("utf-8", errors="replace")
+        marker = f"\n{sentinel}"
+        idx = text.rfind(marker)
+        if idx == -1:
+            return raw_stdout, None
+        tail = text[idx + 1 :]
+        if not tail.startswith(sentinel) or "\n" in tail.strip():
+            return raw_stdout, None
+        new_cwd = tail[len(sentinel) :].strip()
+        return text[:idx].encode("utf-8"), (new_cwd or None)
+
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
         builder = ToolResultBuilder()
@@ -149,33 +194,62 @@ class Shell(CallableTool2[Params]):
         if not result:
             return result.rejection_error()
 
-        def stdout_cb(line: bytes):
-            line_str = line.decode(encoding="utf-8", errors="replace")
-            builder.write(line_str)
+        sentinel = self._new_cwd_sentinel()
+        wrapped_command = self._wrap_with_cwd_capture(command, sentinel)
+        pending_stdout = bytearray()
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        previous_cwd = self._effective_cwd()
+
+        def stdout_cb(chunk: bytes):
+            # Stream stdout as it arrives, holding back only a bounded tail so
+            # the cwd sentinel line never leaks into model-visible output.
+            pending_stdout.extend(chunk)
+            if len(pending_stdout) > _MAX_CWD_SENTINEL_TAIL:
+                overflow = len(pending_stdout) - _MAX_CWD_SENTINEL_TAIL
+                builder.write(stdout_decoder.decode(bytes(pending_stdout[:overflow])))
+                del pending_stdout[:overflow]
 
         def stderr_cb(line: bytes):
             line_str = line.decode(encoding="utf-8", errors="replace")
             builder.write(line_str)
 
+        def flush_stdout() -> str | None:
+            raw = bytes(pending_stdout)
+            pending_stdout.clear()
+            clean, new_cwd = self._extract_cwd_sentinel(raw, sentinel)
+            if clean:
+                builder.write(stdout_decoder.decode(clean, final=True))
+            return new_cwd
+
+        def record_cwd(new_cwd: str | None) -> str:
+            if new_cwd and new_cwd != previous_cwd and Path(new_cwd).is_dir():
+                self._runtime.shell_cwd = new_cwd
+                return f"\n[Current working directory: {new_cwd}]"
+            return ""
+
         fg_timeout = params.timeout if params.timeout is not None else 60
         try:
-            exitcode = await self._run_shell_command(command, stdout_cb, stderr_cb, fg_timeout)
-
+            exitcode = await self._run_shell_command(
+                wrapped_command, stdout_cb, stderr_cb, fg_timeout
+            )
+            cwd_notice = record_cwd(flush_stdout())
             if exitcode == 0:
-                return builder.ok("Command executed successfully.")
+                return builder.ok("Command executed successfully." + cwd_notice)
             else:
                 brief = f"Failed with exit code: {exitcode}"
                 tail = builder.tail()
                 if tail:
                     brief += f"\n{tail}"
+                brief += cwd_notice
                 return builder.error(
-                    f"Command failed with exit code: {exitcode}.",
+                    f"Command failed with exit code: {exitcode}.{cwd_notice}",
                     brief=brief,
                 )
         except TimeoutError:
+            cwd_notice = record_cwd(flush_stdout())
             return builder.error(
-                f"Command killed by timeout ({fg_timeout}s)",
-                brief=f"Killed by timeout ({fg_timeout}s)",
+                f"Command killed by timeout ({fg_timeout}s){cwd_notice}",
+                brief=f"Killed by timeout ({fg_timeout}s){cwd_notice}",
             )
         except Exception as e:
             logger.error(
@@ -221,7 +295,7 @@ class Shell(CallableTool2[Params]):
                 tool_call_id=tool_call.id,
                 shell_name=self._shell_name,
                 shell_path=str(self._shell_path),
-                cwd=str(self._runtime.session.work_dir),
+                cwd=self._effective_cwd(),
             )
         except Exception as exc:
             logger.error(
@@ -315,7 +389,7 @@ class Shell(CallableTool2[Params]):
         async def _signal_process(force: bool) -> None:
             if process is None:
                 return
-            if private_pgid:
+            if private_pgid and os.name != "nt":
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
                 return

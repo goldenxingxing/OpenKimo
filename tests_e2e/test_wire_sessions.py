@@ -241,7 +241,11 @@ def test_clear_context_rotates(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "The context has been cleared."},
+                    "payload": {
+                        "type": "text",
+                        "cwd": "<work_dir>",
+                        "text": "The context has been cleared.",
+                    },
                 },
                 {
                     "method": "event",
@@ -256,7 +260,9 @@ def test_clear_context_rotates(tmp_path) -> None:
                         "thinking_suppressed": None,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -332,7 +338,11 @@ def test_manual_compact(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "The context has been compacted."},
+                    "payload": {
+                        "type": "text",
+                        "cwd": "<work_dir>",
+                        "text": "The context has been compacted.",
+                    },
                 },
                 {
                     "method": "event",
@@ -347,7 +357,9 @@ def test_manual_compact(tmp_path) -> None:
                         "thinking_suppressed": None,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -471,9 +483,7 @@ def test_replay_streams_wire_history(tmp_path) -> None:
             m
             for m in messages
             if m.get("params", {}).get("type") == "Notification"
-            and str((m.get("params", {}).get("payload") or {}).get("type", "")).startswith(
-                "wiki."
-            )
+            and str((m.get("params", {}).get("payload") or {}).get("type", "")).startswith("wiki.")
         ]
         behavioral = [m for m in messages if m not in wiki_noise]
         # Every stored event must arrive in the replay stream (host-dependent
@@ -493,7 +503,7 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -518,7 +528,9 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -538,7 +550,7 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -553,7 +565,9 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

@@ -633,28 +633,18 @@ def test_im_binding_reused_across_turns(monkeypatch: pytest.MonkeyPatch, tmp_pat
 def test_im_turn_answers_questions_automatically(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AskUserQuestion must be auto-answered so IM turns never hang on it."""
-    from kimo_cli.web.im.runner import ImTurnRunner
+    """AskUserQuestion must be auto-answered so IM turns never hang on it.
+
+    Regression: the auto-answerer used to subscribe to ``runtime.root_wire_hub``
+    — a hub that only carries ApprovalRequest. A QuestionRequest travels on the
+    wire stream that ``KimoCLI.run`` yields, so a hub subscription never saw it
+    and the turn hung until the channel timeout (observed on DingTalk: the bot
+    replied \"thinking\" then nothing, twice).
+    """
+    from kosong.message import TextPart
+
+    from kimo_cli.web.im.runner import _auto_answer_question
     from kimo_cli.wire.types import QuestionItem, QuestionOption, QuestionRequest
-
-    class _FakeQueue:
-        def __init__(self, msgs: list) -> None:
-            self._it = iter(msgs)
-
-        async def get(self):  # noqa: ANN202 - test double
-            for m in self._it:
-                return m
-            await asyncio.sleep(3600)
-
-    class _FakeHub:
-        def __init__(self, msgs: list) -> None:
-            self._msgs = msgs
-
-        def subscribe(self):  # noqa: ANN202 - test double
-            return _FakeQueue(self._msgs)
-
-        def unsubscribe(self, q) -> None:  # noqa: ANN001 - test double
-            pass
 
     request = QuestionRequest(
         id="q1",
@@ -677,14 +667,12 @@ def test_im_turn_answers_questions_automatically(
 
     monkeypatch.setattr(QuestionRequest, "resolve", _spy)
 
-    fake_kimo = type("K", (), {"_runtime": type("R", (), {"root_wire_hub": _FakeHub([request])})})
-
+    # A QuestionRequest on the wire stream is consumed and auto-answered.
+    # (resolve() needs a running event loop, so run it inside asyncio.run.)
     async def _go() -> None:
-        task = asyncio.create_task(ImTurnRunner._answer_questions(fake_kimo))
-        await asyncio.sleep(0.1)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        assert _auto_answer_question(request) is True
+        # Non-question wire messages pass through untouched.
+        assert _auto_answer_question(TextPart(text="你好")) is False
 
     asyncio.run(_go())
     assert answered.get("继续吗？") and "IM" in answered["继续吗？"], (

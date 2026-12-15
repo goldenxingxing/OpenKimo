@@ -30,6 +30,16 @@ class ContentPart(BaseModel, ABC, MergeableMixin):
     type: str
     ...  # to be added by subclasses
 
+    cwd: str | None = Field(default=None, exclude_if=lambda v: not v)
+    """The agent's working directory at the moment this part was produced.
+
+    Populated by the wire layer when a part is sent to the client, so the
+    front end can resolve a relative path mention against the directory the
+    agent was actually in — not the session's fixed work dir. Never sent to
+    the LLM (providers map fields explicitly) and excluded from serialization
+    when unset, so history/token paths are unchanged for parts that lack it.
+    """
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
 

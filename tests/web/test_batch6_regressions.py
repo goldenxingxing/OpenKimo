@@ -701,11 +701,19 @@ async def test_stale_archive_done_callback_keeps_newer_guard() -> None:
 async def test_im_question_task_failure_does_not_mask_turn_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import asyncio as _asyncio
+    """A QuestionRequest is auto-answered inline and the reply text is kept.
 
+    Regression: the old design ran a separate auto-answer task subscribed to
+    ``runtime.root_wire_hub`` — a hub that only carries ApprovalRequest. A
+    QuestionRequest travels on the wire stream, so the hub subscription never
+    saw it and the turn hung until the channel timeout (observed on DingTalk:
+    "thinking" then nothing). The fix answers the question inline on the wire
+    stream instead, so no reply text is lost and nothing hangs.
+    """
     from kosong.message import TextPart
 
     from kimo_cli.web.im import runner as im_runner
+    from kimo_cli.wire.types import QuestionItem, QuestionOption, QuestionRequest
 
     class _StubKimo:
         @staticmethod
@@ -713,21 +721,24 @@ async def test_im_question_task_failure_does_not_mask_turn_result(
             return _StubKimo()
 
         async def run(self, user_input: object, cancel_event: object) -> Any:
-            # Yield to the loop first so the question task runs (and fails)
-            # before the turn finishes.
-            await _asyncio.sleep(0)
+            yield QuestionRequest(
+                id="q1",
+                tool_call_id="t1",
+                questions=[
+                    QuestionItem(
+                        question="继续吗？",
+                        header="",
+                        options=[QuestionOption(label="是", description="")],
+                        multi_select=False,
+                    )
+                ],
+            )
             yield TextPart(text="answer text")
 
         async def close(self) -> None:
             pass
 
-    async def failing_answer_questions(kimo: object) -> None:
-        raise RuntimeError("hub exploded")
-
     monkeypatch.setattr(im_runner, "KimoCLI", _StubKimo)
-    monkeypatch.setattr(
-        im_runner.ImTurnRunner, "_answer_questions", staticmethod(failing_answer_questions)
-    )
 
     result = await im_runner.ImTurnRunner()._run(object(), [])  # type: ignore[arg-type]
 

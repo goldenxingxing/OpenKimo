@@ -98,6 +98,8 @@ export type ContentPartEvent = {
     audio_url?: { url: string; id?: string | null };
     video_url?: { url: string; id?: string | null };
     encrypted?: string | null;
+    /** The agent's working directory when this part was produced. */
+    cwd?: string | null;
   };
 };
 
@@ -237,10 +239,11 @@ export type CompactionRetryEvent = {
 export type CompactionEndEvent = {
   type: "CompactionEnd";
   payload?: {
-    /** When false the compaction exhausted its retries; the session
-     *  continues with the un-compacted history. Absent means true,
+    /** When false the compaction exhausted its retries. Absent means true,
      *  matching older backends. */
     success?: boolean;
+    /** Optional backend explanation (e.g. self-heal image stripping). */
+    note?: string | null;
   };
 };
 

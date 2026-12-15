@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -479,6 +480,133 @@ async def test_resolve_reports_missing_without_work_dir(tmp_path) -> None:
 
     assert response.found is False
     assert response.resolved is None
+
+
+@pytest.mark.anyio
+async def test_windows_global_fallback_finds_install_runtime(tmp_path, monkeypatch) -> None:
+    """On Windows the whole-disk fallback must land on the OpenKimo install
+    root's own ``runtime`` directory when the agent cites ``runtime/`` — the
+    reported failure: the literal path (work_dir + runtime) does not exist,
+    the work-dir tree has no ``runtime``, and the mdfind path is macOS-only.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+
+    install_runtime = tmp_path / "Programs" / "OpenKimo" / "runtime"
+    install_runtime.mkdir(parents=True)
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: install_runtime)
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "runtime"), work_dir=str(work_dir))
+    )
+
+    assert response.found is True
+    assert response.resolved == str(install_runtime.resolve())
+
+
+@pytest.mark.anyio
+async def test_windows_global_fallback_returns_none_when_missing(tmp_path, monkeypatch) -> None:
+    """A plain missing name stays missing on Windows: the fallback walks a
+    bounded root set and answers only for a name it actually resolves.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    work_dir.mkdir()
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: None)
+    monkeypatch.setattr(open_in_api, "_enumerate_windows_drives", lambda: [])
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "gone.md"), work_dir=str(work_dir))
+    )
+
+    assert response.found is False
+    assert response.resolved is None
+
+
+@pytest.mark.anyio
+async def test_windows_global_fallback_never_shadows_work_dir_tree(tmp_path, monkeypatch) -> None:
+    """The Windows global fallback must not surface a same-named dir from
+    elsewhere while one under the work directory is the real referent.
+    """
+    work_dir = tmp_path / "local_agent_work"
+    nested = work_dir / "output" / "runtime"
+    nested.mkdir(parents=True)
+    # A decoy runtime lives outside the work dir (the install root).
+    outside = tmp_path / "Programs" / "OpenKimo" / "runtime"
+    outside.mkdir(parents=True)
+
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: outside)
+
+    response = await open_in_api.resolve_path(
+        open_in_api.ResolvePathRequest(path=str(work_dir / "runtime"), work_dir=str(work_dir))
+    )
+
+    # The work-dir tree search runs first; its answer always wins.
+    assert response.found is True
+    assert response.resolved == str(nested.resolve())
+
+
+def test_enumerate_windows_drives_reads_double_nul_multistring(monkeypatch) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    def fake_get_logical_drive_strings(_size, buf):
+        raw = "C:\\\x00D:\\\x00\x00"
+        buf.value = raw  # CTypes buffer holds embedded NULs; .value truncates at first
+        return len(raw)
+
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(
+            GetLogicalDriveStringsW=fake_get_logical_drive_strings,
+            GetDriveTypeW=lambda drive: 3 if drive == "C:\\" else 4,
+        )
+    )
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    assert open_in_api._enumerate_windows_drives() == [Path("C:\\")]
+
+
+def test_windows_basename_search_rejects_empty_and_dot_segments(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    for bad in ("", ".", ".."):
+        assert open_in_api._bfs_by_basename(tmp_path, bad) is None
+        assert open_in_api._windows_global_by_basename(bad) is None
+
+
+def test_windows_bfs_is_case_insensitive(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    target = tmp_path / "MyRuntime" / "Bin"
+    target.mkdir(parents=True)
+    assert open_in_api._bfs_by_basename(tmp_path, "myruntime") == tmp_path / "MyRuntime"
+    assert open_in_api._bfs_by_basename(tmp_path, "bin") == target
+
+
+def test_windows_global_search_shares_deadline_across_all_drives(monkeypatch) -> None:
+    monkeypatch.setattr(open_in_api.sys, "platform", "win32")
+    monkeypatch.setattr(open_in_api, "_windows_install_runtime_anchor", lambda: None)
+    monkeypatch.setattr(
+        open_in_api, "_enumerate_windows_drives", lambda: [Path("C:\\"), Path("D:\\")]
+    )
+    monkeypatch.setenv("USERNAME", "alice")
+    deadlines: list[float | None] = []
+    searched_roots: list[str] = []
+
+    def fake_bfs(root: Path, _name: str, deadline: float | None = None) -> None:
+        searched_roots.append(str(root))
+        deadlines.append(deadline)
+        return None
+
+    monkeypatch.setattr(open_in_api, "_bfs_by_basename", fake_bfs)
+    monkeypatch.setattr(Path, "is_dir", lambda self: True)
+
+    assert open_in_api._windows_global_by_basename("runtime") is None
+    assert len(searched_roots) == 8  # 4 profile roots x 2 drives
+    assert len(set(deadlines)) == 1 and deadlines[0] is not None
+    assert any("D:\\" in r for r in searched_roots)
 
 
 @pytest.mark.anyio

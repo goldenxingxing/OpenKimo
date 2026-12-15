@@ -125,3 +125,132 @@ async def test_send_message_arms_the_watchdog_for_a_busy_cancel() -> None:
     sp._cancel_watchdog_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await sp._cancel_watchdog_task
+
+
+def _attach_fake_worker(sp: SessionProcess) -> MagicMock:
+    stdin = MagicMock()
+    stdin.write = MagicMock()
+    stdin.drain = AsyncMock()
+    process = MagicMock()
+    process.returncode = None
+    process.stdin = stdin
+    sp._process = process
+
+    async def fake_start(**kwargs) -> None:
+        return None
+
+    sp.start = fake_start  # type: ignore[method-assign]
+    return stdin
+
+
+async def _turn_event(sp: SessionProcess, params: object) -> None:
+    from kimo_cli.wire.jsonrpc import JSONRPCEventMessage
+
+    await sp._handle_out_message(JSONRPCEventMessage(method="event", params=params))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_autonomous_turn_marks_busy_and_forwards_cancel() -> None:
+    """Background follow-up turns have no prompt id, but must still be cancellable."""
+    from kimo_cli.wire.types import TurnBegin, TurnEnd
+
+    sp = SessionProcess(uuid4())
+    sp._broadcast = AsyncMock()  # type: ignore[method-assign]
+    stdin = _attach_fake_worker(sp)
+
+    await _turn_event(sp, TurnBegin(user_input="follow up"))
+
+    assert sp.is_busy is True
+    assert sp.status.state == "busy"
+
+    message = json.dumps({"jsonrpc": "2.0", "method": "cancel", "id": "cancel-1"})
+    await asyncio.wait_for(sp.send_message(message), timeout=5)
+
+    stdin.write.assert_called_once()
+    written = stdin.write.call_args.args[0].decode()
+    assert '"method":"cancel"' in written.replace(" ", "")
+    assert sp._cancel_watchdog_task is not None
+    sp._cancel_watchdog_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await sp._cancel_watchdog_task
+
+    await _turn_event(sp, TurnEnd(interrupt_reason="user_cancelled"))
+    assert sp.is_busy is False
+    assert sp.status.state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_terminates_an_unresponsive_autonomous_turn() -> None:
+    from kimo_cli.wire.types import TurnBegin
+
+    sp = SessionProcess(uuid4())
+    sp._broadcast = AsyncMock()  # type: ignore[method-assign]
+    _attach_fake_worker(sp)
+    stopped = asyncio.Event()
+
+    async def fake_stop_worker(*, reason: str | None = None, emit_status: bool = True) -> None:
+        assert reason == "cancel_watchdog"
+        stopped.set()
+
+    sp.stop_worker = fake_stop_worker  # type: ignore[method-assign]
+
+    await _turn_event(sp, TurnBegin(user_input="follow up"))
+    message = json.dumps({"jsonrpc": "2.0", "method": "cancel", "id": "cancel-1"})
+    await asyncio.wait_for(sp.send_message(message), timeout=5)
+
+    await asyncio.wait_for(stopped.wait(), timeout=5)
+    if sp._cancel_watchdog_task is not None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await sp._cancel_watchdog_task
+
+
+@pytest.mark.asyncio
+async def test_watchdog_ignores_autonomous_turn_started_after_the_cancel() -> None:
+    from kimo_cli.wire.types import TurnBegin, TurnEnd
+
+    sp = SessionProcess(uuid4())
+    sp._broadcast = AsyncMock()  # type: ignore[method-assign]
+    _attach_fake_worker(sp)
+    stop_worker = AsyncMock()
+    sp.stop_worker = stop_worker  # type: ignore[method-assign]
+
+    await _turn_event(sp, TurnBegin(user_input="first"))
+    sp._arm_cancel_watchdog(set())
+    await _turn_event(sp, TurnEnd(interrupt_reason="user_cancelled"))
+    await _turn_event(sp, TurnBegin(user_input="second"))
+    await asyncio.sleep(0.2)
+
+    stop_worker.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idle_cancel_returns_success_without_writing_to_worker() -> None:
+    sp = SessionProcess(uuid4())
+    sp._broadcast = AsyncMock()  # type: ignore[method-assign]
+    stdin = _attach_fake_worker(sp)
+
+    message = json.dumps({"jsonrpc": "2.0", "method": "cancel", "id": "cancel-1"})
+    await asyncio.wait_for(sp.send_message(message), timeout=5)
+
+    stdin.write.assert_not_called()
+    sp._broadcast.assert_awaited_once()  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_subagent_turn_events_do_not_toggle_root_busy_state() -> None:
+    from kimo_cli.wire.types import SubagentEvent, TurnBegin
+
+    sp = SessionProcess(uuid4())
+    sp._broadcast = AsyncMock()  # type: ignore[method-assign]
+
+    await _turn_event(
+        sp,
+        SubagentEvent(
+            parent_tool_call_id="call-1",
+            agent_id="a1",
+            subagent_type="coder",
+            event=TurnBegin(user_input="subtask"),
+        ),
+    )
+
+    assert sp.is_busy is False

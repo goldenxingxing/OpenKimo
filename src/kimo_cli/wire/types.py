@@ -174,6 +174,11 @@ class CompactionEnd(BaseModel):
     be a lie. Defaults to ``True`` so older clients that do not read the
     field still see the success behaviour they expect."""
 
+    note: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """Optional client-facing explanation (e.g. when oversized-request
+    self-heal will strip embedded images from the history next). Omitted from
+    serialized JSON when unset so existing wire records stay unchanged."""
+
 
 class HookTriggered(BaseModel):
     """A batch of hooks has been triggered and is now executing."""

@@ -89,7 +89,7 @@ download-ripgrep:
 		fi; \
 		if [ -n "$(RG_SHA256)" ]; then \
 			echo "Verifying ripgrep archive checksum"; \
-			RG_SHA256_EXPECT="$(RG_SHA256)" RG_ARCHIVE="$$ARCHIVE_PATH" python3 -c 'import hashlib,os; got=hashlib.sha256(open(os.environ["RG_ARCHIVE"],"rb").read()).hexdigest(); assert got==os.environ["RG_SHA256_EXPECT"], "checksum mismatch: "+got' || exit 1; \
+			RG_SHA256_EXPECT="$(RG_SHA256)" RG_ARCHIVE="$$ARCHIVE_PATH" python3 -c 'import hashlib,os,sys; got=hashlib.sha256(open(os.environ["RG_ARCHIVE"],"rb").read()).hexdigest(); sys.exit(0) if got==os.environ["RG_SHA256_EXPECT"] else sys.exit("checksum mismatch: "+got)' || exit 1; \
 		else \
 			echo "WARNING: RG_SHA256 is unset; the ripgrep archive is not verified" >&2; \
 		fi; \

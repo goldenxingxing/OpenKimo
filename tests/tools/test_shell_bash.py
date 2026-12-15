@@ -359,7 +359,8 @@ async def test_command_with_nul_redirect_is_rewritten_on_windows(
     with tool_call_context("Shell"):
         result = await shell(Params(command="ls 2>nul"))
     assert not result.is_error
-    assert captured == ["set -o pipefail; ls 2>/dev/null"]
+    assert len(captured) == 1
+    assert "ls 2>/dev/null" in captured[0]
 
 
 async def test_command_with_nul_redirect_passes_through_on_non_windows(
@@ -375,7 +376,9 @@ async def test_command_with_nul_redirect_passes_through_on_non_windows(
     with tool_call_context("Shell"):
         result = await shell(Params(command="ls 2>nul"))
     assert not result.is_error
-    assert captured == ["set -o pipefail; ls 2>nul"]
+    assert len(captured) == 1
+    assert captured[0].startswith("set -o pipefail; cd ")
+    assert captured[0].endswith("ls 2>nul\n")
 
 
 async def test_cancelled_command_kills_process(shell_tool: Shell, monkeypatch: pytest.MonkeyPatch):

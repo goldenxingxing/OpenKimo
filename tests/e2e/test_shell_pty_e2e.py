@@ -534,8 +534,6 @@ def test_shell_background_agent_approval_preserves_running_draft(tmp_path: Path)
     work_dir = make_work_dir(tmp_path)
     home_dir = make_home_dir(tmp_path)
     target_path = work_dir / "bg_draft.txt"
-    seed_path = work_dir / "seed.txt"
-    seed_path.write_text(("seed line for delay\n" * 2000), encoding="utf-8")
 
     root_scripts_path.write_text(
         json.dumps(
@@ -570,21 +568,13 @@ def test_shell_background_agent_approval_preserves_running_draft(tmp_path: Path)
             [
                 "\n".join(
                     [
-                        "text: Background subagent is preparing before approval.",
+                        "text: Background subagent will pause before approval.",
                         _build_tool_call_line(
-                            "rf-draft-1",
-                            "ReadFile",
+                            "sh-draft-1",
+                            "Shell",
                             {
-                                "path": str(seed_path),
-                            },
-                        ),
-                        _build_tool_call_line(
-                            "rf-draft-2",
-                            "ReadFile",
-                            {
-                                "path": str(seed_path),
-                                "line_offset": 200,
-                                "n_lines": 200,
+                                "command": "sleep 3",
+                                "description": "pause before approval",
                             },
                         ),
                     ]
@@ -660,14 +650,34 @@ def test_shell_background_agent_approval_preserves_running_draft(tmp_path: Path)
 
         turn_mark = shell.mark()
         shell.send_line("Launch a background agent that writes a file.")
-        # Type the draft before the WriteFile approval modal opens. Once the
-        # modal is up, default_buffer.read_only becomes True (the running prompt
-        # hides its input), so any keystrokes typed after that are discarded and
-        # the draft never reaches the buffer. On fast CI runners the modal
-        # reliably beats the send_text below, which is why this test was flaky
+        # The subagent's first tool call is a short Shell sleep, which needs its
+        # own approval. Confirm it once; the subagent then sleeps, giving a
+        # deterministic window during which the input buffer accepts text and no
+        # approval modal is open. Without this window the WriteFile approval
+        # modal below can beat the typed draft, leaving the buffer read-only and
+        # discarding the keystrokes — the timing race that made this test flaky
         # (3.13/3.14 fail, 3.12 passes by timing luck).
+        shell.read_until_contains(
+            "requesting approval to run command",
+            after=turn_mark,
+            timeout=25.0,
+        )
+        shell.send_key("1")
+        # Now type the draft during the sleep window. The very first send_text
+        # can still be dropped if the Shell approval modal is mid-close
+        # (read_only is still True), so retry until the draft is echoed: the
+        # echo confirms the keystrokes reached the buffer. The sleep window
+        # makes a retry land before the WriteFile modal opens. The authoritative
+        # check is the final ``assert draft_text in begin_inputs`` below; the
+        # loop only maximises the chance the draft is in the buffer first.
         draft_text = "keep this draft"
-        shell.send_text(draft_text)
+        for _ in range(20):
+            shell.send_text(draft_text)
+            try:
+                shell.read_until_contains(draft_text, after=turn_mark, timeout=0.4)
+                break
+            except AssertionError:
+                continue
         shell.read_until_contains(
             "Root finished launching the background subagent.",
             after=turn_mark,

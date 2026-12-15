@@ -12,7 +12,7 @@ function activeToolMessage(): LiveMessage {
     id: "m1",
     role: "assistant",
     toolCall: {
-      title: "TaskOutput: wait for background task",
+      title: "TaskOutput:wait-for-background-task",
       type: "tool-TaskOutput",
       state: "input-available",
     } as NonNullable<LiveMessage["toolCall"]>,
@@ -24,13 +24,13 @@ function pendingApprovalMessage(): LiveMessage {
     id: "m2",
     role: "assistant",
     toolCall: {
-      title: "Shell: rm -rf /tmp/x",
+      title: "Shell:rm-rf-tmp-x",
       type: "tool-Shell",
       state: "approval-requested",
       approval: {
         id: "ap1",
-        action: "run shell command",
-        description: "Run command",
+        action: "run-shell-command",
+        description: "chat:activity.tools.Bash",
         sender: "Shell",
         resolved: false,
       },
@@ -93,5 +93,41 @@ describe("deriveActivityStatus", () => {
 
     expect(detail.status).toBe("processing");
     expect(detail.description).toBe("chat:activity.thinking");
+  });
+
+  it("maps OpenKimo built-in tool names to friendly activity keys", () => {
+    for (const [name, expected] of [
+      ["ReadFile", "chat:activity.tools.ReadFile"],
+      ["Shell", "chat:activity.tools.Shell"],
+      ["StrReplaceFile", "chat:activity.tools.StrReplaceFile"],
+    ]) {
+      const msg: LiveMessage = {
+        id: `tool-${name}`,
+        role: "assistant",
+        toolCall: {
+          title: `${name}:some/path.ts`,
+          type: `tool-${name}`,
+          state: "input-available",
+        } as NonNullable<LiveMessage["toolCall"]>,
+      };
+      const detail = deriveActivityStatus({ ...baseParams, messages: [msg] });
+      expect(detail.status).toBe("processing");
+      expect(detail.description).toBe(expected);
+    }
+  });
+
+  it("falls back to runningTool with the raw name for unknown tools", () => {
+    const msg: LiveMessage = {
+      id: "tool-custom",
+      role: "assistant",
+      toolCall: {
+        title: "CustomMcpTool:do-something",
+        type: "tool-CustomMcpTool",
+        state: "input-available",
+      } as NonNullable<LiveMessage["toolCall"]>,
+    };
+    const detail = deriveActivityStatus({ ...baseParams, messages: [msg] });
+    expect(detail.status).toBe("processing");
+    expect(detail.description).toBe("chat:activity.runningTool");
   });
 });

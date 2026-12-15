@@ -27,10 +27,36 @@ from kimo_cli.app import KimoCLI
 from kimo_cli.session import Session
 from kimo_cli.session import Session as KimoCLISession
 from kimo_cli.session_state import load_session_state, save_session_state
-from kimo_cli.utils.aioqueue import QueueShutDown
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.im import db
-from kimo_cli.wire.types import QuestionRequest
+from kimo_cli.wire.types import QuestionRequest, WireMessage
+
+# Auto-answer text for interactive questions (AskUserQuestion) in IM turns.
+# IM has no channel to carry the question out or an answer back, so the model
+# is told to fold the question into its plain-text reply instead.
+_IM_QUESTION_NOTE = (
+    "（IM 渠道不支持交互式选择；请把这个问题直接写进给用户的回复正文，"
+    "用户会在下一条消息里用文字回答。）"
+)
+
+
+def _auto_answer_question(msg: WireMessage) -> bool:
+    """Auto-answer an interactive question; return True when one was resolved.
+
+    IM has no channel to carry an AskUserQuestion out to the user or an answer
+    back, so a QuestionRequest is resolved with a guidance note and the model
+    is expected to ask the question in its plain-text reply instead — which
+    keeps the conversation flowing without a hang.
+
+    NOTE: this runs on the wire stream that ``KimoCLI.run`` yields, NOT on
+    ``runtime.root_wire_hub``. That hub only carries ApprovalRequest, so a hub
+    subscription would never see the question and the turn would hang until
+    the channel timeout.
+    """
+    if isinstance(msg, QuestionRequest):
+        msg.resolve({q.question: _IM_QUESTION_NOTE for q in msg.questions})
+        return True
+    return False
 
 
 def workspace_path(channel_id: int, external_id: str, *, bound: bool = False) -> Path:
@@ -143,55 +169,15 @@ class ImTurnRunner:
         texts: list[str] = []
         cancel_event = asyncio.Event()
         kimo = await KimoCLI.create(session, yolo=True, ui_mode="wire")
-        question_task = asyncio.create_task(self._answer_questions(kimo))
         try:
             async for msg in kimo.run(cast("list[ContentPart]", user_input), cancel_event):
+                if _auto_answer_question(msg):
+                    continue
                 if isinstance(msg, TextPart):
                     texts.append(msg.text)
         finally:
-            question_task.cancel()
-            try:
-                await question_task
-            except asyncio.CancelledError:
-                # Expected: we just cancelled it (or the turn itself is being
-                # cancelled and this await is where that lands).
-                pass
-            except Exception:
-                # _answer_questions failing (queue bug, hub teardown, ...) must
-                # not mask the turn's own result or exception: the reply text
-                # is already collected and the auto-answer loop is best-effort.
-                logger.exception("IM question auto-answer task failed")
             await kimo.close()
         return "".join(texts).strip()
-
-    @staticmethod
-    async def _answer_questions(kimo: KimoCLI) -> None:
-        """Auto-answer interactive questions so IM turns never hang on them.
-
-        IM has no channel to carry a question to the user or an answer back:
-        without this, AskUserQuestion sits unanswered until the turn hits the
-        channel timeout. Resolving with a note tells the model to ask the
-        question in its plain-text reply instead, where the user answers in
-        their next message — which keeps the conversation flowing.
-        """
-        runtime = getattr(kimo, "_runtime", None)
-        hub = getattr(runtime, "root_wire_hub", None)
-        if hub is None:
-            return
-        note = (
-            "（IM 渠道不支持交互式选择；请把这个问题直接写进给用户的回复正文，"
-            "用户会在下一条消息里用文字回答。）"
-        )
-        queue = hub.subscribe()
-        try:
-            while True:
-                msg = await queue.get()
-                if isinstance(msg, QuestionRequest):
-                    msg.resolve({q.question: note for q in msg.questions})
-        except QueueShutDown:
-            pass
-        finally:
-            hub.unsubscribe(queue)
 
     async def drop_session(self, channel_id: int, external_id: str) -> None:
         async with self._lock_for(channel_id, external_id):

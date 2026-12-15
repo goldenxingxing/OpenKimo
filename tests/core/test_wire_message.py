@@ -816,3 +816,42 @@ def test_read_wire_lines_preserves_record_timestamp(tmp_path: Path):
     # Request message keeps its record timestamp too
     assert parsed[1]["method"] == "request"
     assert parsed[1]["timestamp"] == request_ts
+
+
+def test_content_part_cwd_serialization() -> None:
+    """``cwd`` appears in serialization only when set, and never by default."""
+    plain = TextPart(text="hi")
+    # Unset cwd is excluded: existing snapshots/consumers are unchanged.
+    assert serialize_wire_message(plain) == {
+        "type": "ContentPart",
+        "payload": {"type": "text", "text": "hi"},
+    }
+
+    tagged = TextPart(text="hi", cwd="D:/repo/sub")
+    assert serialize_wire_message(tagged) == snapshot(
+        {"type": "ContentPart", "payload": {"type": "text", "text": "hi", "cwd": "D:/repo/sub"}}
+    )
+
+
+async def test_wire_soul_side_injects_cwd() -> None:
+    """``WireSoulSide.send`` stamps unset ``cwd`` with the worker cwd."""
+    from kimo_cli.wire import Wire
+
+    wire = Wire()
+    queue = wire._raw_queue.subscribe()
+    wire.soul_side.send(TextPart(text="hi"))
+    received = await queue.get()
+    # The raw queue carries the ContentPart itself.
+    assert received.type == "text"
+    assert received.cwd == str(Path.cwd())
+
+
+async def test_wire_soul_side_keeps_explicit_cwd() -> None:
+    """An already-set ``cwd`` is not overwritten."""
+    from kimo_cli.wire import Wire
+
+    wire = Wire()
+    queue = wire._raw_queue.subscribe()
+    wire.soul_side.send(TextPart(text="hi", cwd="D:/already/set"))
+    received = await queue.get()
+    assert received.cwd == "D:/already/set"

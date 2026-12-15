@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Literal
@@ -144,24 +145,32 @@ def _mdfind_by_basename(root: Path, name: str) -> Path | None:
     return best
 
 
-def _bfs_by_basename(root: Path, name: str) -> Path | None:
+def _bfs_by_basename(root: Path, name: str, deadline: float | None = None) -> Path | None:
     """Depth-limited BFS under ``root`` for an entry named ``name``.
 
     Returns the shallowest match — when several directories hold a file with
     the same name, the one closest to the work directory is the likeliest
     referent. Bounded by depth, visited-entry count and wall-clock time so a
-    pathological tree still answers quickly. Output-style directories are
-    seeded ahead of everything else: the fallback only runs for files
-    Spotlight has not indexed yet, and those are overwhelmingly things the
-    agent just wrote into its output area.
+    pathological tree still answers quickly. Callers walking several roots
+    may pass a shared ``deadline`` so each root does not get a fresh budget.
+    Output-style directories are seeded ahead of everything else: the fallback
+    only runs for files Spotlight has not indexed yet, and those are
+    overwhelmingly things the agent just wrote into its output area.
     """
     import time
     from collections import deque
 
-    deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+    if not name or name in (".", ".."):
+        return None
+    if deadline is None:
+        deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+    case_insensitive = sys.platform == "win32"
+    target = name.lower() if case_insensitive else name
     queue: deque[tuple[Path, int]] = deque([(root, 0)])
     visited = 0
     while queue:
+        if time.monotonic() > deadline:
+            return None
         current, depth = queue.popleft()
         subdirs: list[Path] = []
         try:
@@ -173,7 +182,7 @@ def _bfs_by_basename(root: Path, name: str) -> Path | None:
                     visited += 1
                     if visited > _MAX_VISITED_ENTRIES:
                         return None
-                    if entry.name == name:
+                    if (entry.name.lower() if case_insensitive else entry.name) == target:
                         return Path(entry.path)
                     if (
                         entry.is_dir(follow_symlinks=False)
@@ -294,6 +303,134 @@ def _mdfind_global_by_basename(root: Path, name: str) -> Path | None:
         if best is None or depth < best_depth:
             best, best_depth = path, depth
     return best
+
+
+def _windows_install_runtime_anchor() -> Path | None:
+    """The OpenKimo install-root ``runtime`` directory, if detectable.
+
+    When the agent cites a bare directory name like ``runtime/``, the most
+    likely referent is the OpenKimo installation's own ``runtime`` directory
+    — the agent routinely talks about the program it is running inside.
+    That directory is derivable from ``sys.executable``: a packaged install
+    places the interpreter at ``<install-root>/runtime/python/python.exe``,
+    so ``runtime`` is two levels up. Checking it first makes the Windows
+    global search land on the real target instantly instead of wandering a
+    whole disk full of unrelated same-named directories (Feishu, torch,
+    anaconda … all ship a ``runtime``).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        exe = Path(sys.executable).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    runtime = exe.parent.parent
+    if runtime.name.lower() == "runtime" and runtime.is_dir():
+        return runtime
+    return None
+
+
+def _enumerate_windows_drives() -> list[Path]:
+    """The fixed drive roots of this machine, e.g. ``[C:\\, D:\\]``.
+
+    ``os.environ`` variables like ``%USERPROFILE%`` cannot be trusted here:
+    a user profile can live on a non-system drive (D:) while the env var
+    points at C: — the OpenKimo install in question lives under
+    ``D:\\Users\\...`` while ``USERPROFILE=C:\\Users\\...``. Only an actual
+    enumeration of the mounted drives sees the real target.
+    """
+    import ctypes
+
+    # ``wmic`` was removed by default in Windows 11 24H2; use the Win32 API
+    # directly (no subprocess, works on every supported Windows release).
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None:
+        return []
+    try:
+        get_drives = kernel32.GetLogicalDriveStringsW
+    except AttributeError:
+        return []
+    buf = ctypes.create_unicode_buffer(512)
+    length = get_drives(len(buf), buf)
+    if not length:
+        return []
+    # GetLogicalDriveStringsW writes a double-NUL-terminated multi-string;
+    # buf.value would stop at the first NUL and silently drop all later drives.
+    multi = ctypes.wstring_at(ctypes.addressof(buf), length)
+    get_drive_type = getattr(kernel32, "GetDriveTypeW", None)
+    drives: list[Path] = []
+    for entry in multi.split("\x00"):
+        entry = entry.strip()
+        if len(entry) == 3 and entry[1:3] == ":\\":
+            # DRIVE_FIXED (3) or DRIVE_RAMDISK (6): skip network/removable
+            # drives whose is_dir() checks can stall for seconds.
+            if get_drive_type is not None and get_drive_type(entry) not in (3, 6):
+                continue
+            drives.append(Path(entry))
+    return drives
+
+
+def _windows_global_by_basename(name: str) -> Path | None:
+    """Find ``name`` across the machine on Windows (Spotlight-less fallback).
+
+    macOS has Spotlight (``mdfind``) to answer a whole-disk same-name search
+    in milliseconds; Windows has no equivalent index available here, so this
+    walks a bounded set of high-probability roots. The OpenKimo install root
+    is tried first because an agent citing ``runtime/`` is usually talking
+    about the program it is running inside. A bounded BFS over the user
+    profile directories on each drive covers the general case; both the
+    anchor and the walk respect a wall-clock budget so the click stays
+    snappy.
+    """
+    if not name or name in (".", ".."):
+        return None
+    deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+
+    # The install root first: an agent citing ``runtime/`` usually means the
+    # OpenKimo installation's own runtime, which answers instantly.
+    anchor = _windows_install_runtime_anchor()
+    if anchor is not None:
+        if anchor.name.lower() == name.lower():
+            return anchor
+        candidate = anchor / name
+        if candidate.exists():
+            return candidate
+        hit = _bfs_by_basename(anchor, name, deadline=deadline)
+        if hit is not None:
+            return hit
+
+    # General case: bounded walk over the current user's profile on every
+    # drive, preferring the locations where a program install is likely.
+    user = os.environ.get("USERNAME", "")
+    roots: list[Path] = []
+    for drive in _enumerate_windows_drives():
+        if user:
+            roots += [
+                drive / "Users" / user / "AppData" / "Local" / "Programs",
+                drive / "Users" / user / "AppData" / "Local",
+                drive / "Users" / user / "AppData" / "Roaming",
+                drive / "Users" / user,
+            ]
+    for root in roots:
+        if time.monotonic() > deadline:
+            return None
+        if not root.is_dir():
+            continue
+        hit = _bfs_by_basename(root, name, deadline=deadline)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _global_by_basename(root: Path, name: str) -> Path | None:
+    """Whole-disk same-name search, dispatched by platform.
+
+    macOS answers through Spotlight (``mdfind``); Windows has no such index
+    here, so it walks a bounded root set anchored at the OpenKimo install.
+    """
+    if sys.platform == "win32":
+        return _windows_global_by_basename(name)
+    return _mdfind_global_by_basename(root, name)
 
 
 def _resolve_path(path: str) -> Path:
@@ -631,7 +768,7 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     # tree was already searched exhaustively above.
     for variant in variants:
         match = await asyncio.to_thread(
-            _mdfind_global_by_basename,
+            _global_by_basename,
             work_root,
             Path(variant).name,
         )

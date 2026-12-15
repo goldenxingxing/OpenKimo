@@ -559,11 +559,16 @@ async def test_step_retry_event_after_partial_stream(runtime: Runtime, tmp_path:
     assert retry.error_type == "APIStatusError"
     assert retry.status_code == 429
     parts = [msg for msg in seen if isinstance(msg, ThinkPart | TextPart)]
+    work_dir = str(runtime.session.work_dir)
     assert parts == [
-        ThinkPart(think="old attempt"),
-        ThinkPart(think="new attempt"),
-        TextPart(text="done"),
+        ThinkPart(think="old attempt", cwd=work_dir),
+        ThinkPart(think="new attempt", cwd=work_dir),
+        TextPart(text="done", cwd=work_dir),
     ]
+    # Wire tagging must never leak cwd into the conversation history.
+    for msg in context.history:
+        for part in msg.content:
+            assert part.cwd is None
     assert context.history[-1].extract_text(" ").strip() == "done"
 
 

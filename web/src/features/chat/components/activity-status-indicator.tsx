@@ -18,6 +18,7 @@ export type ActivityDetail = {
 // --- Tool Name Mapping ---
 
 const KNOWN_TOOLS = new Set([
+  // Claude Code tool names (kept for compatibility)
   "Read",
   "Write",
   "Edit",
@@ -28,6 +29,27 @@ const KNOWN_TOOLS = new Set([
   "WebSearch",
   "Task",
   "NotebookEdit",
+  // OpenKimo built-in tool names
+  "ReadFile",
+  "WriteFile",
+  "StrReplaceFile",
+  "ReadMediaFile",
+  "Shell",
+  "Agent",
+  "FetchURL",
+  "SetTodoList",
+  "TaskList",
+  "TaskOutput",
+  "TaskStop",
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "Think",
+  "SendDMail",
+  "Memory",
+  "Wiki",
+  "ContextRetrieve",
+  "InstallSkill",
 ]);
 
 // --- Status Derivation ---

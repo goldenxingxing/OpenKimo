@@ -1797,6 +1797,15 @@ class KimoSoul:
         wire_send(StepBegin(n=step_no))
         try:
 
+            def _send_with_cwd(msg: Any) -> None:
+                if (
+                    isinstance(msg, ContentPart)
+                    and msg.cwd is None
+                    and self._runtime.shell_cwd is not None
+                ):
+                    msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
+                wire_send(msg)
+
             async def _run() -> Message | None:
                 history = list(self._context.history)
                 history.append(
@@ -1811,7 +1820,7 @@ class KimoSoul:
                     self._agent.system_prompt,
                     EmptyToolset(),
                     effective,
-                    on_message_part=wire_send,
+                    on_message_part=_send_with_cwd,
                 )
                 msg = result.message
                 if msg is None or msg.tool_calls:
@@ -1972,6 +1981,15 @@ class KimoSoul:
                     self._issued_tool_calls.add(msg.id)
                 elif isinstance(msg, ToolResult):
                     self._completed_tool_calls.add(msg.tool_call_id)
+                elif (
+                    isinstance(msg, ContentPart)
+                    and msg.cwd is None
+                    and self._runtime.shell_cwd is not None
+                ):
+                    # Stamp a copy with this agent's tracked shell cwd so the
+                    # UI resolves relative paths against the right directory
+                    # without mutating the history message.
+                    msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
                 wire_send(msg)
 
             step_timeout = self._loop_control.step_timeout_s
@@ -2374,7 +2392,12 @@ class KimoSoul:
         max_request_bytes = self._loop_control.max_request_bytes
         changed = False
         try:
-            await self.compact_context()
+            await self.compact_context(
+                failure_note=(
+                    "Embedded images will be stripped from the history next "
+                    "if the request is still too large."
+                ),
+            )
             changed = True
         except Exception as compact_err:
             logger.warning(
@@ -2441,6 +2464,7 @@ class KimoSoul:
         *,
         manual: bool = False,
         custom_instruction: str = "",
+        failure_note: str | None = None,
     ) -> None:
         """
         Compact the context.
@@ -2450,6 +2474,9 @@ class KimoSoul:
                 (e.g. via the ``/compact`` slash command). When ``False``, the
                 compaction is treated as auto-triggered by the system.
             custom_instruction: Optional user instruction to guide compaction focus.
+            failure_note: Optional client-facing explanation attached to
+                ``CompactionEnd(success=False)`` (e.g. when oversized-request
+                self-heal will strip images next).
 
         Raises:
             LLMNotSet: When the LLM is not set.
@@ -2602,7 +2629,7 @@ class KimoSoul:
             # tells the client the run ended because compact gave up, not
             # because it succeeded — otherwise the UI reports "Conversation
             # history compacted." on a session whose history is untouched.
-            wire_send(CompactionEnd(success=False))
+            wire_send(CompactionEnd(success=False, note=failure_note))
             raise
         self._set_trace_id(compaction_result.trace_id)
 
