@@ -903,6 +903,9 @@ async def test_outer_cancel_drains_step_cleanup_before_raising(
         name = "slow-cleanup"
         cleaned_up = False
 
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
         @property
         def model_name(self) -> str:
             return self.name
@@ -914,6 +917,7 @@ async def test_outer_cancel_drains_step_cleanup_before_raising(
         async def generate(
             self, system_prompt: str, tools: Sequence[Tool], history: Sequence[Message]
         ) -> StaticStreamedMessage:
+            self.started.set()
             try:
                 await asyncio.Event().wait()
             finally:
@@ -932,7 +936,9 @@ async def test_outer_cancel_drains_step_cleanup_before_raising(
     cancel = asyncio.Event()
 
     async def _stop_soon() -> None:
-        await asyncio.sleep(0.05)
+        # Wait until the provider call is actually in flight on slow CI runners
+        # instead of relying on a fixed sleep before tripping the cancel event.
+        await provider.started.wait()
         cancel.set()
 
     stop_task = asyncio.create_task(_stop_soon())
