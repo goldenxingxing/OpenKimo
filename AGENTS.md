@@ -2,7 +2,7 @@
 
 ## Quick commands (use uv)
 
-- `make prepare` (sync deps for all workspace packages and install git hooks)
+- `make prepare` (sync Python/npm deps, ensure Python 3.12, and enable `.githooks`)
 - `make format`
 - `make check` (includes the blocking `pyright src/kimo_cli/web/` gate from `ci.yml`)
 - `make test` (includes frontend unit + component tests)
