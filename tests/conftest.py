@@ -271,14 +271,18 @@ def runtime(
         root = rt.background_tasks.store.root
         if root.exists():
             deadline = time.monotonic() + 3.0
-            for file in root.rglob("*"):
-                if not file.is_file():
+            for task_dir in root.iterdir():
+                if not task_dir.is_dir():
                     continue
+                aside = task_dir.with_name(task_dir.name + ".closing")
                 while True:
                     try:
-                        with file.open("ab"):
-                            break
-                    except PermissionError:
+                        # Windows refuses to rename a directory while a child
+                        # still uses it as CWD or holds an open file in it.
+                        task_dir.rename(aside)
+                        aside.rename(task_dir)
+                        break
+                    except OSError:
                         if time.monotonic() > deadline:
                             break
                         time.sleep(0.05)
