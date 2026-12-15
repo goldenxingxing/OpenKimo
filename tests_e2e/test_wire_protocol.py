@@ -301,7 +301,11 @@ def test_external_tool_call(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "calling external tool"},
+                    "payload": {
+                        "type": "text",
+                        "cwd": "<work_dir>",
+                        "text": "calling external tool",
+                    },
                 },
                 {
                     "method": "event",
@@ -326,7 +330,9 @@ def test_external_tool_call(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "request",
@@ -355,7 +361,7 @@ def test_external_tool_call(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -370,7 +376,9 @@ def test_external_tool_call(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -413,7 +421,7 @@ def test_prompt_without_initialize(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "hello without init"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "hello without init"},
                 },
                 {
                     "method": "event",
@@ -428,7 +436,9 @@ def test_prompt_without_initialize(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

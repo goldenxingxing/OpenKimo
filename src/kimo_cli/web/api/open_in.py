@@ -145,24 +145,32 @@ def _mdfind_by_basename(root: Path, name: str) -> Path | None:
     return best
 
 
-def _bfs_by_basename(root: Path, name: str) -> Path | None:
+def _bfs_by_basename(root: Path, name: str, deadline: float | None = None) -> Path | None:
     """Depth-limited BFS under ``root`` for an entry named ``name``.
 
     Returns the shallowest match — when several directories hold a file with
     the same name, the one closest to the work directory is the likeliest
     referent. Bounded by depth, visited-entry count and wall-clock time so a
-    pathological tree still answers quickly. Output-style directories are
-    seeded ahead of everything else: the fallback only runs for files
-    Spotlight has not indexed yet, and those are overwhelmingly things the
-    agent just wrote into its output area.
+    pathological tree still answers quickly. Callers walking several roots
+    may pass a shared ``deadline`` so each root does not get a fresh budget.
+    Output-style directories are seeded ahead of everything else: the fallback
+    only runs for files Spotlight has not indexed yet, and those are
+    overwhelmingly things the agent just wrote into its output area.
     """
     import time
     from collections import deque
 
-    deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+    if not name or name in (".", ".."):
+        return None
+    if deadline is None:
+        deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
+    case_insensitive = sys.platform == "win32"
+    target = name.lower() if case_insensitive else name
     queue: deque[tuple[Path, int]] = deque([(root, 0)])
     visited = 0
     while queue:
+        if time.monotonic() > deadline:
+            return None
         current, depth = queue.popleft()
         subdirs: list[Path] = []
         try:
@@ -174,7 +182,7 @@ def _bfs_by_basename(root: Path, name: str) -> Path | None:
                     visited += 1
                     if visited > _MAX_VISITED_ENTRIES:
                         return None
-                    if entry.name == name:
+                    if (entry.name.lower() if case_insensitive else entry.name) == target:
                         return Path(entry.path)
                     if (
                         entry.is_dir(follow_symlinks=False)
@@ -343,10 +351,18 @@ def _enumerate_windows_drives() -> list[Path]:
     length = get_drives(len(buf), buf)
     if not length:
         return []
+    # GetLogicalDriveStringsW writes a double-NUL-terminated multi-string;
+    # buf.value would stop at the first NUL and silently drop all later drives.
+    multi = ctypes.wstring_at(ctypes.addressof(buf), length)
+    get_drive_type = getattr(ctypes.windll.kernel32, "GetDriveTypeW", None)
     drives: list[Path] = []
-    for entry in buf.value.split("\x00"):
+    for entry in multi.split("\x00"):
         entry = entry.strip()
         if len(entry) == 3 and entry[1:3] == ":\\":
+            # DRIVE_FIXED (3) or DRIVE_RAMDISK (6): skip network/removable
+            # drives whose is_dir() checks can stall for seconds.
+            if get_drive_type is not None and get_drive_type(entry) not in (3, 6):
+                continue
             drives.append(Path(entry))
     return drives
 
@@ -363,6 +379,8 @@ def _windows_global_by_basename(name: str) -> Path | None:
     anchor and the walk respect a wall-clock budget so the click stays
     snappy.
     """
+    if not name or name in (".", ".."):
+        return None
     deadline = time.monotonic() + _BFS_TIME_BUDGET_SECONDS
 
     # The install root first: an agent citing ``runtime/`` usually means the
@@ -374,7 +392,7 @@ def _windows_global_by_basename(name: str) -> Path | None:
         candidate = anchor / name
         if candidate.exists():
             return candidate
-        hit = _bfs_by_basename(anchor, name)
+        hit = _bfs_by_basename(anchor, name, deadline=deadline)
         if hit is not None:
             return hit
 
@@ -391,13 +409,13 @@ def _windows_global_by_basename(name: str) -> Path | None:
                 drive / "Users" / user,
             ]
     for root in roots:
-        if not root.is_dir():
-            continue
-        hit = _bfs_by_basename(root, name)
-        if hit is not None:
-            return hit
         if time.monotonic() > deadline:
             return None
+        if not root.is_dir():
+            continue
+        hit = _bfs_by_basename(root, name, deadline=deadline)
+        if hit is not None:
+            return hit
     return None
 
 

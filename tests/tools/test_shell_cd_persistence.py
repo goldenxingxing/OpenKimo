@@ -89,6 +89,20 @@ async def test_exit_code_preserved_when_cwd_changes(
     result = await shell_tool(Params(command=f"cd {sub} && exit 7"))
     assert result.is_error
     assert "exit code: 7" in result.message
+    assert f"[Current working directory: {sub}]" in result.message
+    assert runtime.shell_cwd == str(sub)
+
+
+async def test_large_stdout_streams_and_strips_sentinel(
+    shell_tool: Shell, runtime: Runtime, tmp_path: Path
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    runtime.shell_cwd = str(tmp_path)
+
+    result = await shell_tool(Params(command=f"cd {sub} && python3 -c 'print(\"x\" * 200000)'"))
+    assert not result.is_error
+    assert "__KIMO_CWD_" not in result.output
     assert runtime.shell_cwd == str(sub)
 
 
@@ -100,6 +114,20 @@ async def test_nonexistent_tracked_cwd_falls_back_to_work_dir(
     result = await shell_tool(Params(command="pwd"))
     assert not result.is_error
     assert result.output == f"{runtime.session.work_dir}\n"
+
+
+def test_windows_wrap_uses_cygpath_and_parses_windows_cwd(
+    shell_tool: Shell, tmp_path: Path
+) -> None:
+    shell_tool._on_windows = True
+    sentinel = shell_tool._new_cwd_sentinel()
+    wrapped = shell_tool._wrap_with_cwd_capture("pwd", sentinel)
+    assert 'cygpath -w "$PWD"' in wrapped
+
+    raw = f"output\n\n{sentinel}D:\\Users\\alice\\project\n".encode()
+    clean, cwd = shell_tool._extract_cwd_sentinel(raw, sentinel)
+    assert clean == b"output\n"
+    assert cwd == "D:\\Users\\alice\\project"
 
 
 async def test_wire_soul_side_stamps_copy_without_mutating_part() -> None:

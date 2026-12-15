@@ -31,6 +31,9 @@ from kimo_cli.utils.subprocess_env import get_noninteractive_env
 MAX_FOREGROUND_TIMEOUT = 5 * 60
 MAX_BACKGROUND_TIMEOUT = 24 * 60 * 60
 _STREAM_CHUNK_SIZE = 64 * 1024
+# Enough to hold the trailing ``\n<sentinel><path>\n`` line while the rest of
+# stdout streams straight into ToolResultBuilder's bounded buffer/offloader.
+_MAX_CWD_SENTINEL_TAIL = 16 * 1024
 _CLEANUP_GRACE_S = 0.2
 _PROCESS_WAIT_TIMEOUT_S = 5.0
 
@@ -193,54 +196,60 @@ class Shell(CallableTool2[Params]):
 
         sentinel = self._new_cwd_sentinel()
         wrapped_command = self._wrap_with_cwd_capture(command, sentinel)
-        stdout_chunks: list[bytes] = []
+        pending_stdout = bytearray()
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         previous_cwd = self._effective_cwd()
 
         def stdout_cb(chunk: bytes):
-            # Buffered until exit so the cwd sentinel line never leaks into
-            # the model-visible output (not even under truncation).
-            stdout_chunks.append(chunk)
+            # Stream stdout as it arrives, holding back only a bounded tail so
+            # the cwd sentinel line never leaks into model-visible output.
+            pending_stdout.extend(chunk)
+            if len(pending_stdout) > _MAX_CWD_SENTINEL_TAIL:
+                overflow = len(pending_stdout) - _MAX_CWD_SENTINEL_TAIL
+                builder.write(stdout_decoder.decode(bytes(pending_stdout[:overflow])))
+                del pending_stdout[:overflow]
 
         def stderr_cb(line: bytes):
             line_str = line.decode(encoding="utf-8", errors="replace")
             builder.write(line_str)
 
         def flush_stdout() -> str | None:
-            clean, new_cwd = self._extract_cwd_sentinel(b"".join(stdout_chunks), sentinel)
+            raw = bytes(pending_stdout)
+            pending_stdout.clear()
+            clean, new_cwd = self._extract_cwd_sentinel(raw, sentinel)
             if clean:
-                builder.write(clean.decode("utf-8", errors="replace"))
+                builder.write(stdout_decoder.decode(clean, final=True))
             return new_cwd
+
+        def record_cwd(new_cwd: str | None) -> str:
+            if new_cwd and new_cwd != previous_cwd and Path(new_cwd).is_dir():
+                self._runtime.shell_cwd = new_cwd
+                return f"\n[Current working directory: {new_cwd}]"
+            return ""
 
         fg_timeout = params.timeout if params.timeout is not None else 60
         try:
             exitcode = await self._run_shell_command(
                 wrapped_command, stdout_cb, stderr_cb, fg_timeout
             )
-            new_cwd = flush_stdout()
-            cwd_changed = False
-            if new_cwd and new_cwd != previous_cwd and Path(new_cwd).is_dir():
-                self._runtime.shell_cwd = new_cwd
-                cwd_changed = True
-
+            cwd_notice = record_cwd(flush_stdout())
             if exitcode == 0:
-                message = "Command executed successfully."
-                if cwd_changed:
-                    message += f"\n[Current working directory: {new_cwd}]"
-                return builder.ok(message)
+                return builder.ok("Command executed successfully." + cwd_notice)
             else:
                 brief = f"Failed with exit code: {exitcode}"
                 tail = builder.tail()
                 if tail:
                     brief += f"\n{tail}"
+                brief += cwd_notice
                 return builder.error(
-                    f"Command failed with exit code: {exitcode}.",
+                    f"Command failed with exit code: {exitcode}.{cwd_notice}",
                     brief=brief,
                 )
         except TimeoutError:
-            flush_stdout()
+            cwd_notice = record_cwd(flush_stdout())
             return builder.error(
-                f"Command killed by timeout ({fg_timeout}s)",
-                brief=f"Killed by timeout ({fg_timeout}s)",
+                f"Command killed by timeout ({fg_timeout}s){cwd_notice}",
+                brief=f"Killed by timeout ({fg_timeout}s){cwd_notice}",
             )
         except Exception as e:
             logger.error(
@@ -380,7 +389,7 @@ class Shell(CallableTool2[Params]):
         async def _signal_process(force: bool) -> None:
             if process is None:
                 return
-            if private_pgid:
+            if private_pgid and os.name != "nt":
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
                 return

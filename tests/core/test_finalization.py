@@ -176,6 +176,30 @@ async def test_finalization_produces_a_final_answer(
 
 
 @pytest.mark.asyncio
+async def test_finalization_stamps_tracked_shell_cwd(
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kosong.message import ContentPart
+
+    sent: list[object] = []
+    runtime.shell_cwd = str(tmp_path)
+    provider = _FinalizationChatProvider(on_finalize="text")
+    soul = _soul_with_budget(runtime, provider, tmp_path, monkeypatch, max_steps=1)
+    soul._runtime.shell_cwd = str(tmp_path)
+    monkeypatch.setattr(kimosoul_module, "wire_send", sent.append)
+
+    await soul._turn(Message(role="user", content="go"))
+
+    final_parts = [
+        m for m in sent if isinstance(m, ContentPart) and m.text and "final answer: Z" in m.text
+    ]
+    assert final_parts
+    assert [part.cwd for part in final_parts] == [str(tmp_path)] * len(final_parts)
+
+
+@pytest.mark.asyncio
 async def test_finalization_failure_falls_back_to_max_steps_reached(
     runtime: Runtime,
     tmp_path: Path,
