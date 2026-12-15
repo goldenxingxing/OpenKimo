@@ -9,6 +9,7 @@ not being cached as immutable.
 from __future__ import annotations
 
 import stat
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -57,7 +58,9 @@ def test_initial_admin_password_is_printed_once_and_never_logged(
     captured = capsys.readouterr()
     credential_path = tmp_path / "initial-admin-password.txt"
     assert credential_path.exists(), f"expected credential file, got: {captured.err!r}"
-    assert stat.S_IMODE(credential_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        # Windows reports writable files as 0o666 regardless of os.chmod(0o600).
+        assert stat.S_IMODE(credential_path.stat().st_mode) == 0o600
     password = credential_path.read_text(encoding="utf-8").strip()
     assert password, "generated password must not be empty"
     assert password not in captured.out

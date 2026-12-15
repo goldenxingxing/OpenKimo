@@ -119,7 +119,7 @@ def test_a_non_numeric_existing_value_is_replaced(tmp_path: Path) -> None:
     assert "compaction_trigger_ratio = 0.8" in path.read_text(encoding="utf-8")
 
 
-def test_unparseable_toml_is_left_alone(tmp_path: Path) -> None:
+def test_unparsable_toml_is_left_alone(tmp_path: Path) -> None:
     path = _config(tmp_path, "this is not = = toml\n")
     before = path.read_text(encoding="utf-8")
 

@@ -257,9 +257,9 @@ def request_config_reload(p: AppPaths) -> bool:
     try:
         path = p.app_support / RELOAD_SIGNAL_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The content is the timestamp so that two saves in the same second are
-        # still two distinct requests.
-        path.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+        # The content is the nanosecond timestamp so that two saves in the same
+        # clock tick (coarse on Windows) are still two distinct requests.
+        path.write_text(f"{time.time_ns()}\n", encoding="utf-8")
     except OSError:
         log.exception("could not write the config reload request")
         return False

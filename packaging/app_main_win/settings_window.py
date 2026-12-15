@@ -49,7 +49,7 @@ def _read_toml_default_model(paths: paths_mod.AppPaths) -> str:
     The web UI's model selector writes the default model to
     ``sessions/config.toml`` (and does not touch ``.env``), so the toml is
     the authoritative source for the default currently in effect. Returns
-    "" when the file is missing, unparseable, or has no default set.
+    "" when the file is missing, unparsable, or has no default set.
     """
     try:
         toml_path = paths.sessions_dir / "config.toml"

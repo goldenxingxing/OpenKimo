@@ -1,0 +1,23 @@
+# Vendored Mozilla PDF.js bundle (including 100+ non-English locale files).
+[files]
+extend-exclude = ["app/pdf-viewer/**"]
+
+[default.extend-words]
+# Regex stems and fragments
+temporar = "temporar"
+ment = "ment"
+profil = "profil"
+mis = "mis"
+# Proper nouns / product & API identifiers
+Sur = "Sur"
+Hashi = "Hashi"
+datas = "datas"
+iterm = "iterm"
+Iterm = "Iterm"
+seeked = "seeked"
+Seeked = "Seeked"
+# Hex ids / masked placeholders / intentional fixtures
+ba = "ba"
+abd = "abd"
+alue = "alue"
+worl = "worl"

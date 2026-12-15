@@ -381,6 +381,7 @@ async def test_resolve_work_relative_variant_runtime_error_degrades(
     from kimo_cli.web.api import open_in as open_in_api
 
     monkeypatch.setattr(open_in_api, "_find_by_basename", lambda root, name: None)
+    monkeypatch.setattr(open_in_api, "_global_by_basename", lambda root, name: None)
     target = Path("/definitely-not-under-the-work-dir/report.docx")
     original_resolve = Path.resolve
 

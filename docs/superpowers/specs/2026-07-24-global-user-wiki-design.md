@@ -76,7 +76,7 @@ It removes assumptions tied to the current development environment:
 - no workspace-local `output/`, raw-source, or coordination directory assumption;
 - no speculative multi-agent lease protocol in the content schema.
 
-The misspelled `comparations` path is normalized to `comparisons` everywhere.
+The misspelled `comparisons` path is normalized to `comparisons` everywhere.
 Wiki links and all internal paths are relative to the managed wiki root.
 
 No existing entity, concept, query, source, comparison, overview content, or other
