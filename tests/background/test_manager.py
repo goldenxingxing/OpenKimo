@@ -1281,18 +1281,6 @@ async def test_manager_surfaces_timeout_failure(runtime):
     assert stalled_events[0].severity == "warning"
     assert stalled_events[0].payload["diagnostics"] is not None
 
-    if os.name == "nt":
-        # taskkill /F releases the worker's output-file handle asynchronously;
-        # wait for it before pytest's TemporaryDirectory teardown removes the dir.
-        out_path = manager.resolve_output_path(view.spec.id)
-        async with asyncio.timeout(3):
-            while True:
-                try:
-                    with out_path.open("ab"):
-                        break
-                except PermissionError:
-                    await asyncio.sleep(0.05)
-
 
 def test_create_bash_task_refused_in_evolution_subprocess(runtime, monkeypatch):
     """A detached worker would outlive the verify timeout kill and leak."""

@@ -260,7 +260,28 @@ def runtime(
             tool_policy=ToolPolicy(mode="inherit"),
         )
     )
-    return rt
+    yield rt
+
+    if os.name == "nt":
+        # Background task workers killed via taskkill /F release their output
+        # file handles asynchronously; wait for them before Session's
+        # TemporaryDirectory teardown tries to delete the task directory.
+        import time
+
+        root = rt.background_tasks.store.root
+        if root.exists():
+            deadline = time.monotonic() + 3.0
+            for file in root.rglob("*"):
+                if not file.is_file():
+                    continue
+                while True:
+                    try:
+                        with file.open("ab"):
+                            break
+                    except PermissionError:
+                        if time.monotonic() > deadline:
+                            break
+                        time.sleep(0.05)
 
 
 @pytest.fixture

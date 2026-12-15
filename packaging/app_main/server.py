@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
+from uuid import uuid4
 
 from . import dotenv_io, userenv
 from .paths import AppPaths
@@ -257,9 +258,9 @@ def request_config_reload(p: AppPaths) -> bool:
     try:
         path = p.app_support / RELOAD_SIGNAL_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The content is the nanosecond timestamp so that two saves in the same
-        # clock tick (coarse on Windows) are still two distinct requests.
-        path.write_text(f"{time.time_ns()}\n", encoding="utf-8")
+        # Include a random suffix so two saves in the same coarse Windows clock
+        # tick (even with identical time.time_ns()) stay distinct requests.
+        path.write_text(f"{time.time_ns()} {uuid4().hex[:8]}\n", encoding="utf-8")
     except OSError:
         log.exception("could not write the config reload request")
         return False
