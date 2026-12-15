@@ -101,7 +101,7 @@ def test_shell_approval_approve(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -126,7 +126,9 @@ def test_shell_approval_approve(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "request",
@@ -168,7 +170,7 @@ def test_shell_approval_approve(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -183,7 +185,9 @@ def test_shell_approval_approve(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -240,7 +244,7 @@ def test_shell_approval_reject(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -265,7 +269,9 @@ def test_shell_approval_reject(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "request",
@@ -377,7 +383,7 @@ def test_approve_for_session(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -402,7 +408,9 @@ def test_approve_for_session(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "request",
@@ -448,7 +456,7 @@ def test_approve_for_session(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -463,7 +471,9 @@ def test_approve_for_session(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
                 {
@@ -475,7 +485,7 @@ def test_approve_for_session(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -500,7 +510,9 @@ def test_approve_for_session(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -520,7 +532,7 @@ def test_approve_for_session(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -535,7 +547,9 @@ def test_approve_for_session(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -589,7 +603,7 @@ def test_yolo_skips_approval(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "step1"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "step1"},
                 },
                 {
                     "method": "event",
@@ -614,7 +628,9 @@ def test_yolo_skips_approval(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -634,7 +650,7 @@ def test_yolo_skips_approval(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -649,7 +665,9 @@ def test_yolo_skips_approval(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -897,7 +915,7 @@ def test_display_block_todo(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "todo"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "todo"},
                 },
                 {
                     "method": "event",
@@ -925,7 +943,9 @@ def test_display_block_todo(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -947,7 +967,7 @@ def test_display_block_todo(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -962,7 +982,9 @@ def test_display_block_todo(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -1018,7 +1040,7 @@ def test_tool_call_part_streaming(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "start"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "start"},
                 },
                 {
                     "method": "event",
@@ -1051,7 +1073,9 @@ def test_tool_call_part_streaming(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -1073,7 +1097,7 @@ def test_tool_call_part_streaming(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -1088,7 +1112,9 @@ def test_tool_call_part_streaming(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -1142,7 +1168,7 @@ def test_default_agent_missing_tool(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "missing tool"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "missing tool"},
                 },
                 {
                     "method": "event",
@@ -1167,7 +1193,9 @@ def test_default_agent_missing_tool(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -1187,7 +1215,7 @@ def test_default_agent_missing_tool(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -1202,7 +1230,9 @@ def test_default_agent_missing_tool(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -1270,7 +1300,7 @@ def test_custom_agent_exclude_tool(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "missing tool"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "missing tool"},
                 },
                 {
                     "method": "event",
@@ -1295,7 +1325,9 @@ def test_custom_agent_exclude_tool(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "event",
@@ -1315,7 +1347,7 @@ def test_custom_agent_exclude_tool(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -1330,7 +1362,9 @@ def test_custom_agent_exclude_tool(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

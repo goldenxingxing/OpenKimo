@@ -127,7 +127,7 @@ def test_skill_prompt_injects_skill_text(tmp_path: Path, monkeypatch: pytest.Mon
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "skill ok"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "skill ok"},
                 },
                 {
                     "method": "event",
@@ -142,7 +142,9 @@ def test_skill_prompt_injects_skill_text(tmp_path: Path, monkeypatch: pytest.Mon
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -216,7 +218,11 @@ def test_flow_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": 'Unknown slash command "/flow:test-flow".'},
+                    "payload": {
+                        "type": "text",
+                        "cwd": "<work_dir>",
+                        "text": 'Unknown slash command "/flow:test-flow".',
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]
@@ -321,7 +327,9 @@ def test_mcp_tool_call(tmp_path) -> None:
                             "tools": 0,
                             "servers": [{"name": "test", "status": "connecting", "tools": []}],
                         },
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "MCPLoadingBegin", "payload": {}},
                 {
@@ -343,14 +351,16 @@ def test_mcp_tool_call(tmp_path) -> None:
                             "tools": 1,
                             "servers": [{"name": "test", "status": "connected", "tools": ["ping"]}],
                         },
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "MCPLoadingEnd", "payload": {}},
                 {"method": "event", "type": "StepBegin", "payload": {"n": 1}},
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "call mcp"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "call mcp"},
                 },
                 {
                     "method": "event",
@@ -375,7 +385,9 @@ def test_mcp_tool_call(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {
                     "method": "request",
@@ -417,7 +429,7 @@ def test_mcp_tool_call(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "done"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "done"},
                 },
                 {
                     "method": "event",
@@ -432,7 +444,9 @@ def test_mcp_tool_call(tmp_path) -> None:
                         "thinking_suppressed": False,
                         "yolo": None,
                         "mcp_status": None,
-                        "waiting_on_background": None, "background_tasks": None},
+                        "waiting_on_background": None,
+                        "background_tasks": None,
+                    },
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {"interrupt_reason": None}},
             ]

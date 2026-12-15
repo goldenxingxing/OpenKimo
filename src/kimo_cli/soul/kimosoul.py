@@ -1797,6 +1797,15 @@ class KimoSoul:
         wire_send(StepBegin(n=step_no))
         try:
 
+            def _send_with_cwd(msg: Any) -> None:
+                if (
+                    isinstance(msg, ContentPart)
+                    and msg.cwd is None
+                    and self._runtime.shell_cwd is not None
+                ):
+                    msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
+                wire_send(msg)
+
             async def _run() -> Message | None:
                 history = list(self._context.history)
                 history.append(
@@ -1811,7 +1820,7 @@ class KimoSoul:
                     self._agent.system_prompt,
                     EmptyToolset(),
                     effective,
-                    on_message_part=wire_send,
+                    on_message_part=_send_with_cwd,
                 )
                 msg = result.message
                 if msg is None or msg.tool_calls:
@@ -1972,6 +1981,15 @@ class KimoSoul:
                     self._issued_tool_calls.add(msg.id)
                 elif isinstance(msg, ToolResult):
                     self._completed_tool_calls.add(msg.tool_call_id)
+                elif (
+                    isinstance(msg, ContentPart)
+                    and msg.cwd is None
+                    and self._runtime.shell_cwd is not None
+                ):
+                    # Stamp a copy with this agent's tracked shell cwd so the
+                    # UI resolves relative paths against the right directory
+                    # without mutating the history message.
+                    msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
                 wire_send(msg)
 
             step_timeout = self._loop_control.step_timeout_s

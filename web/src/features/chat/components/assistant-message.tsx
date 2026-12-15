@@ -130,6 +130,10 @@ const renderAssistantText = (
   t: TFunction,
   workDir?: string | null,
 ) => {
+  // A message carries the cwd it was produced in (after a persisted ``cd``),
+  // which may differ from the session's work dir. Prefer it for path
+  // resolution so a relative mention resolves where the agent actually was.
+  const effWorkDir = message.cwd ?? workDir;
   return (
     <MessageContent className={assistantContentClass}>
       <div className="flex items-start gap-2">
@@ -144,7 +148,7 @@ const renderAssistantText = (
           />
         </div>
         <div className="flex-1 min-w-0">
-          <PathWorkDirContext.Provider value={workDir ?? null}>
+          <PathWorkDirContext.Provider value={effWorkDir ?? null}>
             <MessageResponse
               className="wrap-break-word"
               mode={message.isStreaming ? "streaming" : "static"}
@@ -153,7 +157,7 @@ const renderAssistantText = (
               {!message.isStreaming && message.content
                 ? // Finished reply: path mentions become inline clickable links
                   // (click = open, Cmd/Ctrl+click = reveal in Finder).
-                  linkifyPathsMarkdown(message.content, workDir)
+                  linkifyPathsMarkdown(message.content, effWorkDir)
                 : (message.content ?? t("chat:assistant.thinkingThroughResponse"))}
             </MessageResponse>
           </PathWorkDirContext.Provider>

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import copy
 from collections.abc import Callable
+from pathlib import Path
 
 from kosong.message import MergeableMixin
 
@@ -147,6 +148,14 @@ class WireSoulSide:
         self._merge_buffer: MergeableMixin | None = None
 
     def send(self, msg: WireMessage) -> None:
+        # Tag every content part with the cwd at the moment it is produced,
+        # so the front end can resolve a relative path mention against the
+        # directory the agent was actually in. Always copy: mutating the
+        # caller's ContentPart in place would leak wire metadata into the
+        # conversation history (KimoSoul stamps the agent's tracked cwd first).
+        if isinstance(msg, ContentPart) and msg.cwd is None:
+            msg = msg.model_copy(update={"cwd": str(Path.cwd())})
+
         if not isinstance(msg, ContentPart | ToolCallPart):
             logger.debug("Sending wire message: {msg}", msg=msg)
 

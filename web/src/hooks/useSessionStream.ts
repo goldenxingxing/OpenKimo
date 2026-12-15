@@ -2082,6 +2082,7 @@ export function useSessionStream(
                 variant: "text",
                 turnIndex: turnCounterRef.current > 0 ? turnCounterRef.current - 1 : undefined,
                 content: currentTextRef.current,
+                cwd: event.payload.cwd ?? undefined,
                 completedAt: eventTimestamp,
                 isStreaming: !isReplay,
               });

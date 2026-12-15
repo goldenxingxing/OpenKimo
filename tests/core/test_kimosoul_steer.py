@@ -450,7 +450,9 @@ async def test_run_soul_emits_steer_input_and_continues_same_turn(
             except QueueShutDown:
                 return
             seen.append(msg)
-            if not injected and msg == TextPart(text="first answer"):
+            if not injected and msg == TextPart(
+                text="first answer", cwd=str(runtime.session.work_dir)
+            ):
                 soul.steer("follow-up steer")
                 injected = True
 

@@ -68,7 +68,7 @@ def test_config_string(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "ok"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "ok"},
                 },
                 {
                     "method": "event",
@@ -166,7 +166,7 @@ def test_model_override(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ContentPart",
-                    "payload": {"type": "text", "text": "from B"},
+                    "payload": {"type": "text", "cwd": "<work_dir>", "text": "from B"},
                 },
                 {
                     "method": "event",
