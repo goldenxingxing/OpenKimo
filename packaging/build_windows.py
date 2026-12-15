@@ -872,7 +872,7 @@ def overlay_fresh_frontend(runtime: Path) -> None:
             shutil.rmtree(static_dest)
         static_dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(static_src, static_dest)
-        print(f"  overlayed fresh Vite dist -> {static_dest}")
+        print(f"  overlaid fresh Vite dist -> {static_dest}")
     elif static_alt.exists() and any(static_alt.iterdir()):
         print("  no fresh Vite dist; using committed kimo_cli/web/static.")
     else:

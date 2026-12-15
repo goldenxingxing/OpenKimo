@@ -233,7 +233,7 @@ def update_models(path: Path, models: list[dict[str, Any]]) -> None:
     ``capabilities`` key is overwritten whenever it is present in the entry
     (including as an empty list); a missing key leaves the toml value alone.
 
-    No-ops on empty list, missing file, or unparseable toml.
+    No-ops on empty list, missing file, or unparsable toml.
     """
     if not models or not path.exists():
         return
@@ -327,7 +327,7 @@ def set_default_model(path: Path, default: str) -> None:
     Pass the env value directly.
 
     No-ops if ``default`` is empty, the file is missing, the toml is
-    unparseable, or the existing value already matches.
+    unparsable, or the existing value already matches.
     """
     default = (default or "").strip()
     if not default or not path.exists():
@@ -470,7 +470,7 @@ def set_compaction_ratio(path: Path, ratio: float) -> None:
     yet — and this setting has no .env counterpart, so returning early meant
     the slider was silently discarded and reverted on the next open.
 
-    No-ops if the toml is unparseable or the value already matches.
+    No-ops if the toml is unparsable or the value already matches.
     """
     # Range first. It used to sit after the existence check, so
     # set_compaction_ratio(missing_path, 5.0) returned quietly instead of

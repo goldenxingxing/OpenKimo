@@ -330,7 +330,7 @@ def test_the_hub_knows_how_long_no_page_has_been_open() -> None:
     hub.unsubscribe(first)
     assert hub.unattended_for() == 0  # one page is still open
     hub.unsubscribe(second)
-    time.sleep(0.01)
+    time.sleep(0.05)  # Windows timer granularity is ~15.6 ms
     assert hub.unattended_for() > 0
 
 

@@ -14,7 +14,7 @@
 - Use exactly one current namespace: `users/default/wiki`; this is only a future multi-user migration seam.
 - Do not copy, scan, package, import, or migrate `/Users/qunwei/Documents/local_agent_work/wiki` or any private page.
 - Package only generic `schema.md`, `index.md`, `overview.md`, and `log.md` templates plus empty category directories.
-- Normalize the category name to `comparisons`; never introduce `comparations`.
+- Normalize the category name to `comparisons`; never introduce `comparisons`.
 - Do not add a standalone runtime, service, daemon, watcher, vector embeddings, vector database, or model reranker.
 - Do not change the Admin Panel or add a Wiki tab.
 - Do not expose directory/ZIP import; `ingest` accepts only current-session user-provided content or a permitted workspace file.

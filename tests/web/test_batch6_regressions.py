@@ -582,9 +582,10 @@ async def test_resolve_ancestor_candidate_resolve_error_degrades(
     work_root = tmp_path / "proj"
     work_root.mkdir()
     monkeypatch.chdir(work_root)
-    # Keep the basename fallback out of this test (mdfind/BFS are covered
+    # Keep the basename fallbacks out of this test (mdfind/BFS are covered
     # elsewhere); the ancestor-candidate loop is what is under test.
     monkeypatch.setattr(open_in_api, "_find_by_basename", lambda root, name: None)
+    monkeypatch.setattr(open_in_api, "_global_by_basename", lambda root, name: None)
 
     resolved_root = work_root.resolve()
     # The candidate joined onto the first ancestor of the work root.
