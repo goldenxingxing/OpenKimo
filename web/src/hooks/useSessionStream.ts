@@ -1946,6 +1946,14 @@ export function useSessionStream(
           // cancel's reply that clears the retry line live is not in the
           // history, so a replay would show "retry 11" for a turn long over.
           clearStepRetryStatus();
+          // An interrupted turn can end right after a thinking block without
+          // a following text/tool-call/StepBegin. During replay `statusRef`
+          // is not "streaming", so the busy-recovery branch below would skip
+          // `completeStreamingMessages` and leave it stuck at "thinking".
+          if (isReplay && thinkingMessageIdRef.current) {
+            const thinkingId = thinkingMessageIdRef.current;
+            setMessages((prev) => endThinking(prev, thinkingId));
+          }
           // The turn ended early — whatever the todo list shows is a frozen
           // mid-task frame, not a finish line. Mark it so the panel says
           // "interrupted" instead of silently pinning stale progress. A later

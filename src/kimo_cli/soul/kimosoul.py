@@ -2018,9 +2018,14 @@ class KimoSoul:
                                 return task.result()
                             task.cancel()
                             try:
-                                await task
+                                # Shield so an outer cancellation (e.g. user
+                                # Stop) propagates instead of being swallowed
+                                # while we drain the cancelled inner task.
+                                await asyncio.shield(task)
                             except asyncio.CancelledError:
-                                pass
+                                current = asyncio.current_task()
+                                if current is not None and current.cancelling() > 0:
+                                    raise
                             raise APITimeoutError(
                                 f"LLM step produced no output within {step_timeout:.0f}s"
                                 " (idle provider call); treating as a retryable timeout"
