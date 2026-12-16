@@ -124,6 +124,8 @@ def _signal_process_group_posix(pgid: int, sig: int) -> None:
     surviving members with ``ps`` and signaling each directly so cleanup never
     crashes and still reaches the descendants.
     """
+    if os.name == "nt":
+        return
     try:
         os.killpg(pgid, sig)
     except ProcessLookupError:
