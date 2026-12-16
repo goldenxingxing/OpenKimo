@@ -1,6 +1,10 @@
 """Tests for kimo_cli.evolution.library."""
 
 import json
+import os
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -303,3 +307,175 @@ def test_list_entries_returns_every_directory(share: Path):
     entries = library.list_entries(proposals)
 
     assert {entry.id for entry in entries} == {"with-meta", "without-meta"}
+
+
+# ---------------------------------------------------------------------------
+# verify_runs retention
+# ---------------------------------------------------------------------------
+
+
+def _make_run(root: Path, run_id: str, *, days_old: float, evidence: bool = True) -> Path:
+    """One verify run in the layout ``verify()`` writes."""
+    run_dir = root / "evolution" / "verify_runs" / run_id
+    tag = run_dir / "tag1"
+    (tag / "baseline").mkdir(parents=True)
+    (tag / "candidate").mkdir(parents=True)
+    (tag / "baseline" / "wire.jsonl").write_text("x" * 100, encoding="utf-8")
+    (tag / "candidate" / "wire.jsonl").write_text("x" * 100, encoding="utf-8")
+    (tag / "baseline.out").write_text("", encoding="utf-8")
+    (tag / "candidate.out").write_text("", encoding="utf-8")
+    old = time.time() - days_old * 86400
+    if evidence:
+        (run_dir / "evidence.json").write_text(json.dumps({"generated_at": old}), encoding="utf-8")
+    # Age uses the newer of evidence.generated_at and the directory mtime, so
+    # an old run must also look old on disk.
+    os.utime(run_dir, (old, old))
+    return run_dir
+
+
+def test_prune_verify_run_artifacts_keeps_evidence_and_drops_raw_runs(share: Path):
+    run = _make_run(share, "old1", days_old=40)
+
+    assert library.prune_verify_run_artifacts() == 1
+
+    assert (run / "evidence.json").is_file()
+    assert not (run / "tag1").exists()
+
+
+def test_prune_verify_run_artifacts_leaves_fresh_runs_alone(share: Path):
+    run = _make_run(share, "fresh1", days_old=1)
+
+    assert library.prune_verify_run_artifacts() == 0
+
+    assert (run / "tag1" / "baseline").is_dir()
+
+
+def test_prune_verify_run_artifacts_removes_runs_without_evidence(share: Path):
+    run = _make_run(share, "interrupted1", days_old=40, evidence=False)
+
+    assert library.prune_verify_run_artifacts() == 1
+
+    assert not run.exists()
+
+
+def test_prune_verify_run_artifacts_skips_the_current_proposal(share: Path):
+    run = _make_run(share, "current1", days_old=40)
+
+    assert library.prune_verify_run_artifacts(keep_ids={"current1"}) == 0
+
+    assert (run / "tag1" / "baseline").is_dir()
+
+
+def test_prune_verify_run_artifacts_without_a_verify_runs_dir(share: Path):
+    assert library.prune_verify_run_artifacts() == 0
+
+
+def test_prune_verify_run_artifacts_does_not_recount_an_already_pruned_run(share: Path):
+    """The kept evidence.json stays old, so a second pass must report nothing."""
+    _make_run(share, "old1", days_old=40)
+
+    assert library.prune_verify_run_artifacts() == 1
+    assert library.prune_verify_run_artifacts() == 0
+
+
+def test_prune_verify_run_artifacts_unlinks_symlinked_artifacts(share: Path):
+    """rmtree refuses a top-level symlink; the sweep must not leave it behind."""
+    run = _make_run(share, "old1", days_old=40)
+    outside = share / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    link = run / "tag1" / "linked"
+    link.symlink_to(outside, target_is_directory=True)
+
+    assert library.prune_verify_run_artifacts() == 1
+
+    assert not link.exists()
+    assert (outside / "keep.txt").is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod does not block reads on Windows")
+def test_prune_verify_run_artifacts_skips_an_unreadable_run(share: Path):
+    """One unreadable directory must not abort the sweep or block verification."""
+    bad = _make_run(share, "bad1", days_old=40)
+    good = _make_run(share, "old1", days_old=40)
+    os.chmod(bad, 0o000)
+    try:
+        assert library.prune_verify_run_artifacts() == 1
+    finally:
+        os.chmod(bad, 0o700)
+
+    assert (bad / "tag1" / "baseline").is_dir()
+    assert not (good / "tag1").exists()
+
+
+def test_prune_verify_run_artifacts_skips_a_symlinked_run(share: Path):
+    """A symlinked run directory must never be followed outside verify_runs."""
+    outside = share / "outside-run"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep", encoding="utf-8")
+    old = time.time() - 40 * 86400
+    (outside / "evidence.json").write_text(json.dumps({"generated_at": old}), encoding="utf-8")
+    runs_root = share / "evolution" / "verify_runs"
+    runs_root.mkdir(parents=True)
+    (runs_root / "link1").symlink_to(outside, target_is_directory=True)
+    os.utime(outside, (old, old))
+
+    assert library.prune_verify_run_artifacts() == 0
+
+    assert (outside / "precious.txt").is_file()
+
+
+def test_prune_verify_run_artifacts_honours_the_stop_event(share: Path):
+    run = _make_run(share, "old1", days_old=40)
+    stop = threading.Event()
+    stop.set()
+
+    assert library.prune_verify_run_artifacts(stop_event=stop) == 0
+
+    assert (run / "tag1" / "baseline").is_dir()
+
+
+def test_prune_verify_run_artifacts_retries_a_partial_sweep(
+    share: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A locked artifact must not push the run past the retention clock."""
+    run = _make_run(share, "old1", days_old=40)
+    before = run.stat().st_mtime
+    real_rmtree = library.shutil.rmtree
+    fail = {"locked": True}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        if fail["locked"] and path.name == "tag1":
+            raise OSError("locked")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(library.shutil, "rmtree", flaky_rmtree)
+
+    assert library.prune_verify_run_artifacts() == 0
+    assert (run / "tag1" / "baseline").is_dir()
+    assert run.stat().st_mtime == pytest.approx(before, abs=1.0)
+
+    fail["locked"] = False
+    assert library.prune_verify_run_artifacts() == 1
+    assert not (run / "tag1").exists()
+
+
+def test_prune_verify_run_artifacts_skips_a_run_with_a_fresh_lease(share: Path):
+    run = _make_run(share, "old1", days_old=40)
+    library.mark_verify_run_active(run)
+
+    assert library.prune_verify_run_artifacts() == 0
+
+    assert (run / "tag1" / "baseline").is_dir()
+
+
+def test_prune_verify_run_artifacts_prunes_after_the_lease_expires(share: Path):
+    run = _make_run(share, "old1", days_old=40)
+    marker = library.mark_verify_run_active(run)
+    expired = time.time() - library.ACTIVE_RUN_LEASE_SECONDS - 60
+    os.utime(marker, (expired, expired))
+    os.utime(run, (time.time() - 40 * 86400,) * 2)
+
+    assert library.prune_verify_run_artifacts() == 1
+
+    assert not (run / "tag1").exists()

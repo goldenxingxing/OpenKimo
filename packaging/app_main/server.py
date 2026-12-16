@@ -36,6 +36,12 @@ GRACEFUL_KILL_TIMEOUT = 5.0
 HEALTHCHECK_DEADLINE = 30.0
 EXIT_CODE_RESTART = 3
 
+# The uvicorn child appends its stdout/stderr here for the life of the app;
+# without a cap the access log grows forever (~18 MB/month of real traffic).
+# One previous file is kept so a recent crash is still inspectable.
+SERVER_LOG_MAX_BYTES = 10 * 1024 * 1024
+SERVER_LOG_BACKUP_SUFFIX = ".1"
+
 # Windows graceful-shutdown plumbing. On POSIX the supervisor uses
 # `start_new_session=True` so the uvicorn child has its own process group
 # and signals don't fan out to siblings. On Windows that kwarg is a no-op;
@@ -55,6 +61,28 @@ def _popen_new_group_kwargs(platform: str) -> dict:
 
 
 _POPEN_NEW_GROUP_KWARGS = _popen_new_group_kwargs(sys.platform)
+
+
+def _rotate_server_log(path: Path) -> None:
+    """Keep one previous server log once the current one passes the cap.
+
+    Called right before each spawn, so the rotation never races the running
+    child (it holds its own descriptor to the file we rename). Renames that
+    fail — e.g. the file is still open on Windows — leave the log in place
+    rather than failing the spawn: an oversized log is not a reason to keep
+    the app down.
+    """
+    try:
+        if path.stat().st_size <= SERVER_LOG_MAX_BYTES:
+            return
+    except OSError:
+        return
+    backup = path.with_name(path.name + SERVER_LOG_BACKUP_SUFFIX)
+    # os.replace overwrites an existing backup atomically on both platforms and
+    # leaves the previous backup untouched when the rename fails (on Windows
+    # the log can still be held open), so a failed rotation loses nothing.
+    with contextlib.suppress(OSError):
+        os.replace(path, backup)
 
 # Uvicorn ships a default LOGGING_CONFIG without timestamps. Inject one with
 # ISO-style timestamps in both default and access formatters; written to a
@@ -594,6 +622,7 @@ class UvicornSupervisor:
             return
 
         self.paths.logs.mkdir(parents=True, exist_ok=True)
+        _rotate_server_log(self.paths.server_log)
         log_fp = self.paths.server_log.open("ab", buffering=0)
         try:
             # Written on every spawn, so two instances racing here can leave a

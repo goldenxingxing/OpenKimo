@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -329,3 +330,55 @@ def test_kill_process_group_falls_back_to_child(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(os, "killpg", _raise_lookup)
     verify._kill_process_group(proc)
     assert proc.killed
+
+
+async def test_verify_prunes_old_raw_artifacts(share: Path):
+    """A verify call reclaims the dual-run trees of runs past the window."""
+    _write_records(share, "s1", [_records_line("fix the bug")])
+    _make_proposal(share, "prop1")
+    old_run = library.verify_runs_dir() / "old-prop" / "tag1"
+    (old_run / "baseline").mkdir(parents=True)
+    old = time.time() - 40 * 86400
+    (old_run.parent / "evidence.json").write_text(
+        json.dumps({"generated_at": old}), encoding="utf-8"
+    )
+    os.utime(old_run.parent, (old, old))
+
+    async def fake_runner(task, env_extra, cwd, out_file):
+        return verify.RunRecord(outcome="completed", steps=5, input_tokens=100, output_tokens=0)
+
+    await verify.verify(_config(), "prop1", limit=1, runner=fake_runner)
+
+    assert (old_run.parent / "evidence.json").is_file()
+    assert not old_run.exists()
+
+
+async def test_verify_replaces_stale_evidence_when_the_old_tree_survives(share: Path, monkeypatch):
+    """A survivor evidence.json must not make the new run look stale."""
+    _write_records(share, "s1", [_records_line("fix the bug")])
+    _make_proposal(share, "prop1")
+    runs_root = library.verify_runs_dir() / "prop1"
+    runs_root.mkdir(parents=True)
+    stale = runs_root / "evidence.json"
+    stale.write_text(json.dumps({"generated_at": time.time() - 40 * 86400}), encoding="utf-8")
+    monkeypatch.setattr(library, "rmtree_force", lambda path: None)
+
+    async def fake_runner(task, env_extra, cwd, out_file):
+        return verify.RunRecord(outcome="completed", steps=5, input_tokens=100, output_tokens=0)
+
+    await verify.verify(_config(), "prop1", limit=1, runner=fake_runner)
+
+    evidence = json.loads((runs_root / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["generated_at"] > time.time() - 60
+
+
+async def test_verify_clears_the_active_lease(share: Path):
+    _write_records(share, "s1", [_records_line("fix the bug")])
+    _make_proposal(share, "prop1")
+
+    async def fake_runner(task, env_extra, cwd, out_file):
+        return verify.RunRecord(outcome="completed", steps=5, input_tokens=100, output_tokens=0)
+
+    await verify.verify(_config(), "prop1", limit=1, runner=fake_runner)
+
+    assert not (library.verify_runs_dir() / "prop1" / ".active").exists()
