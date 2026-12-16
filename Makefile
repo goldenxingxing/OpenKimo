@@ -87,7 +87,7 @@ check-kimo-cli: ## Run linting and type checks for Kimo Code CLI.
 .PHONY: check-windows test-release
 check-windows: ## Type-check Windows-only code paths without a Windows host.
 	@echo "==> Checking Windows platform branches (pyright --pythonplatform Windows)"
-	@uv run pyright --pythonplatform Windows --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/web/api/open_in.py src/kimo_cli/utils/shell_quoting.py
+	@uv run pyright --pythonplatform Windows --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/background src/kimo_cli/web/api/open_in.py src/kimo_cli/web/config_reload.py src/kimo_cli/utils/shell_quoting.py
 
 test-release: ## Run kimo-cli tests + e2e on Python 3.12 (the release/CI interpreter).
 	@echo "==> Running Kimo Code CLI tests on Python 3.12 (release interpreter)"
