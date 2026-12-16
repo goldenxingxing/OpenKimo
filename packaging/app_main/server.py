@@ -36,9 +36,12 @@ GRACEFUL_KILL_TIMEOUT = 5.0
 HEALTHCHECK_DEADLINE = 30.0
 EXIT_CODE_RESTART = 3
 
-# The uvicorn child appends its stdout/stderr here for the life of the app;
-# without a cap the access log grows forever (~18 MB/month of real traffic).
-# One previous file is kept so a recent crash is still inspectable.
+# The uvicorn child appends its stdout/stderr here for the life of the app.
+# Rotation happens at each spawn: the child owns its descriptor, so the file
+# cannot be rotated underneath a running process. The cap is therefore per app
+# start, not absolute — a menu-bar app left running for weeks keeps growing
+# past it until the next restart. One previous file is kept so a recent crash
+# is still inspectable.
 SERVER_LOG_MAX_BYTES = 10 * 1024 * 1024
 SERVER_LOG_BACKUP_SUFFIX = ".1"
 

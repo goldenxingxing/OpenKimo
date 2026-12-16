@@ -362,6 +362,27 @@ def _resolve_entry_dir(proposal_id: str) -> Path:
     return entry_path
 
 
+def _prepare_runs_root(runs_root: Path) -> None:
+    """Take the lease and clear the previous run's trees, under the sweep mutex."""
+    with library.verify_runs_lock():
+        runs_root.mkdir(parents=True, exist_ok=True)
+        library.mark_verify_run_active(runs_root)
+        # Retention: keep only the latest verification run per proposal.
+        # Materialise the listing: entries are removed while iterating.
+        for child in list(runs_root.iterdir()):
+            if child.name == library.ACTIVE_RUN_MARKER:
+                continue
+            try:
+                if child.is_symlink() or not child.is_dir():
+                    child.unlink()
+                else:
+                    library.rmtree_force(child)
+            except OSError:
+                # A transiently locked leftover must not abort the verification;
+                # the next sweep retries it.
+                logger.warning("Could not clear old verify artifact: {path}", path=child)
+
+
 async def verify(
     config,
     proposal_id: str,
@@ -395,18 +416,9 @@ async def verify(
     # Lease first, then clear the previous run's trees — all under the sweep
     # mutex: a concurrent sweep must never see this directory between "judged
     # stale" and "marked active" and delete the trees we are about to write.
-    with library.verify_runs_lock():
-        runs_root.mkdir(parents=True, exist_ok=True)
-        library.mark_verify_run_active(runs_root)
-        # Retention: keep only the latest verification run per proposal.
-        for child in runs_root.iterdir():
-            if child.name == library.ACTIVE_RUN_MARKER:
-                continue
-            if child.is_symlink() or not child.is_dir():
-                with contextlib.suppress(OSError):
-                    child.unlink()
-            else:
-                library.rmtree_force(child)
+    # The mutex can be held by a long startup sweep and this runs on the
+    # server's event loop, so the whole preparation goes to a worker thread.
+    await asyncio.to_thread(_prepare_runs_root, runs_root)
     try:
         # Older runs keep only their evidence.json; the raw dual-run trees are
         # the bulk of verify_runs and nothing reads them once the comparison is

@@ -225,21 +225,25 @@ def prune_verify_run_artifacts(
     if not root.is_dir():
         return 0
     keep = keep_ids or set()
-    with verify_runs_lock():
+    try:
+        run_dirs = list(root.iterdir())
+    except OSError:
+        return 0
+    pruned = 0
+    for run_dir in run_dirs:
+        if stop_event is not None and stop_event.is_set():
+            break
         try:
-            run_dirs = list(root.iterdir())
-        except OSError:
-            return 0
-        pruned = 0
-        for run_dir in run_dirs:
-            if stop_event is not None and stop_event.is_set():
-                break
-            try:
+            # Hold the mutex per run directory, not for the whole pass: a first
+            # sweep can take minutes, and a verification waiting on the lock
+            # must not wait that long (Windows' msvcrt lock gives up after
+            # ~10 s).
+            with verify_runs_lock():
                 pruned += _sweep_one_run(run_dir, keep, keep_days)
-            except OSError:
-                # One unreadable or concurrently deleted run must not abort
-                # the sweep; the next pass retries it.
-                continue
+        except OSError:
+            # One unreadable or concurrently deleted run must not abort the
+            # sweep; the next pass retries it.
+            continue
     return pruned
 
 
