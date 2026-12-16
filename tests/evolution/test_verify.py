@@ -382,3 +382,23 @@ async def test_verify_clears_the_active_lease(share: Path):
     await verify.verify(_config(), "prop1", limit=1, runner=fake_runner)
 
     assert not (library.verify_runs_dir() / "prop1" / ".active").exists()
+
+
+async def test_verify_survives_a_locked_old_artifact(share: Path, monkeypatch):
+    """Clearing the previous run is best-effort: a locked tree must not abort."""
+    _write_records(share, "s1", [_records_line("fix the bug")])
+    _make_proposal(share, "prop1")
+    runs_root = library.verify_runs_dir() / "prop1"
+    (runs_root / "oldtag").mkdir(parents=True)
+
+    def locked(_path):
+        raise OSError("locked")
+
+    monkeypatch.setattr(library, "rmtree_force", locked)
+
+    async def fake_runner(task, env_extra, cwd, out_file):
+        return verify.RunRecord(outcome="completed", steps=5, input_tokens=100, output_tokens=0)
+
+    evidence_path = await verify.verify(_config(), "prop1", limit=1, runner=fake_runner)
+
+    assert evidence_path.exists()

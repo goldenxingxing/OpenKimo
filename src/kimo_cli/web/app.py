@@ -326,11 +326,13 @@ def create_app(
         prune_stop = threading.Event()
 
         async def _prune_old_verify_runs() -> None:
-            from kimo_cli.evolution.library import prune_verify_run_artifacts
-
             try:
+                from kimo_cli.evolution.library import prune_verify_run_artifacts
+
                 pruned = await asyncio.to_thread(prune_verify_run_artifacts, stop_event=prune_stop)
             except Exception as _e:  # pragma: no cover
+                # Includes the import itself: a failed sweep must never escape
+                # the task, or the shutdown await below would re-raise it.
                 logger.warning("Failed to prune old verify runs: {err}", err=_e)
                 return
             if pruned:
@@ -389,7 +391,9 @@ def create_app(
             # held past the supervisor's graceful-kill timeout.
             prune_stop.set()
             prune_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            # The task catches its own failures, but a task that died earlier
+            # must not re-raise here and skip the runner/IM shutdown below.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await prune_task
             if reload_task is not None:
                 reload_task.cancel()
