@@ -19,7 +19,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import shutil
+import stat
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -41,7 +45,7 @@ EXPERIENCE_FILE_NAME = "EXPERIENCE.md"
 # fcntl lock on a sidecar file so a later update is never lost to a race
 # with an earlier one. Fallback to a threading.RLock on Windows (no fcntl).
 if sys.platform.startswith("win"):
-    import threading
+    import msvcrt
 
     _generations_lock_inner: threading.RLock = threading.RLock()
 
@@ -91,6 +95,205 @@ def adopted_dir() -> Path:
 
 def verify_runs_dir() -> Path:
     return evolution_dir() / "verify_runs"
+
+
+# Raw dual-run artifacts (two full session trees per task plus their .out logs)
+# dominate the verify_runs footprint — ~1 GB across a few hundred proposals on
+# a real install. evidence.json is the durable record: adopted meta and
+# EXPERIENCE.md point at it, and the admin UI reads it. After this window only
+# evidence.json survives; runs that never wrote one are interrupted leftovers
+# nothing can reference, so they are removed whole.
+VERIFY_RUN_ARTIFACT_RETENTION_DAYS = 30
+
+# A run directory holding this marker is being written right now; sweeps skip
+# it. The lease expires so a crashed verification cannot pin its raw trees
+# forever. The marker, not the directory mtime, is what makes an active run
+# safe against a concurrent sweep in another thread or process.
+ACTIVE_RUN_MARKER = ".active"
+ACTIVE_RUN_LEASE_SECONDS = 6 * 3600
+
+
+def active_run_marker(run_dir: Path) -> Path:
+    return run_dir / ACTIVE_RUN_MARKER
+
+
+def mark_verify_run_active(run_dir: Path) -> Path:
+    """Create/refresh the lease that keeps sweeps off this run directory."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    marker = active_run_marker(run_dir)
+    marker.write_text("", encoding="utf-8")
+    return marker
+
+
+def clear_verify_run_active(run_dir: Path) -> None:
+    with contextlib.suppress(OSError):
+        active_run_marker(run_dir).unlink()
+
+
+def _run_is_active(run_dir: Path) -> bool:
+    try:
+        age = time.time() - active_run_marker(run_dir).stat().st_mtime
+    except OSError:
+        return False
+    return age <= ACTIVE_RUN_LEASE_SECONDS
+
+
+# Cross-process mutex for verify_runs: a sweep and a verification's startup
+# (recreate the run directory, then take the lease) must not interleave, or a
+# sweep that already judged a directory stale deletes the trees the
+# verification just started writing. POSIX takes an exclusive flock on a
+# sidecar file; Windows falls back to msvcrt byte locking.
+LOCK_FILE_NAME = ".sweep.lock"
+
+
+@contextlib.contextmanager
+def verify_runs_lock() -> Iterator[None]:
+    path = verify_runs_dir() / LOCK_FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform.startswith("win"):
+        with open(path, "a+b") as fh:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _on_rm_error(func, path: str, _exc: object) -> None:
+    # Windows: rmtree refuses read-only files, and verification runs create
+    # them routinely (git objects, package caches). Clear the bit and retry.
+    # Unreadable directories are a permission problem for the user, not a
+    # read-only bit — those are left for the next pass.
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except (OSError, TypeError):
+        pass
+
+
+def rmtree_force(path: Path) -> None:
+    """``shutil.rmtree`` that also clears the read-only bit on failure."""
+    shutil.rmtree(path, onexc=_on_rm_error)
+
+
+def verify_run_age_days(run_dir: Path) -> float:
+    """Age of one verify run in days, from evidence.generated_at or mtime.
+
+    The newer of the two wins: a run whose directory was touched after its
+    evidence was written (e.g. a re-verification that could not clear the old
+    evidence.json, or an active dual-run) is recently active, and a concurrent
+    sweep must not mistake it for a stale run and delete it mid-verification.
+    """
+    generated_at = 0.0
+    try:
+        raw = json.loads((run_dir / "evidence.json").read_text(encoding="utf-8"))
+        generated_at = float(raw.get("generated_at") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        generated_at = max(generated_at, run_dir.stat().st_mtime)
+    except OSError:
+        if generated_at <= 0:
+            return 0.0
+    return max(0.0, (time.time() - generated_at) / 86400)
+
+
+def prune_verify_run_artifacts(
+    *,
+    keep_days: int = VERIFY_RUN_ARTIFACT_RETENTION_DAYS,
+    keep_ids: set[str] | None = None,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Drop raw artifacts of runs older than ``keep_days``, keeping evidence.json.
+
+    Runs in ``keep_ids`` (the proposal being verified right now) are skipped.
+    ``stop_event`` is checked between runs so a shutdown can end the sweep
+    promptly; deleting is best-effort and the next pass retries. Returns the
+    number of run directories touched.
+    """
+    root = verify_runs_dir()
+    if not root.is_dir():
+        return 0
+    keep = keep_ids or set()
+    with verify_runs_lock():
+        try:
+            run_dirs = list(root.iterdir())
+        except OSError:
+            return 0
+        pruned = 0
+        for run_dir in run_dirs:
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                pruned += _sweep_one_run(run_dir, keep, keep_days)
+            except OSError:
+                # One unreadable or concurrently deleted run must not abort
+                # the sweep; the next pass retries it.
+                continue
+    return pruned
+
+
+def _sweep_one_run(run_dir: Path, keep: set[str], keep_days: int) -> int:
+    """Prune one run directory; returns 1 when something was removed."""
+    if run_dir.name in keep or run_dir.is_symlink():
+        return 0
+    if _run_is_active(run_dir):
+        return 0
+    if not run_dir.is_dir() or verify_run_age_days(run_dir) < keep_days:
+        return 0
+    before_mtime = run_dir.stat().st_mtime
+    evidence = run_dir / "evidence.json"
+    if not evidence.exists():
+        rmtree_force(run_dir)
+        if not run_dir.exists():
+            return 1
+        # A partial rmtree still bumps run_dir's mtime; restore it so the
+        # leftover is retried on the next pass.
+        with contextlib.suppress(OSError):
+            os.utime(run_dir, (before_mtime, before_mtime))
+        return 0
+    # Re-check right before deleting: a verify() that started after the age
+    # check above marks the run active and must survive.
+    if _run_is_active(run_dir):
+        return 0
+    artifacts = [child for child in run_dir.iterdir() if child != evidence]
+    if not artifacts:
+        return 0
+    for child in artifacts:
+        try:
+            if child.is_symlink():
+                # rmtree refuses a top-level symlink; unlinking it never
+                # touches the target it points at.
+                child.unlink()
+            elif child.is_dir():
+                rmtree_force(child)
+            else:
+                child.unlink()
+        except OSError:
+            # Locked or read-only entry; the next pass retries it.
+            continue
+    # Count the run only when something actually went away: the kept
+    # evidence.json keeps its old generated_at, so a second pass over the same
+    # directory must not report it as pruned again. ``is_symlink()`` catches a
+    # dangling link whose unlink failed — ``exists()`` follows it.
+    pruned = 0 if any(child.is_symlink() or child.exists() for child in artifacts) else 1
+    # Deleting children bumps run_dir's mtime, which the age check reads:
+    # restore it so a partially failed sweep is retried on the next pass
+    # instead of waiting out a fresh retention window.
+    if not _run_is_active(run_dir):
+        with contextlib.suppress(OSError):
+            os.utime(run_dir, (before_mtime, before_mtime))
+    return pruned
 
 
 def experience_file() -> Path:

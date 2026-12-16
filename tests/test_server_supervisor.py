@@ -250,3 +250,42 @@ class TestWindowsStopEndsTheSessionWorkersToo:
         self._stop(monkeypatch, proc, has_taskkill=False)
 
         assert proc.terminated
+
+
+class TestServerLogRotation:
+    """The child appends forever; rotating keeps one inspectable backup."""
+
+    def test_a_small_log_is_left_alone(self, tmp_path: Path) -> None:
+        log = tmp_path / "server.log"
+        log.write_bytes(b"x" * 1024)
+
+        srv._rotate_server_log(log)
+
+        assert log.read_bytes() == b"x" * 1024
+        assert not (tmp_path / "server.log.1").exists()
+
+    def test_an_oversized_log_is_rotated_to_one_backup(self, tmp_path: Path) -> None:
+        log = tmp_path / "server.log"
+        payload = b"x" * (srv.SERVER_LOG_MAX_BYTES + 1)
+        log.write_bytes(payload)
+
+        srv._rotate_server_log(log)
+
+        assert not log.exists()
+        assert (tmp_path / "server.log.1").read_bytes() == payload
+
+    def test_the_previous_backup_is_replaced(self, tmp_path: Path) -> None:
+        log = tmp_path / "server.log"
+        backup = tmp_path / "server.log.1"
+        payload = b"x" * (srv.SERVER_LOG_MAX_BYTES + 1)
+        log.write_bytes(payload)
+        backup.write_bytes(b"stale")
+
+        srv._rotate_server_log(log)
+
+        assert backup.read_bytes() == payload
+
+    def test_a_missing_log_is_not_an_error(self, tmp_path: Path) -> None:
+        srv._rotate_server_log(tmp_path / "server.log")
+
+        assert list(tmp_path.iterdir()) == []

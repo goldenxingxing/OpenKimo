@@ -5,6 +5,7 @@ import contextlib
 import os
 import secrets
 import sys
+import threading
 import time
 import webbrowser
 from collections.abc import Callable
@@ -317,6 +318,24 @@ def create_app(
             except Exception as _e:  # pragma: no cover
                 logger.warning("Failed to initialise local owner: {err}", err=_e)
 
+        # Reclaim the raw dual-run trees of old verify runs (evidence.json is
+        # kept). The first pass can delete ~1 GB — longer than the supervisor's
+        # 30 s health-check deadline on Windows with real-time AV — and uvicorn
+        # binds its port only after lifespan startup completes. Sweep in the
+        # background so startup is never gated on it.
+        prune_stop = threading.Event()
+
+        async def _prune_old_verify_runs() -> None:
+            from kimo_cli.evolution.library import prune_verify_run_artifacts
+
+            try:
+                pruned = await asyncio.to_thread(prune_verify_run_artifacts, stop_event=prune_stop)
+            except Exception as _e:  # pragma: no cover
+                logger.warning("Failed to prune old verify runs: {err}", err=_e)
+                return
+            if pruned:
+                logger.info("Pruned raw artifacts of {count} old verify runs", count=pruned)
+
         # Prefer the user-configured default work dir over the process CWD.
         # When launched via the macOS .app bundle, uvicorn runs with cwd set
         # to ~/Library/Application Support/<AppName>, which is not what the
@@ -360,9 +379,18 @@ def create_app(
         if reload_signal_path() is not None:
             reload_task = asyncio.create_task(watch_for_reload(app, runner))
 
+        prune_task: asyncio.Task[None] = asyncio.create_task(_prune_old_verify_runs())
+
         try:
             yield
         finally:
+            # Cancelling the await does not stop the worker thread, and the
+            # event loop joins it on exit: signal first so shutdown is not
+            # held past the supervisor's graceful-kill timeout.
+            prune_stop.set()
+            prune_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await prune_task
             if reload_task is not None:
                 reload_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

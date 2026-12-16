@@ -20,10 +20,10 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
@@ -392,30 +392,72 @@ async def verify(
 
     run = runner or _subprocess_runner
     runs_root = library.verify_runs_dir() / proposal_id
-    # Retention: keep only the latest verification run per proposal.
-    shutil.rmtree(runs_root, ignore_errors=True)
-    runs_root.mkdir(parents=True, exist_ok=True)
+    # Lease first, then clear the previous run's trees — all under the sweep
+    # mutex: a concurrent sweep must never see this directory between "judged
+    # stale" and "marked active" and delete the trees we are about to write.
+    with library.verify_runs_lock():
+        runs_root.mkdir(parents=True, exist_ok=True)
+        library.mark_verify_run_active(runs_root)
+        # Retention: keep only the latest verification run per proposal.
+        for child in runs_root.iterdir():
+            if child.name == library.ACTIVE_RUN_MARKER:
+                continue
+            if child.is_symlink() or not child.is_dir():
+                with contextlib.suppress(OSError):
+                    child.unlink()
+            else:
+                library.rmtree_force(child)
+    try:
+        # Older runs keep only their evidence.json; the raw dual-run trees are
+        # the bulk of verify_runs and nothing reads them once the comparison is
+        # done. Deletion can touch hundreds of directories on first run, and
+        # verify() runs on the server's event loop — keep the sweep off it. A
+        # failed sweep is maintenance noise, never a reason to fail the
+        # verification itself.
+        stop_event = threading.Event()
+        try:
+            pruned = await asyncio.to_thread(
+                library.prune_verify_run_artifacts,
+                keep_ids={proposal_id},
+                stop_event=stop_event,
+            )
+        except asyncio.CancelledError:
+            # The await is cancelled, not the thread: stop it at the next run
+            # boundary so shutdown does not join a long deletion.
+            stop_event.set()
+            raise
+        except Exception as exc:
+            logger.warning("Failed to prune old verify runs: {err}", err=exc)
+        else:
+            if pruned:
+                logger.info("Pruned raw artifacts of {count} old verify runs", count=pruned)
 
-    task_evidences: list[TaskEvidence] = []
-    for task in tasks:
-        tag = hashlib.sha1(task.encode("utf-8")).hexdigest()[:10]
-        base_dir = runs_root / tag / "baseline"
-        cand_dir = runs_root / tag / "candidate"
-        base_out = runs_root / tag / "baseline.out"
-        cand_out = runs_root / tag / "candidate.out"
-        logger.info("Verify dual-run: {task}", task=task[:60])
-        baseline = await run(task, {}, base_dir, base_out)
-        candidate = await run(task, candidate_env, cand_dir, cand_out)
-        task_evidences.append(compare(task, baseline, candidate))
+        task_evidences: list[TaskEvidence] = []
+        for task in tasks:
+            tag = hashlib.sha1(task.encode("utf-8")).hexdigest()[:10]
+            base_dir = runs_root / tag / "baseline"
+            cand_dir = runs_root / tag / "candidate"
+            base_out = runs_root / tag / "baseline.out"
+            cand_out = runs_root / tag / "candidate.out"
+            logger.info("Verify dual-run: {task}", task=task[:60])
+            baseline = await run(task, {}, base_dir, base_out)
+            candidate = await run(task, candidate_env, cand_dir, cand_out)
+            task_evidences.append(compare(task, baseline, candidate))
+            # A long verification must not outlive its own lease.
+            library.mark_verify_run_active(runs_root)
 
-    evidence = {
-        "proposal_id": proposal_id,
-        "generated_at": time.time(),
-        "caveat": CAVEAT,
-        "candidate_env": sorted(candidate_env.keys()),
-        "overall_verdict_suggestion": _overall_verdict(task_evidences),
-        "tasks": [asdict(t) for t in task_evidences],
-    }
-    evidence_path = runs_root / "evidence.json"
-    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-    return evidence_path
+        evidence = {
+            "proposal_id": proposal_id,
+            "generated_at": time.time(),
+            "caveat": CAVEAT,
+            "candidate_env": sorted(candidate_env.keys()),
+            "overall_verdict_suggestion": _overall_verdict(task_evidences),
+            "tasks": [asdict(t) for t in task_evidences],
+        }
+        evidence_path = runs_root / "evidence.json"
+        evidence_path.write_text(
+            json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return evidence_path
+    finally:
+        library.clear_verify_run_active(runs_root)
