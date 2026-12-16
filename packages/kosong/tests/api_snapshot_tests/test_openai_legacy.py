@@ -2,15 +2,31 @@
 
 import json
 
+import httpx
+import pytest
 import respx
 from common import COMMON_CASES, Case, make_chat_completion_response, run_test_cases
 from httpx import Response
 from inline_snapshot import snapshot
 
+from kosong.contrib.chat_provider import openai_legacy as openai_legacy_module
 from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy
 from kosong.message import Message, TextPart, ThinkPart
 
 TEST_CASES: dict[str, Case] = {**COMMON_CASES}
+
+
+@pytest.fixture(autouse=True)
+def _use_httpx1_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """openai v3 defaults to httpx2, which respx does not intercept yet."""
+    real_create = openai_legacy_module.create_openai_client
+
+    def create_with_httpx1(*, api_key, base_url, client_kwargs):
+        kwargs = dict(client_kwargs)
+        kwargs.setdefault("http_client", httpx.AsyncClient())
+        return real_create(api_key=api_key, base_url=base_url, client_kwargs=kwargs)
+
+    monkeypatch.setattr(openai_legacy_module, "create_openai_client", create_with_httpx1)
 
 
 async def test_openai_legacy_message_conversion():
