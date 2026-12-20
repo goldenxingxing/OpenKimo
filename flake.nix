@@ -70,6 +70,16 @@
                 ripgrepy = prev.ripgrepy.overrideAttrs (old: {
                   nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ final.setuptools ];
                 });
+                # cua-driver ships prebuilt shared libraries linked against
+                # X11/xkbcommon. auto-patchelf has to see them to embed the
+                # store paths; without these inputs the build fails with
+                # "could not satisfy dependency libxkbcommon.so.0".
+                "cua-driver" = prev."cua-driver".overrideAttrs (old: {
+                  buildInputs = (old.buildInputs or [ ]) ++ [
+                    final.libxkbcommon
+                    final.libXi
+                  ];
+                });
                 # Replace README symlink with real file for Nix builds.
                 "kimo-cli" = prev."kimo-cli".overrideAttrs (old: {
                   postPatch = (old.postPatch or "") + ''

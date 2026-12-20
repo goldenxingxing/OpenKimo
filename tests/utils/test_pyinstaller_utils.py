@@ -22,14 +22,18 @@ def _cua_driver_installed() -> bool:
     return True
 
 
-_CUA_DRIVER_MODULES = [
-    "cua_driver",
-    "cua_driver.__main__",
-    "cua_driver._daemon",
-    "cua_driver._native",
-    "cua_driver._native_contract",
-    "cua_driver.wrapper",
-]
+def _cua_driver_modules() -> list[str]:
+    """The modules ``cua_driver`` actually ships on this platform.
+
+    The wheel is platform-specific (macOS / manylinux / Windows) and the module
+    set differs between them, so a hard-coded list passes on one OS and fails on
+    another. Ask the same collector the frozen build uses.
+    """
+    if not _cua_driver_installed():
+        return []
+    from PyInstaller.utils.hooks import collect_submodules
+
+    return list(collect_submodules("cua_driver"))
 
 
 def test_pyinstaller_datas():
@@ -178,12 +182,15 @@ def test_pyinstaller_datas():
             expected_datas.append((f"src/kimo_cli/deps/bin/{binary}", "kimo_cli/deps/bin"))
 
     if _cua_driver_installed():
-        expected_datas.extend(
-            [
-                (f"{site_packages}/cua_driver/libcua_driver_sdk.dylib", "cua_driver"),
-                (f"{site_packages}/cua_driver/bin/cua-driver", "cua_driver/bin"),
-            ]
-        )
+        from PyInstaller.utils.hooks import collect_data_files
+
+        for source, dest in collect_data_files("cua_driver"):
+            expected_datas.append(
+                (
+                    shown(Path(source)).replace(f"{venv_dir}/Lib/site-packages", site_packages),
+                    Path(dest).as_posix(),
+                )
+            )
 
     assert sorted(datas) == sorted(expected_datas)
 
@@ -241,7 +248,7 @@ def test_pyinstaller_hiddenimports():
         ]
     )
     # Same environment dependency as the data files: the runtime is optional.
-    cua_modules = _CUA_DRIVER_MODULES if _cua_driver_installed() else []
+    cua_modules = _cua_driver_modules()
     assert sorted(hiddenimports) == sorted([*expected, *cua_modules])
 
 
