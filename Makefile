@@ -105,6 +105,10 @@ check-windows: ## Type-check Windows-only code paths without a Windows host.
 	@echo "==> Checking Windows platform branches (pyright --pythonplatform Windows)"
 	@uv run pyright --pythonplatform Windows --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/background src/kimo_cli/web/api/open_in.py src/kimo_cli/web/config_reload.py src/kimo_cli/utils/shell_quoting.py
 
+check-linux: ## Type-check Linux-only code paths without a Linux host.
+	@echo "==> Checking Linux platform branches (pyright --pythonplatform Linux)"
+	@uv run pyright --pythonplatform Linux --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/background src/kimo_cli/web/api/open_in.py src/kimo_cli/web/config_reload.py src/kimo_cli/utils/shell_quoting.py
+
 test-release: ## Run kimo-cli tests + e2e on Python 3.12 (the release/CI interpreter).
 	@echo "==> Running Kimo Code CLI tests on Python 3.12 (release interpreter)"
 	@UV_PYTHON=3.12 uv run pytest tests -q --inline-snapshot=disable

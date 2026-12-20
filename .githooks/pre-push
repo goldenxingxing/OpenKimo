@@ -2,7 +2,8 @@
 # Pre-push: run the checks CI will run, locally, so a push doesn't come
 # back with failures. Covers ci.yml, ci-kimo-cli.yml, ci-kosong.yml,
 # ci-pykaos.yml and ci-cross-platform.yml for everything this machine can
-# run. Windows/Intel-only build and nix-test jobs still need CI.
+# run — including the Linux suite in a Docker container and the Linux nix
+# build when OPENKIMO_PREPUSH_NIX=1. A Windows host is still CI-only.
 #
 # Enable once per clone with:
 #   git config core.hooksPath .githooks
@@ -11,6 +12,12 @@ set -e
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
+
+# CI runs the suite on 3.12 (release interpreter) and never has the desktop
+# app's PYTHONPATH/PYTHONUSERBASE in the environment; match both here so a
+# green hook means the same thing a green CI does.
+export UV_PYTHON=3.12
+unset PYTHONPATH PYTHONUSERBASE
 
 # git exports GIT_DIR and friends to the hooks it runs, and they beat cwd for
 # anything that shells out to git. The suite drops them itself; unsetting here
@@ -34,17 +41,25 @@ else
     test_targets="test-kimo-cli test-kosong test-pykaos"
 fi
 
-# 1) Lint + typecheck for all four packages (ruff / pyright / ty / biome / tsc).
+# 1) Lock drift: CI runs `uv sync --frozen`, which fails when pyproject.toml
+#    and uv.lock disagree. `uv run` would quietly re-resolve instead.
+echo "pre-push: uv lock --check"
+uv lock --check
+
+# 2) Lint + typecheck for all four packages (ruff / pyright / ty / biome / tsc).
 #    Blocking web pyright (ci.yml) is part of check-kimo-cli; full pyright and
 #    ty stay non-blocking (|| true).
 echo "pre-push: make $check_targets (ruff/pyright/ty/biome/tsc)"
-env -u PYTHONPATH make $check_targets
+env -u PYTHONPATH -u PYTHONUSERBASE make $check_targets
 
-# 2) Windows cross-check: type-check Windows-only branches without a Windows host.
+# 3) Windows/Linux cross-check: type-check platform-only branches without a
+#    host of that platform.
 echo "pre-push: make check-windows (pyright --pythonplatform Windows)"
-env -u PYTHONPATH make check-windows
+env -u PYTHONPATH -u PYTHONUSERBASE make check-windows
+echo "pre-push: make check-linux (pyright --pythonplatform Linux)"
+env -u PYTHONPATH -u PYTHONUSERBASE make check-linux
 
-# 3) CI-extra: the frontend build step in ci.yml.
+# 4) CI-extra: the frontend build step in ci.yml.
 echo "pre-push: npm build (frontend build in ci.yml)"
 if command -v npm >/dev/null 2>&1; then
     npm --prefix web run build
@@ -52,7 +67,37 @@ else
     echo "pre-push: npm not found, skipping web build." >&2
 fi
 
-# 4) All four package test suites (snapshot-checked; e2e included, as ci.yml
+# 5) Linux runtime: a macOS host cannot exercise Linux-only branches (the
+#    cua-driver wheel ships different modules/artifacts per OS). Run the same
+#    suite in a Linux container when Docker is available.
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo "pre-push: linux pytest (container)"
+    docker run --rm -v "$root":/src -w /src \
+        -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+        -e UV_CACHE_DIR=/tmp/uv-cache \
+        -e UV_PYTHON=3.12 \
+        ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
+        sh -c 'uv sync --frozen && uv run pytest tests -q --inline-snapshot=disable'
+else
+    echo "pre-push: docker not available, skipping Linux tests (CI covers them)." >&2
+fi
+
+# 6) Nix: the Linux nix derivation needs libxkbcommon/libXi for cua-driver.
+#    Opt-in because a cold nixpkgs download is heavy; run it before a release.
+if [ "${OPENKIMO_PREPUSH_NIX:-0}" = "1" ]; then
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        echo "pre-push: nix build .#kimo-cli (container)"
+        docker run --rm -v "$root":/src -w /src nixos/nix:latest \
+            sh -c 'nix --extra-experimental-features "nix-command flakes" build .#kimo-cli --no-link'
+    else
+        echo "pre-push: OPENKIMO_PREPUSH_NIX=1 but docker is not available." >&2
+        exit 1
+    fi
+else
+    echo "pre-push: skipping nix build (set OPENKIMO_PREPUSH_NIX=1 before a release)."
+fi
+
+# 7) All four package test suites (snapshot-checked; e2e included, as ci.yml
 #    and ci-kimo-cli.yml run them).
 echo "pre-push: make $test_targets (snapshot-checked, e2e included)"
-env -u PYTHONPATH make $test_targets
+env -u PYTHONPATH -u PYTHONUSERBASE make $test_targets
