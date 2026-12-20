@@ -22,10 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 BRAND = ROOT / "packaging" / "brand.toml"
 BUILD_PY = ROOT / "packaging" / "build.py"
 
-# The newest macOS that every still-supported Intel Mac can reach. Many Intel
-# machines top out at Monterey (12) or Ventura (13); requiring Sonoma (14) shut
-# all of them out.
-MAX_INTEL_REACHABLE = (12, 0)
+# The newest macOS that every still-supported Intel Mac can reach. It was
+# Monterey (12) until the built-in computer-use runtime arrived: ``cua_driver``
+# publishes only a ``macosx_13_0`` wheel, and ``verify_min_macos()`` refuses to
+# ship an app whose binaries need a newer macOS than advertised. Ventura (13) is
+# the bound now — requiring Sonoma (14) still shuts out Intel Macs that can run
+# nothing newer.
+MAX_INTEL_REACHABLE = (13, 0)
 
 
 def _version(value: str) -> tuple[int, ...]:

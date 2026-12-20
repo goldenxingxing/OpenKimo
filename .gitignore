@@ -52,6 +52,17 @@ result-*
 # Rust files
 target/
 
+# Local runtime artifacts (this repo is also opened as an agent workspace)
+session-data/
+output/
+uploads/
+.openkimo-workspace.json
+.pytest-tmp*/
+
+# Tool scaffolding: session logs and agent task reports, not project content
+.memos/
+.superpowers/
+
 node_modules/
 /static/
 /jobs/

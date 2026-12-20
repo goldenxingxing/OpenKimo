@@ -19,6 +19,19 @@ def get_agents_dir() -> Path:
 
 DEFAULT_AGENT_FILE = get_agents_dir() / "default" / "agent.yaml"
 OKABE_AGENT_FILE = get_agents_dir() / "okabe" / "agent.yaml"
+COMPUTER_AGENT_FILE = get_agents_dir() / "computer" / "agent.yaml"
+
+BUILTIN_AGENT_FILES: dict[str, Path] = {
+    "default": DEFAULT_AGENT_FILE,
+    "okabe": OKABE_AGENT_FILE,
+    "computer": COMPUTER_AGENT_FILE,
+}
+"""Built-in agent specs, selectable by name from the web API."""
+
+
+def builtin_agent_file(name: str) -> Path | None:
+    """Return the built-in spec file for *name*, if it is a built-in agent."""
+    return BUILTIN_AGENT_FILES.get(name.strip())
 
 
 class Inherit(NamedTuple):

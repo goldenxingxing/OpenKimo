@@ -47,6 +47,7 @@ from kimo_cli.web.runner.activity import ActivityHub, SessionActivity
 from kimo_cli.web.runner.messages import new_session_status_message
 from kimo_cli.web.store.sessions import load_session_by_id
 from kimo_cli.wire.jsonrpc import (
+    ErrorCodes,
     JSONRPCCancelMessage,
     JSONRPCErrorObject,
     JSONRPCErrorResponse,
@@ -320,6 +321,18 @@ class SessionProcess:
         #: JSON-RPC request id -> the request's own id, which is what an
         #: ``ApprovalRequestResolved`` event names.
         self._awaiting_requests: dict[str, str] = {}
+        #: Prompts submitted while a turn was already running, held as
+        #: (prompt id, raw JSON-RPC line) and drained one per finished turn.
+        #: They live on the session process, not in a browser tab, so a
+        #: message sent during a turn is still delivered after the user
+        #: navigates away (the client-side queue only drained while its
+        #: session was mounted — 2026-12-16).
+        self._pending_prompts: list[tuple[str, str]] = []
+        #: Raw line of every prompt currently in flight, keyed by prompt id.
+        #: The worker answers a prompt it cannot start with PROMPT_NOT_NOW;
+        #: keeping the line lets us hold it instead of bouncing an error back
+        #: to the client, and lets a worker exit recover it.
+        self._in_flight_prompt_raw: dict[str, str] = {}
         self._on_activity = on_activity
         self._on_retry = on_retry
         #: Between a failed model call and the next sign of progress.
@@ -403,8 +416,96 @@ class SessionProcess:
     def clear_in_flight(self) -> None:
         """Clear stale in-flight prompt IDs and turn state (e.g. after an error)."""
         self._in_flight_prompt_ids.clear()
+        self._in_flight_prompt_raw.clear()
         self._worker_turn_active = False
         self._waiting_on_background = False
+
+    #: Most prompts held back-to-back for one busy session. Bounded so a
+    #: client that keeps typing at a wedged worker cannot grow the list
+    #: without limit; past this the refusal surfaces to the client, whose own
+    #: queue is the fallback.
+    MAX_PENDING_PROMPTS = 16
+
+    def enqueue_prompt(self, prompt_id: str, raw: str) -> bool:
+        """Hold a prompt to run after the turn that is currently running.
+
+        Returns False when the hold queue is full. Appending (not prepending)
+        keeps one order for every prompt that did not run immediately: first
+        in, first out.
+        """
+        if len(self._pending_prompts) >= self.MAX_PENDING_PROMPTS:
+            return False
+        self._pending_prompts.append((prompt_id, raw))
+        return True
+
+    def _hold_refused_prompt(self, message: JSONRPCOutMessage) -> bool:
+        """Hold a prompt the worker declined to start right now.
+
+        The worker answers PROMPT_NOT_NOW when a turn is running that cannot be
+        interrupted; the decision is made there, against live state, so no
+        component here has to predict it from a mirrored snapshot. Returns True
+        when the prompt was held — it must then NOT reach the client as an
+        error (the client would requeue it and it would run twice); it runs
+        when the current turn ends. False when the refusal has to surface:
+        unknown id, another error, or the hold queue is full.
+        """
+        if (
+            not isinstance(message, JSONRPCErrorResponse)
+            or message.error is None
+            or message.error.code != ErrorCodes.PROMPT_NOT_NOW
+        ):
+            return False
+        raw = self._in_flight_prompt_raw.pop(message.id, None)
+        if raw is None:
+            return False
+        if not self.enqueue_prompt(message.id, raw):
+            logger.warning(f"Hold queue full; surfacing the refusal for session {self.session_id}")
+            return False
+        return True
+
+    def _recover_unanswered_prompts(self) -> None:
+        """Move prompts the worker never answered onto the hold queue.
+
+        A worker exit takes its turn with it; the prompts the user sent while
+        it ran were never answered, so they run after the replacement is up.
+        They go in front of the held ones: everything in flight was sent before
+        anything that is still waiting to be sent.
+        """
+        recovered = list(self._in_flight_prompt_raw.items())
+        self._in_flight_prompt_raw.clear()
+        if not recovered:
+            return
+        room = max(self.MAX_PENDING_PROMPTS - len(self._pending_prompts), 0)
+        keep = recovered[:room]
+        if len(keep) < len(recovered):
+            logger.warning(
+                f"Dropped {len(recovered) - len(keep)} unanswered prompt(s) for "
+                f"session {self.session_id}: hold queue full"
+            )
+        self._pending_prompts = keep + self._pending_prompts
+
+    @property
+    def pending_prompt_count(self) -> int:
+        """Number of prompts held for after the current turn."""
+        return len(self._pending_prompts)
+
+    async def drain_pending_prompt(self) -> None:
+        """Send the next held prompt once no turn is running."""
+        if self.is_busy or not self._pending_prompts:
+            return
+        if self._deferred_restart_reason is not None:
+            # The idle window belongs to the pending restart; it drains after
+            # the replacement worker is up (see _apply_deferred_restart).
+            return
+        prompt_id, raw = self._pending_prompts[0]
+        try:
+            await self.send_message(raw)
+        except Exception:
+            # The user's message must not vanish because a write failed: put
+            # it back and let the next idle edge try again.
+            logger.exception(f"Failed to send held prompt {prompt_id} to session {self.session_id}")
+            return
+        self._pending_prompts.pop(0)
 
     @property
     def waiting_on_background(self) -> bool:
@@ -550,6 +651,7 @@ class SessionProcess:
             self._worker_turn_active = False
             if not self.is_busy and self._status.state == "busy":
                 await self._emit_status("idle", reason="worker_turn_end")
+                await self.drain_pending_prompt()
 
     async def cancel_turn(self, reason: str) -> None:
         """Stop the running turn exactly as the stop button does."""
@@ -686,10 +788,12 @@ class SessionProcess:
             return
 
         self._lifecycle_generation += 1
-        self._in_flight_prompt_ids.clear()
-        self._worker_turn_active = False
+        # A fresh worker starts with no prompt in flight: drop both the ids and
+        # the lines kept for a re-send. Leaving a stale line behind made a later
+        # unrelated worker exit "recover" a prompt from a previous generation
+        # and deliver it twice.
+        self.clear_in_flight()
         self._settle_prepare_replay_waiters(False)
-        self._waiting_on_background = False
         self._background_tasks = []
         self._expecting_exit = False
         self._worker_id = str(uuid4())
@@ -778,9 +882,8 @@ class SessionProcess:
                 await self._read_task
             self._read_task = None
 
-        self._in_flight_prompt_ids.clear()
+        self.clear_in_flight()
         self._settle_prepare_replay_waiters(False)
-        self._waiting_on_background = False
         self._background_tasks = []
         self._worker_id = None
         self._expecting_exit = False
@@ -825,6 +928,8 @@ class SessionProcess:
             await self.restart_worker(reason=reason, expected_generation=generation)
         except Exception:
             logger.exception(f"Deferred restart failed for session {self.session_id}")
+        else:
+            await self.drain_pending_prompt()
 
     async def restart_worker(
         self,
@@ -920,6 +1025,9 @@ class SessionProcess:
             await self.restart_worker(reason="auto_recover", expected_generation=generation)
         except Exception:
             logger.exception(f"Auto-restart failed for session {self.session_id}")
+        else:
+            # Prompts the dead worker never answered are held, not lost.
+            await self.drain_pending_prompt()
 
     async def _replay_initialize(self) -> None:
         """Tell a replacement worker what the attached client can do.
@@ -1005,7 +1113,10 @@ class SessionProcess:
                             stderr = err_msg.encode()
                         # Clear in-flight IDs before broadcasting so that
                         # is_busy is already False when the frontend reacts
-                        # to the error and sends a new prompt.
+                        # to the error and sends a new prompt. Prompts the
+                        # worker never answered are kept: they run once the
+                        # replacement worker is up.
+                        self._recover_unanswered_prompts()
                         self._in_flight_prompt_ids.clear()
                         self._worker_turn_active = False
                         self._settle_prepare_replay_waiters(False)
@@ -1034,7 +1145,7 @@ class SessionProcess:
                     else:
                         continue
 
-                await self._broadcast(line.decode("utf-8").rstrip("\n"))
+                raw_line = line.decode("utf-8").rstrip("\n")
 
                 # Handle out message. Keep structural/serde failures separate
                 # from dispatch: a valid message whose handler fails must still
@@ -1060,6 +1171,7 @@ class SessionProcess:
                                 out_message = JSONRPCSuccessResponse.model_validate(msg)
                 except json.JSONDecodeError:
                     logger.error(f"Invalid JSONRPC out message: {line}")
+                    await self._broadcast(raw_line)
                     continue
                 except (ValidationError, KeyError, TypeError, ValueError):
                     # One malformed line must not kill the session: log it,
@@ -1068,13 +1180,23 @@ class SessionProcess:
                     # regression) would otherwise end the turn for every
                     # attached client and mark the session "error".
                     logger.error(f"Malformed JSONRPC out message (skipped): {line}")
+                    await self._broadcast(raw_line)
                     continue
+                # A prompt the worker declined to start right now is held on
+                # this session and runs when the current turn ends. It must not
+                # reach the client: the client would requeue it and it would
+                # run twice. Everything else is broadcast before it is
+                # handled, as before.
+                held = self._hold_refused_prompt(out_message)
+                if not held:
+                    await self._broadcast(raw_line)
                 await self._handle_out_message(out_message)
 
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.warning(f"Unexpected error in read loop: {e.__class__.__name__} {e}")
+            self._recover_unanswered_prompts()
             self._in_flight_prompt_ids.clear()
             self._settle_prepare_replay_waiters(False)
             self._waiting_on_background = False
@@ -1135,6 +1257,7 @@ class SessionProcess:
                         waiter.set_result(True)
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
+                self._in_flight_prompt_raw.pop(message.id, None)
                 # Emit idle whenever the in-flight set drained and the last
                 # broadcast state is still "busy" — not only on the exact
                 # busy→idle edge. If a flip was ever missed (an id leaked out
@@ -1147,17 +1270,23 @@ class SessionProcess:
                     self._waiting_on_background = False
                     await self._emit_status("idle", reason="prompt_complete")
                     self._settle_deferred_restart()
+                    await self.drain_pending_prompt()
             case JSONRPCErrorResponse():
                 if (
                     waiter := self._prepare_replay_waiters.get(message.id)
                 ) is not None and not waiter.done():
                     waiter.set_result(False)
+                # A refusal we decided to hold never reaches this branch's
+                # error path: the read loop called _hold_refused_prompt first
+                # and the id is already out of the raw map.
+                self._in_flight_prompt_raw.pop(message.id, None)
                 if message.id in self._in_flight_prompt_ids:
                     self._in_flight_prompt_ids.remove(message.id)
                 if not self.is_busy and self._status.state == "busy":
                     self._waiting_on_background = False
                     await self._emit_status("idle", reason="prompt_error")
                     self._settle_deferred_restart()
+                    await self.drain_pending_prompt()
             case _:
                 return
 
@@ -1562,6 +1691,7 @@ class SessionProcess:
         """Roll back one failed send without disturbing concurrent prompts."""
         async with self._prompt_lock:
             self._in_flight_prompt_ids.discard(prompt_id)
+            self._in_flight_prompt_raw.pop(prompt_id, None)
             if not self.is_busy:
                 if self._status.state == "busy":
                     await self._emit_status("idle", reason="prompt_send_failed")
@@ -1588,6 +1718,10 @@ class SessionProcess:
                     prompt_id = in_message.id
                     was_busy = self.is_busy
                     self._in_flight_prompt_ids.add(prompt_id)
+                    # Keep the line the client sent: if the worker declines it
+                    # (PROMPT_NOT_NOW) we hold it and re-send this exact line
+                    # later, and a worker exit can recover it.
+                    self._in_flight_prompt_raw[prompt_id] = message
                     if not was_busy:
                         await self._emit_status("busy", reason="prompt")
                 elif isinstance(in_message, JSONRPCSuccessResponse | JSONRPCErrorResponse):
@@ -1609,6 +1743,12 @@ class SessionProcess:
             new_message = await self._handle_in_message(in_message)
             if new_message is not None:
                 message = new_message
+                if prompt_id is not None:
+                    # Re-send must carry what the first attempt carried: the
+                    # uploads are already encoded here and marked as sent, so
+                    # encoding the client's original line again would find no
+                    # unsent files and silently drop the attachments.
+                    self._in_flight_prompt_raw[prompt_id] = new_message
 
             if isinstance(in_message, JSONRPCInitializeMessage):
                 self._last_initialize = message

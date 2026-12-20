@@ -120,5 +120,13 @@
     "list": "List view",
     "grouped": "Grouped view",
     "groupedTitle": "Grouped by folder"
+  },
+  "computerUse": {
+    "entry": "Computer use",
+    "newOperation": "New run",
+    "newTitle": "Start a new run?",
+    "newDescription": "The current computer-use session will be deleted. This cannot be undone.",
+    "newConfirm": "Delete and start",
+    "cancel": "Cancel"
   }
 }

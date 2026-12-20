@@ -233,6 +233,7 @@ interface PromptResult {
 | `-32001` | 未配置 LLM |
 | `-32002` | 不支持指定的 LLM |
 | `-32003` | LLM 服务错误 |
+| `-32005` | 轮次正忙，请在本轮结束后运行该 prompt |
 
 ### `replay`
 

@@ -88,6 +88,8 @@ type ChatWorkspaceProps = {
   onOpenSidebar?: () => void;
   /** Rename session */
   onRenameSession?: (sessionId: string, newTitle: string) => Promise<boolean>;
+  /** Start a fresh computer-use session (deletes the current one) */
+  onNewComputerOperation?: () => void;
   /** Available slash commands */
   slashCommands?: SlashCommandDef[];
   /** Whether plan mode is active */
@@ -143,6 +145,7 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
   onCreateSession,
   onOpenSidebar,
   onRenameSession,
+  onNewComputerOperation,
   maxContextSize,
   slashCommands = [],
   planMode = false,
@@ -321,6 +324,7 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
           onOpenSearch={() => setIsSearchOpen(true)}
           onOpenSidebar={onOpenSidebar}
           onRenameSession={onRenameSession}
+          onNewComputerOperation={onNewComputerOperation}
         />
 
         <GitBashBanner />

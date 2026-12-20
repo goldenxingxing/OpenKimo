@@ -25,20 +25,28 @@ const sessionsState = vi.hoisted(() => ({
     title: string;
     lastUpdated: Date;
     workDir: string;
+    agentName?: string | null;
+    status?: { state: string };
   }>,
   archivedSessions: [] as Array<{
     sessionId: string;
     title: string;
     lastUpdated: Date;
     workDir: string;
+    agentName?: string | null;
   }>,
   hasMoreSessions: false,
   hasMoreArchivedSessions: false,
   isLoadingArchived: false,
 }));
 
-const authBootstrap = vi.hoisted(() => ({
-  urlToken: null as string | null,
+const sessionActions = vi.hoisted(() => ({
+  createSession: vi.fn(),
+  // The real hook resolves a boolean; `undefined` would silently mean "failed".
+  deleteSession: vi.fn().mockResolvedValue(true),
+}));
+
+const authBootstrap = vi.hoisted(() => ({  urlToken: null as string | null,
   calls: [] as string[],
 }));
 
@@ -72,7 +80,11 @@ vi.mock("./i18n", () => ({
   normalizeLanguage: (language: string | undefined) => language ?? "en",
 }));
 vi.mock("sonner", () => ({
-  toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+  toast: Object.assign(vi.fn(), {
+    error: vi.fn(),
+    success: vi.fn(),
+    info: vi.fn(),
+  }),
 }));
 vi.mock("@ai-elements", () => ({
   PromptInputProvider: ({ children }: { children?: ReactNode }) => <>{children}</>,
@@ -105,8 +117,8 @@ vi.mock("./hooks/useSessions", () => ({
     sessions: sessionsState.sessions,
     archivedSessions: sessionsState.archivedSessions,
     selectedSessionId: sessionsState.selectedSessionId,
-    createSession: vi.fn(),
-    deleteSession: vi.fn(),
+    createSession: sessionActions.createSession,
+    deleteSession: sessionActions.deleteSession,
     selectSession: (id: string) => {
       sessionsState.selectedSessionId = id;
     },
@@ -584,5 +596,36 @@ describe("App memory archive SSE gating", () => {
     });
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("App computer-use entry", () => {
+  it("refuses a new run while the computer-use session is busy", async () => {
+    window.history.replaceState({}, "", "/");
+    sessionsState.sessions = [
+      {
+        sessionId: "cua-1",
+        title: "computer",
+        lastUpdated: new Date(0),
+        workDir: "/work",
+        agentName: "computer",
+        status: { state: "busy" },
+      },
+    ];
+    render(<App />);
+
+    const onNewComputerOperation = sidebarCapture.props?.onNewComputerOperation as
+      | (() => Promise<void>)
+      | undefined;
+    expect(onNewComputerOperation).toBeTypeOf("function");
+
+    await act(async () => {
+      await onNewComputerOperation?.();
+    });
+
+    // The server rejects deleting a busy session, so "create first, delete
+    // after" left the old session alive where the list cannot reach it.
+    expect(sessionActions.createSession).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalled();
   });
 });

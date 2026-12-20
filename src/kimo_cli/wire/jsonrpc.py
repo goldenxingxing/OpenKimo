@@ -312,6 +312,9 @@ class ErrorCodes:
     """There was an error from the chat provider."""
     AUTH_EXPIRED = -32004
     """Authentication has expired; user should re-login."""
+    PROMPT_NOT_NOW = -32005
+    """The turn cannot be interrupted right now; hold the prompt and run it
+    after the current turn instead of failing it."""
 
 
 class Statuses:

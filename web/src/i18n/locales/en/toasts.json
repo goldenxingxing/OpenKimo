@@ -52,11 +52,17 @@
     "queuedTitle": "Message queued",
     "queuedDesc": "It will be sent when the current response finishes.",
     "sessionSwitchedTitle": "Session switched",
-    "sessionSwitchedDesc": "The message was queued to the original session."
+    "sessionSwitchedDesc": "The message was queued to the original session.",
+    "afterTurnTitle": "Message sent",
+    "afterTurnDesc": "The current turn is still running; this message runs right after it."
   },
   "fork": {
     "successTitle": "Session forked successfully",
     "errorTitle": "Fork failed",
     "fallbackError": "Failed to fork session"
+  },
+  "computerUse": {
+    "busyTitle": "The computer-use session is still running",
+    "busyDesc": "Start a new run after the current turn finishes."
   }
 }

@@ -130,7 +130,9 @@
     "hideFiles": "Hide workspace files",
     "searchMessages": "Search messages",
     "foldAll": "Fold all blocks",
-    "unfoldAll": "Unfold all blocks"
+    "unfoldAll": "Unfold all blocks",
+    "newOperation": "New run",
+    "newOperationHint": "End this run and start from a blank session"
   },
   "conversation": {
     "startingEnv": "Starting environment...",

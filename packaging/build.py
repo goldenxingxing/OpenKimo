@@ -131,8 +131,16 @@ def parse_args(argv: list[str]) -> BuildConfig:
     parser.add_argument("--page-title", default=bbrand.get("page_title"))
     parser.add_argument("--py-version", default=bpy.get("version", "3.12"))
     parser.add_argument("--output-dir", default=bbuild.get("output_dir", "../dist"))
-    parser.add_argument("--sign-identity", default="-",
-                        help='codesign identity; "-" for ad-hoc.')
+    parser.add_argument(
+        "--sign-identity",
+        # CI imports a certificate into a temporary keychain and exports
+        # CODESIGN_IDENTITY; that must win over the local default.
+        default=os.environ.get("CODESIGN_IDENTITY") or bbuild.get("sign_identity", "-"),
+        help=(
+            'codesign identity; "-" for ad-hoc. Defaults to $CODESIGN_IDENTITY, then'
+            " [build] sign_identity."
+        ),
+    )
     parser.add_argument("--skip-venv", action="store_true",
                         help="Reuse the existing venvstacks export.")
     parser.add_argument("--skip-frontend", action="store_true",
@@ -1288,9 +1296,12 @@ def sign_app(cfg: BuildConfig, bundle: Path) -> None:
     # `codesign --deep` mis-detects venvstacks' lib/pythonX.Y directories as
     # broken frameworks. Sign every Mach-O artifact explicitly instead, then
     # seal the bundle without recursion.
-    is_adhoc = cfg.sign_identity == "-"
+    # Hardened runtime and a secure timestamp only make sense for a notarized
+    # Developer ID build: a local self-signed identity has no timestamp server to
+    # talk to (`--timestamp` fails outright) and nothing to notarize.
+    is_developer_id = cfg.sign_identity.startswith("Developer ID")
     base = ["codesign", "--force", "--sign", cfg.sign_identity, "--no-strict"]
-    if not is_adhoc:
+    if is_developer_id:
         base += ["--options", "runtime", "--timestamp"]
 
     lib_targets: list[Path] = []
@@ -1319,7 +1330,7 @@ def sign_app(cfg: BuildConfig, bundle: Path) -> None:
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".plist", delete=False
     ) as ent:
-        ent.write(_LAUNCHER_ENTITLEMENTS)
+        ent.write(_LAUNCHER_ENTITLEMENTS_FILE.read_text(encoding="utf-8"))
         ent_path = ent.name
     try:
         ent_args = ["--entitlements", ent_path]
@@ -1335,20 +1346,91 @@ def sign_app(cfg: BuildConfig, bundle: Path) -> None:
     finally:
         os.unlink(ent_path)
 
+    # Never ship a bundle whose signature silently regressed to ad-hoc.
+    verify_signed(cfg, bundle)
 
-_LAUNCHER_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>com.apple.security.cs.disable-library-validation</key>
-  <true/>
-  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
-  <true/>
-  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-  <true/>
-</dict>
-</plist>
-"""
+
+# Entitlements for the launcher and every executable in bin/: the bundled
+# Python dlopen()s ad-hoc-signed extension modules, which library validation
+# rejects unless these are set. Kept in a file so packaging/sign_app.sh applies
+# exactly the same set — an in-place re-sign without them stripped them once,
+# and the app then failed at startup.
+_LAUNCHER_ENTITLEMENTS_FILE = Path(__file__).resolve().parent / "launcher.entitlements"
+
+
+def require_signing_identity(cfg: BuildConfig) -> None:
+    """Fail before the (long) build if the configured identity is not installed.
+
+    Signing happens at the very end, so a missing identity used to surface only
+    after venvstacks and the frontend had been built. Checking up front keeps the
+    failure actionable — and makes "signed with the stable identity" impossible to
+    skip by accident, which is the whole point: an ad-hoc signature's designated
+    requirement is a per-build cdhash, so macOS drops the app's TCC grants
+    (Screen Recording, Accessibility, Full Disk Access) on every update while
+    System Settings keeps showing them as enabled.
+    """
+    if cfg.sign_identity == "-":
+        print("!! Signing ad-hoc: macOS TCC grants will not survive the next build.")
+        print("!! Set [build] sign_identity in packaging/brand.toml, or pass --sign-identity.")
+        return
+    installed = subprocess.run(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    if f'"{cfg.sign_identity}"' not in installed:
+        raise SystemExit(
+            f"✘ code-signing identity {cfg.sign_identity!r} is not installed.\n"
+            "  Builds must use one stable identity, otherwise macOS drops the app's\n"
+            "  TCC grants on every update (System Settings still shows them enabled).\n"
+            "  Create it once: packaging/make_local_signing_identity.sh\n"
+            "  CI builds without an identity must opt out explicitly: --sign-identity -"
+        )
+
+
+def verify_signed(cfg: BuildConfig, bundle: Path) -> None:
+    """Fail the build unless *bundle* is validly signed by the configured identity.
+
+    Two failures this catches, both silent otherwise:
+
+    * a broken seal — a later step wrote into the bundle, so the app still
+      launches but macOS treats it as unsigned code;
+    * an identity that silently fell back to ad-hoc. Its designated requirement
+      is a single cdhash, so every macOS TCC grant (Screen Recording,
+      Accessibility, Full Disk Access) stops matching on the next build while
+      System Settings keeps showing it as enabled.
+    """
+    run(["codesign", "--verify", "--deep", "--strict", str(bundle)])
+    info = subprocess.run(
+        ["codesign", "-dvv", str(bundle)], capture_output=True, text=True, check=False
+    )
+    text = info.stdout + info.stderr
+    if cfg.sign_identity == "-":
+        print("  note: ad-hoc signature — macOS TCC grants will not survive the next build")
+        return
+    if f"Authority={cfg.sign_identity}" not in text:
+        raise SystemExit(
+            f"✘ {bundle.name} is not signed by {cfg.sign_identity!r}.\n"
+            "  Every build must use the same stable identity, or macOS drops the "
+            "app's TCC grants on each update.\n"
+            "  Create it once: packaging/make_local_signing_identity.sh\n"
+            f"{text.strip()}"
+        )
+    requirement = subprocess.run(
+        ["codesign", "-d", "--requirements", "-", str(bundle)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    req_text = requirement.stdout + requirement.stderr
+    if "cdhash" in req_text:
+        raise SystemExit(
+            f"✘ {bundle.name} still carries a cdhash designated requirement, so "
+            "macOS TCC grants will not survive the next build.\n"
+            f"{req_text.strip()}"
+        )
+    print(f"  designated requirement is certificate-based ({cfg.sign_identity})")
 
 
 def create_dmg(cfg: BuildConfig, bundle: Path) -> Path:
@@ -1477,6 +1559,8 @@ def main(argv: list[str]) -> int:
 
     if cfg.arch != platform.machine():
         print(f"!! Warning: --arch {cfg.arch} differs from host {platform.machine()}; venvstacks layers will follow the host platform and the resulting app likely won't run on the target arch.", file=sys.stderr)
+
+    require_signing_identity(cfg)
 
     if cfg.dmg_only:
         bundle = cfg.output_dir / f"{cfg.app_name}.app"

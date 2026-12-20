@@ -110,6 +110,12 @@ class WireServer:
         # still has running tasks publishes them on the first poll.
         self._last_bg_tasks_sent: tuple[BackgroundTaskSummary, ...] = ()
         self._followup_task: asyncio.Task[None] | None = None
+        # The turn started for a completion. It runs as its OWN task: the
+        # poll loop must keep running while it is in flight, or the
+        # waiting_on_background/background_tasks snapshots freeze for the
+        # whole follow-up turn (and the client queues messages during its
+        # parks instead of replacing them).
+        self._followup_turn_task: asyncio.Task[None] | None = None
         self._followup_failures = 0
 
         # inward
@@ -274,6 +280,12 @@ class WireServer:
             if self._is_streaming:
                 # A turn is running and will read the notification itself.
                 continue
+            if self._followup_turn_task is not None and not self._followup_turn_task.done():
+                # The follow-up turn we started is still running. Keep polling
+                # (and publishing the waiting/background snapshots) instead of
+                # awaiting it here — awaiting would freeze this loop for the
+                # whole turn, so a park inside it would never be advertised.
+                continue
             if not notifications.has_pending_for_sink("llm"):
                 continue
             if self._followup_failures >= self._MAX_FOLLOWUP_FAILURES:
@@ -281,18 +293,22 @@ class WireServer:
                 continue
 
             logger.info("Background task completed while idle; following up")
-            try:
-                await self._run_followup_turn()
-                self._followup_failures = 0
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self._followup_failures += 1
-                logger.exception(
-                    "Background auto-follow-up failed ({n}/{max})",
-                    n=self._followup_failures,
-                    max=self._MAX_FOLLOWUP_FAILURES,
-                )
+            self._followup_turn_task = asyncio.create_task(self._run_followup_turn_logged())
+
+    async def _run_followup_turn_logged(self) -> None:
+        """One follow-up turn, with its failure counter, run off the poll loop."""
+        try:
+            await self._run_followup_turn()
+            self._followup_failures = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._followup_failures += 1
+            logger.exception(
+                "Background auto-follow-up failed ({n}/{max})",
+                n=self._followup_failures,
+                max=self._MAX_FOLLOWUP_FAILURES,
+            )
 
     def _running_background_tasks(self) -> tuple[BackgroundTaskSummary, ...]:
         """Snapshot of the session's currently running (non-terminal)
@@ -523,6 +539,12 @@ class WireServer:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._followup_task
             self._followup_task = None
+
+        if self._followup_turn_task is not None:
+            self._followup_turn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._followup_turn_task
+            self._followup_turn_task = None
 
         if self._root_hub_task is not None:
             self._root_hub_task.cancel()
@@ -918,20 +940,23 @@ class WireServer:
                 # waiting_on_background snapshot: the background wait ended
                 # between the client's StatusUpdate and the prompt's arrival.
                 # Give the turn a brief window to either finish or re-park on
-                # a blocking background wait before refusing. Bounded, so a
-                # turn that is genuinely doing substantive work still refuses
-                # promptly.
-                for _ in range(20):  # ~2s cap
+                # a blocking background wait. Short, because a refusal is no
+                # longer a failure: the runner holds the prompt and runs it
+                # once this turn ends (PROMPT_NOT_NOW).
+                for _ in range(4):  # ~0.4s cap
                     if not self._is_streaming or self._waiting_on_background():
                         break
                     await asyncio.sleep(0.1)
                 if self._is_streaming and not self._waiting_on_background():
-                    # TODO: support queueing multiple inputs
+                    # Not a failure: the caller queues it for after this turn.
+                    # Refusing with INVALID_STATE would push the message back
+                    # into the browser's in-memory queue, which only drained
+                    # while that session stayed open.
                     return JSONRPCErrorResponse(
                         id=msg.id,
                         error=JSONRPCErrorObject(
-                            code=ErrorCodes.INVALID_STATE,
-                            message="An agent turn is already in progress",
+                            code=ErrorCodes.PROMPT_NOT_NOW,
+                            message=("The current turn is busy; the prompt runs after it finishes"),
                         ),
                     )
                 if not self._is_streaming:
@@ -969,13 +994,14 @@ class WireServer:
                         ),
                     )
                 # Re-check: another prompt may have slipped in during the unwind
-                # and started the replacement turn already.
+                # and started the replacement turn already. Not a failure either:
+                # the caller holds the prompt and runs it once that turn ends.
                 if self._is_streaming:
                     return JSONRPCErrorResponse(
                         id=msg.id,
                         error=JSONRPCErrorObject(
-                            code=ErrorCodes.INVALID_STATE,
-                            message="An agent turn is already in progress",
+                            code=ErrorCodes.PROMPT_NOT_NOW,
+                            message=("The current turn is busy; the prompt runs after it finishes"),
                         ),
                     )
 

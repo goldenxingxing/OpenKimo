@@ -5,12 +5,23 @@ import { PromptInputProvider } from "@ai-elements";
 import { toast } from "sonner";
 import { PanelLeftOpen, PanelLeftClose } from "lucide-react";
 import { cn } from "./lib/utils";
+import { COMPUTER_AGENT, isComputerUseSession } from "./lib/computer-use";
 import { ResizablePanel, ResizablePanelGroup } from "./components/ui/resizable";
 import { ChatWorkspaceContainer } from "./features/chat/chat-workspace-container";
 import { SessionsSidebar } from "./features/sessions/sessions";
 import { ImBridgePage } from "./features/im-bridge/im-bridge-page";
 import type { ArchiveState } from "./features/sessions/sessions";
 import { CreateSessionDialog } from "./features/sessions/create-session-dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "./components/ui/alert-dialog";
 import { Toaster } from "./components/ui/sonner";
 import { formatRelativeTime } from "./hooks/utils";
 import { useSessions } from "./hooks/useSessions";
@@ -513,10 +524,15 @@ function App() {
   );
 
   const handleDeleteSession = useCallback(
-    async (sessionId: string) => {
-      await deleteSession(sessionId);
+    async (sessionId: string): Promise<boolean> => {
+      const deleted = await deleteSession(sessionId);
       // Nothing can be sent to it any more, so its queue should not outlive it.
-      useQueueStore.getState().forgetSessionQueue(sessionId);
+      // A rejected delete (busy session) leaves the session alive: dropping its
+      // queue then would throw away messages the user can still see.
+      if (deleted) {
+        useQueueStore.getState().forgetSessionQueue(sessionId);
+      }
+      return deleted;
     },
     [deleteSession],
   );
@@ -703,8 +719,125 @@ function App() {
         backgroundTasks: session.status?.background_tasks ?? 0,
         backgroundInterrupted: session.status?.background_interrupted ?? 0,
         isBusy: session.status?.state === "busy",
+        agentName: session.agentName,
       })),
     [sessions, deriveArchiveState, archiveErrors, sessionsNeedingAttention, t],
+  );
+
+  const [confirmNewComputer, setConfirmNewComputer] = useState(false);
+  const toastComputerBusy = useCallback(() => {
+    toast.info(t("toasts:computerUse.busyTitle"), {
+      description: t("toasts:computerUse.busyDesc"),
+    });
+  }, [t]);
+
+  const requestNewComputerOperation = useCallback(() => {
+    // Don't ask "start a new run?" for something that cannot happen: the old
+    // session cannot be deleted while it runs, so confirming would only leave an
+    // unreachable session behind.
+    if (sessions.find((s) => isComputerUseSession(s))?.status?.state === "busy") {
+      toastComputerBusy();
+      return;
+    }
+    setConfirmNewComputer(true);
+  }, [sessions, toastComputerBusy]);
+
+  // One computer-use session at a time: start a fresh one, then drop the previous.
+  // Creating first means a failed create leaves the old session intact.
+  // The ref is the in-flight guard: `sessions` does not update until the POST
+  // resolves, so a double click (or header + sidebar together) would otherwise
+  // create two sessions — and the list only ever shows the first one.
+  const creatingComputerRef = useRef(false);
+
+  const startComputerSession = useCallback(async () => {
+    // No yolo: the session-level approval policy stays with the backend and the
+    // [computer] config. Forcing it here short-circuits `Approval.request`,
+    // which silently turned `require_approval` into a no-op for the tools that
+    // click and type on the real desktop (and auto-approved Shell/WriteFile).
+    const created = await createSession(undefined, undefined, undefined, COMPUTER_AGENT);
+    markExternallyOpened(created.sessionId);
+    return created;
+  }, [createSession, markExternallyOpened]);
+
+  const handleNewComputerOperation = useCallback(async () => {
+    const previous = sessions.find((s) => isComputerUseSession(s));
+    setConfirmNewComputer(false);
+    // Deleting a busy session is rejected server-side, which would leave the old
+    // one alive where the list cannot reach it (the row only ever shows the
+    // first). Guard here, not in each button: the sidebar row and the header
+    // both come through this handler.
+    if (previous?.status?.state === "busy") {
+      toastComputerBusy();
+      return;
+    }
+    if (creatingComputerRef.current) {
+      return;
+    }
+    creatingComputerRef.current = true;
+    try {
+      const created = await startComputerSession();
+      if (previous && previous.sessionId !== created.sessionId) {
+        // Through the wrapper: it also drops the session's queued prompts, and
+        // it reports a rejected delete — swallowing that left the old session
+        // orphaned in the reserved workspace.
+        const deleted = await handleDeleteSession(previous.sessionId);
+        if (!deleted) {
+          // deleteSession already surfaced the server's reason through the
+          // global session error toast; a second toast here just duplicated it.
+          console.error(
+            "Previous computer-use session could not be deleted:",
+            previous.sessionId,
+          );
+        }
+      }
+      // The list snapshot the delete fallback uses predates this session, so
+      // select it explicitly instead of letting the fallback pick a neighbour.
+      handleSelectSession(created.sessionId);
+    } catch (error) {
+      // createSession already surfaced this through the global session error
+      // toast; keep the stack trace instead of stacking a second toast.
+      console.error("Failed to start a computer-use session:", error);
+    } finally {
+      creatingComputerRef.current = false;
+    }
+  }, [handleDeleteSession, handleSelectSession, sessions, startComputerSession, toastComputerBusy]);
+
+  // The computer-use session is the only place the desktop tools are offered.
+  // Reuse the existing session so the entry behaves like a workspace.
+  const handleOpenComputerUse = useCallback(async () => {
+    if (creatingComputerRef.current) {
+      return;
+    }
+    const existing = sessions.find((s) => isComputerUseSession(s));
+    if (existing) {
+      markExternallyOpened(existing.sessionId);
+      handleSelectSession(existing.sessionId);
+      return;
+    }
+    creatingComputerRef.current = true;
+    try {
+      const created = await startComputerSession();
+      // Selecting is also what closes the mobile drawer: without it the new
+      // session was created and selected behind a still-open drawer.
+      handleSelectSession(created.sessionId);
+    } catch (error) {
+      // Already surfaced by the global session error toast (createSession sets
+      // it); only keep the stack trace.
+      console.error("Failed to open the computer-use session:", error);
+    } finally {
+      creatingComputerRef.current = false;
+    }
+  }, [handleSelectSession, markExternallyOpened, sessions, startComputerSession]);
+
+  // The computer-use session gets its own row under the computer-use entry, so it
+  // stays out of the normal chat list.
+  const computerSessionSummary = useMemo(
+    () => sessionSummaries.find((s) => isComputerUseSession(s)) ?? null,
+    [sessionSummaries],
+  );
+  const chatSessionSummaries = useMemo(
+    () => sessionSummaries.filter((s) => !isComputerUseSession(s)),
+    [sessionSummaries],
   );
 
   // Transform archived Session[] to SessionSummary[] for sidebar
@@ -815,6 +948,7 @@ function App() {
       onOpenSidebar={handleOpenMobileSidebar}
       generateTitle={generateTitle}
       onRenameSession={renameSession}
+      onNewComputerOperation={requestNewComputerOperation}
       onForkSession={handleForkSession}
       onSelectSessionModel={updateSessionModel}
       draftModel={draftModel}
@@ -900,10 +1034,13 @@ function App() {
                     onLoadMoreArchivedSessions={loadMoreArchivedSessions}
                     onOpenCreateDialog={handleOpenCreateDialog}
                     onCreateSessionInDir={handleCreateSessionInDir}
+                    onOpenComputerUse={handleOpenComputerUse}
+                    computerSession={computerSessionSummary}
+                    onNewComputerOperation={requestNewComputerOperation}
                     onOpenImBridge={handleOpenImBridge}
                     streamStatus={streamStatus}
                     selectedSessionId={selectedSessionId}
-                    sessions={sessionSummaries}
+                    sessions={chatSessionSummaries}
                     archivedSessions={archivedSessionSummaries}
                     hasMoreSessions={hasMoreSessions}
                     hasMoreArchivedSessions={hasMoreArchivedSessions}
@@ -960,6 +1097,27 @@ function App() {
         fetchStartupDir={fetchStartupDir}
       />
 
+      <AlertDialog open={confirmNewComputer} onOpenChange={setConfirmNewComputer}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("sessions:computerUse.newTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("sessions:computerUse.newDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("sessions:computerUse.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                handleNewComputerOperation();
+              }}
+            >
+              {t("sessions:computerUse.newConfirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {/* Mobile Sessions Sidebar */}
       {isMobileSidebarOpen ? (
         <div
@@ -997,11 +1155,14 @@ function App() {
                 onLoadMoreArchivedSessions={loadMoreArchivedSessions}
                 onOpenCreateDialog={handleOpenCreateDialog}
                 onCreateSessionInDir={handleCreateSessionInDir}
+                onOpenComputerUse={handleOpenComputerUse}
+                computerSession={computerSessionSummary}
+                onNewComputerOperation={requestNewComputerOperation}
                 onOpenImBridge={handleOpenImBridge}
                 onClose={handleCloseMobileSidebar}
                 streamStatus={streamStatus}
                 selectedSessionId={selectedSessionId}
-                sessions={sessionSummaries}
+                sessions={chatSessionSummaries}
                 archivedSessions={archivedSessionSummaries}
                 hasMoreSessions={hasMoreSessions}
                 hasMoreArchivedSessions={hasMoreArchivedSessions}

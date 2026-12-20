@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/tooltip";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import type { Session } from "@/lib/api/models";
+import { isComputerUseSession } from "@/lib/computer-use";
 import { shortenTitle } from "@/lib/utils";
 import {
   ChevronsDownUpIcon,
@@ -16,6 +17,7 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  RotateCcw,
   SearchIcon,
 } from "lucide-react";
 import { SessionInfoPopover } from "./session-info-popover";
@@ -34,6 +36,8 @@ type ChatWorkspaceHeaderProps = {
   onOpenSearch: () => void;
   onOpenSidebar?: () => void;
   onRenameSession?: (sessionId: string, newTitle: string) => Promise<boolean>;
+  /** Start a fresh computer-use session (deletes the current one). */
+  onNewComputerOperation?: () => void;
 };
 
 export function ChatWorkspaceHeader({
@@ -48,8 +52,14 @@ export function ChatWorkspaceHeader({
   onOpenSearch,
   onOpenSidebar,
   onRenameSession,
+  onNewComputerOperation,
 }: ChatWorkspaceHeaderProps) {
   const { t } = useTranslation("chat");
+  const isComputerSession = isComputerUseSession(currentSession ?? {});
+  // A new run creates the next session before deleting this one, and deleting a
+  // busy session is rejected server-side — the old one would linger where the
+  // list cannot reach it. Only offer the action while the session is idle.
+  const computerSessionBusy = currentSession?.status?.state === "busy";
   const searchShortcutModifier = isMacOS() ? "Cmd" : "Ctrl";
 
   // Editing state
@@ -153,6 +163,25 @@ export function ChatWorkspaceHeader({
         </div>
       </div>
       <div className="flex items-center justify-end gap-2">
+        {isComputerSession && onNewComputerOperation ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label={t("header.newOperation")}
+                disabled={computerSessionBusy}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+                onClick={onNewComputerOperation}
+              >
+                <RotateCcw className="size-3.5" />
+                <span className="hidden sm:inline">{t("header.newOperation")}</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">
+              {t("header.newOperationHint")}
+            </TooltipContent>
+          </Tooltip>
+        ) : null}
         {selectedSessionId && (
           <>
             {currentSession?.workDir ? (

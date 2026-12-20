@@ -2594,6 +2594,11 @@ class KimoSoul:
         )
 
         wire_send(CompactionBegin())
+        # Compaction holds no tool call, so the parked-turn heuristic would
+        # otherwise treat the turn as replaceable and let a prompt arriving
+        # mid-summary cancel it. Mark it as foreground work for the duration.
+        background_tasks = self._runtime.background_tasks
+        background_tasks.begin_compaction()
         try:
             compaction_result = await _compact_with_retry()
         except Exception as _compact_exc:
@@ -2631,6 +2636,8 @@ class KimoSoul:
             # history compacted." on a session whose history is untouched.
             wire_send(CompactionEnd(success=False, note=failure_note))
             raise
+        finally:
+            background_tasks.end_compaction()
         self._set_trace_id(compaction_result.trace_id)
 
         # Reversibility (P1): archive the full pre-compaction context before it

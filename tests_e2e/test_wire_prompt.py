@@ -451,8 +451,8 @@ def test_concurrent_prompt_error(tmp_path) -> None:
         assert prompt2_resp == snapshot(
             {
                 "error": {
-                    "code": -32000,
-                    "message": "An agent turn is already in progress",
+                    "code": -32005,
+                    "message": "The current turn is busy; the prompt runs after it finishes",
                     "data": None,
                 }
             }

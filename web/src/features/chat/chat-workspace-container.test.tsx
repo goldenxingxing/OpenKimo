@@ -577,4 +577,59 @@ describe("ChatWorkspaceContainer prompt submission", () => {
       vi.useRealTimers();
     }
   });
+
+  it("sends straight through while a turn is running instead of queueing locally", async () => {
+    // The server holds a prompt sent during a running turn and runs it when
+    // that turn ends (SessionProcess.enqueue_pending_prompt). Queueing it in
+    // the browser only drained while this session stayed mounted, so it is
+    // not the client's job any more.
+    mocks.stream.status = "streaming";
+    mocks.stream.waitingOnBackground = false;
+    mocks.stream.sessionState = "busy";
+    render(
+      <ChatWorkspaceContainer
+        selectedSessionId="session-1"
+        onSessionStatus={vi.fn()}
+        uploadSessionFile={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await mocks.workspaceProps.onSubmit({ text: "follow-up", files: [] });
+    });
+
+    expect(mocks.sendMessage).toHaveBeenCalledWith("follow-up");
+    expect(mocks.queue.enqueue).not.toHaveBeenCalled();
+    // The server holds the prompt without echoing anything, so the client says
+    // it will run after the turn — otherwise a long turn looks like a no-op.
+    expect(mocks.toast.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses to upload attachments while a turn is running", async () => {
+    mocks.stream.status = "streaming";
+    mocks.stream.waitingOnBackground = false;
+    mocks.stream.sessionState = "busy";
+    const uploadSessionFile = vi.fn();
+    render(
+      <ChatWorkspaceContainer
+        selectedSessionId="session-1"
+        onSessionStatus={vi.fn()}
+        uploadSessionFile={uploadSessionFile}
+      />,
+    );
+
+    await act(async () => {
+      await mocks.workspaceProps.onSubmit({
+        text: "with-file",
+        files: [filePart("a.txt")],
+      });
+    });
+
+    expect(uploadSessionFile).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.toast.info).toHaveBeenCalledWith(
+      "queue.stillProcessingTitle",
+      expect.anything(),
+    );
+  });
 });

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.6.0] — 2026-12-20
+
+### Added
+
+- **Built-in computer use**: `ComputerObserve` / `ComputerAct` / `ComputerApp` / `ComputerBrowser` drive the real desktop through an in-process `cua-driver` runtime, offered only in the dedicated 电脑操作 session (`agents/computer/agent.yaml`).
+- **Stable local signing**: `packaging/sign_app.sh` and `packaging/make_local_signing_identity.sh` sign the app with a stable local identity, so macOS TCC grants survive rebuilds instead of binding to a per-build cdhash.
+
+### Changed
+
+- **macOS floor raised to 13.0 (Ventura)**: the computer-use runtime ships as a `macosx_13_0` wheel, and `verify_min_macos()` refuses to ship an app whose binaries need a newer macOS than advertised. Monterey-only Intel Macs (top out at 12) are no longer supported. `cua-driver` has no sdist, so `pip install kimo-cli` also requires macOS 13+, glibc >= 2.31 or Windows.
+
+### Fixed
+
+- **Prompts sent while a session is busy**: a prompt sent while a turn was running was appended to the runner's hold queue as soon as any prompt was held, so it never reached the worker and could not replace a turn parked in `TaskOutput(block=true)`. Prompts now always reach the worker, which holds one only when the running turn is genuinely uninterruptible; a held prompt still runs in the order the user typed it.
+- **Compaction interruption**: sending a prompt during compaction no longer cancels the summary. Compaction is marked as foreground work (`begin_compaction` / `end_compaction`), so the parked-turn heuristic cannot replace the turn mid-summary.
+
 ## [v0.5.9] — 2026-12-14
 
 ### Added
@@ -971,6 +987,7 @@ post-v0.1.0 patch — README + lint fixes only, no behavior change.
 - 资源限额（CPU / 内存 / 磁盘 / PID cgroups）。
 - 危险命令拦截。
 
+[v0.6.0]: https://github.com/goldenxingxing/OpenKimo/releases/tag/v0.6.0
 [v0.5.9]: https://github.com/goldenxingxing/OpenKimo/releases/tag/v0.5.9
 [v0.1.3]: https://github.com/j0x7c4/OpenKimo/releases/tag/v0.1.3
 [v0.1.1]: https://github.com/j0x7c4/OpenKimo/releases/tag/v0.1.1

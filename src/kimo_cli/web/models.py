@@ -85,6 +85,10 @@ class Session(BaseModel):
         default=None,
         description="Per-session model override; None = follow the global default model",
     )
+    agent_name: str | None = Field(
+        default=None,
+        description="Agent spec the session was created with (None = built-in default agent)",
+    )
 
 
 class UpdateSessionRequest(BaseModel):

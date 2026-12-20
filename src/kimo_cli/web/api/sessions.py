@@ -27,7 +27,7 @@ from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from kimo_cli import logger
-from kimo_cli.agentspec import discover_user_agent_specs
+from kimo_cli.agentspec import builtin_agent_file, discover_user_agent_specs
 from kimo_cli.background.status_counts import background_status_counts
 from kimo_cli.metadata import load_metadata, save_metadata
 from kimo_cli.session import Session as KimoCLISession
@@ -60,9 +60,6 @@ from kimo_cli.web.store.sessions import (
     session_last_activity,
 )
 from kimo_cli.wire.jsonrpc import (
-    ErrorCodes,
-    JSONRPCErrorObject,
-    JSONRPCErrorResponse,
     JSONRPCInMessageAdapter,
     JSONRPCPromptMessage,
 )
@@ -557,6 +554,46 @@ async def get_session(
     return session
 
 
+COMPUTER_SESSION_TITLE = "电脑操作"
+"""Name of the session created from the 电脑操作 entry."""
+
+COMPUTER_WORKSPACE_NAME = "cua_workspace"
+"""Directory name of the computer-use workspace (inside the startup directory)."""
+
+
+def _is_computer_workspace(path: str | Path) -> bool:
+    """True for any cua_workspace directory, old (app data) or new (startup dir)."""
+    return Path(path).name == COMPUTER_WORKSPACE_NAME
+
+
+def _startup_dir_for(request: Request, user: dict[str, Any] | None = None) -> Path:
+    """The directory the UI calls "startup": last work dir, else the app default.
+
+    Mirrors ``GET /api/work-dirs/startup`` so the computer-use workspace lands
+    somewhere the user can find, on every platform — including that endpoint's
+    authorization rule: ``last_work_dir`` is process-global metadata, so in a
+    multi-user deployment it may name another user's directory and must be
+    filtered by the caller's work-dir roots.
+    """
+    try:
+        last = load_metadata().last_work_dir
+    except Exception:  # pragma: no cover - metadata is best effort
+        last = None
+    if last and may_access_work_dir(last, user) and Path(last).is_dir():
+        return Path(last)
+    default = getattr(request.app.state, "startup_dir", None)
+    return Path(default) if default else Path.home()
+
+
+def _computer_workspace_dir(request: Request, user: dict[str, Any] | None = None) -> Path:
+    base = _startup_dir_for(request, user)
+    # The startup dir is the last work dir, which may itself be (or once have
+    # been) the computer-use workspace; never nest cua_workspace/cua_workspace.
+    while _is_computer_workspace(base):
+        base = base.parent
+    return base / COMPUTER_WORKSPACE_NAME
+
+
 @router.post("/", summary="Create a new session")
 async def create_session(
     http_request: Request,
@@ -572,22 +609,53 @@ async def create_session(
         and current_user.get("role") != "admin"
     )
 
+    # One canonical spelling of the agent name. ``builtin_agent_file`` strips
+    # it, so comparing the raw client string here let "computer " resolve to
+    # the packaged spec (exposing the desktop tools) while not counting as a
+    # computer session.
+    agent_name = request.agent_name.strip() if request is not None and request.agent_name else None
+    is_computer_agent = agent_name == "computer"
+
     # Use provided work_dir or default to user's home directory
-    if request and request.work_dir:
-        work_dir_path = Path(request.work_dir).expanduser().resolve()
+    requested_work_dir: Path | None = None
+    create_dir = False
+    if request is not None and request.work_dir:
+        requested_work_dir = Path(request.work_dir).expanduser().resolve()
+        create_dir = request.create_dir
+        # The computer-use workspace is reserved for the 电脑操作 entry. A normal
+        # chat session created in there would be invisible to the picker and
+        # would show up as a stray entry next to the desktop session.
+        #
+        # Matched by name on the *resolved* path. Comparing against the path
+        # recomputed from metadata was not enough: ``last_work_dir`` is rewritten
+        # by every session create, so after the user opened a chat in B the
+        # reserved path became ``B/cua_workspace`` and a create in the still-live
+        # ``A/cua_workspace`` slipped through. Resolving first still stops
+        # ``~/cua_workspace``, a symlink into it and ``x/../cua_workspace``.
+        if not is_computer_agent and _is_computer_workspace(requested_work_dir):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "cua_workspace is reserved for the 电脑操作 session"
+                    " (create it from the 电脑操作 entry)"
+                ),
+            )
+
+    if requested_work_dir is not None:
+        work_dir_path = requested_work_dir
         _ensure_work_dir_allowed(work_dir_path, current_user)
         # Validate the directory exists. Stat/mkdir are blocking syscalls;
         # keep them off the event loop so one slow filesystem cannot stall
         # every other session on this server.
         if not await asyncio.to_thread(work_dir_path.exists):
-            if request.create_dir:
+            if create_dir:
                 # Auto-create the directory
                 try:
                     await asyncio.to_thread(work_dir_path.mkdir, parents=True, exist_ok=True)
                 except PermissionError as e:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
-                        detail=f"Permission denied: cannot create directory {request.work_dir}",
+                        detail=f"Permission denied: cannot create directory {work_dir_path}",
                     ) from e
                 except OSError as e:
                     raise HTTPException(
@@ -598,14 +666,28 @@ async def create_session(
                 # Return 404 to indicate directory does not exist
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Directory does not exist: {request.work_dir}",
+                    detail=f"Directory does not exist: {work_dir_path}",
                 )
         if not await asyncio.to_thread(work_dir_path.is_dir):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Path is not a directory: {request.work_dir}",
+                detail=f"Path is not a directory: {work_dir_path}",
             )
         work_dir = KaosPath.unsafe_from_local_path(work_dir_path)
+    elif is_computer_agent:
+        # One workspace inside the startup directory: the user can find it, and
+        # the path is built with pathlib so Windows/Linux behave the same. In a
+        # multi-user deployment the startup dir is the service account's, so the
+        # workspace is partitioned per user like every other default.
+        if multi_user:
+            assert current_user is not None
+            cua_dir = _allowed_work_dir_roots(current_user)[0] / COMPUTER_WORKSPACE_NAME
+        else:
+            # Reading the startup dir means reading metadata.json and stat-ing
+            # paths: blocking work, kept off the event loop like the checks above.
+            cua_dir = await asyncio.to_thread(_computer_workspace_dir, http_request, current_user)
+        await asyncio.to_thread(cua_dir.mkdir, parents=True, exist_ok=True)
+        work_dir = KaosPath.unsafe_from_local_path(cua_dir)
     else:
         default_dir = os.environ.get("KIMO_DEFAULT_WORK_DIR")
         if default_dir:
@@ -628,16 +710,22 @@ async def create_session(
     # Resolve agent_name → absolute spec path before session is created so we
     # can reject early if the name is unknown.
     agent_spec_path: Path | None = None
-    if request is not None and request.agent_name:
-        # Discovery walks the filesystem looking for agent specs.
-        discovered = await asyncio.to_thread(discover_user_agent_specs, Path(str(work_dir)))
-        match = next((d for d in discovered if d.name == request.agent_name), None)
-        if match is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unknown agent: {request.agent_name}",
-            )
-        agent_spec_path = match.path.resolve()
+    if agent_name is not None:
+        # Built-in specs (default/okabe/computer) resolve by name first, then
+        # user/project specs discovered on disk.
+        builtin = builtin_agent_file(agent_name)
+        if builtin is not None and builtin.is_file():
+            agent_spec_path = builtin.resolve()
+        else:
+            # Discovery walks the filesystem looking for agent specs.
+            discovered = await asyncio.to_thread(discover_user_agent_specs, Path(str(work_dir)))
+            match = next((d for d in discovered if d.name == agent_name), None)
+            if match is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unknown agent: {agent_name}",
+                )
+            agent_spec_path = match.path.resolve()
 
     # Validate the per-session model override (if any) against the effective
     # model list (config.toml merged with env-provided models). Done before
@@ -657,7 +745,8 @@ async def create_session(
     # Approval policy is opt-in: clients without an interactive approval
     # surface (e.g. IM bridges) request yolo=True explicitly at creation;
     # interactive web UI sessions keep the approval gate untouched.
-    if request is not None and request.yolo is not None:
+    computer_session = is_computer_agent
+    if computer_session or (request is not None and request.yolo is not None):
         from kimo_cli.session_state import (
             load_session_state as _load_state,
         )
@@ -666,8 +755,15 @@ async def create_session(
         )
 
         _state = await asyncio.to_thread(_load_state, kimo_cli_session.dir)
-        _state.approval.yolo = request.yolo
+        if request is not None and request.yolo is not None:
+            _state.approval.yolo = request.yolo
+        # The computer-use session is shown as the 电脑操作 entry's own row, so
+        # it is named up front: an "Untitled" placeholder would be the only
+        # thing the user sees until the first turn.
+        if computer_session and not _state.custom_title:
+            _state.custom_title = COMPUTER_SESSION_TITLE
         await asyncio.to_thread(_save_state, _state, kimo_cli_session.dir)
+    response_title = COMPUTER_SESSION_TITLE if computer_session else kimo_cli_session.title
     context_file = kimo_cli_session.dir / "context.jsonl"
 
     # Persist per-session config (thinking override + model override + agent spec path)
@@ -678,6 +774,11 @@ async def create_session(
         _cfg["model"] = session_model
     if agent_spec_path is not None:
         _cfg["agent_spec_path"] = str(agent_spec_path)
+    if agent_name is not None:
+        # The spec path alone cannot say which agent a session runs: discovered
+        # specs are plain ``<name>.yaml`` files, so the parent directory is
+        # always "agents". Persist the resolved name next to it.
+        _cfg["agent_name"] = agent_name
     if _cfg:
         await asyncio.to_thread(
             (kimo_cli_session.dir / "session_config.json").write_text,
@@ -697,7 +798,8 @@ async def create_session(
     invalidate_work_dirs_cache()
     return Session(
         session_id=UUID(kimo_cli_session.id),
-        title=kimo_cli_session.title,
+        title=response_title,
+        agent_name="computer" if computer_session else None,
         last_updated=await asyncio.to_thread(
             session_last_activity, kimo_cli_session.dir, context_file
         ),
@@ -1542,6 +1644,15 @@ async def fork_session_endpoint(
     source_dir = source_session.kimo_cli_session.dir
     work_dir = source_session.kimo_cli_session.work_dir
 
+    # A fork does not carry session_config.json, so a fork of the computer-use
+    # session would come out as an ordinary session whose work dir is the
+    # reserved cua_workspace — exactly the stray entry the create path rejects.
+    if getattr(source_session, "agent_name", None) == "computer":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=("The 电脑操作 session cannot be forked (start a new run instead)"),
+        )
+
     source_title = source_session.title
 
     try:
@@ -1758,30 +1869,29 @@ def _prompt_lock_for(session_process: object) -> asyncio.Lock:
 
 async def _send_session_prompt(
     session_process: Any,
-    websocket: WebSocket,
     in_message: JSONRPCPromptMessage,
     message: str,
-) -> bool:
-    """Check idle and hand one prompt to the runner as an indivisible API step."""
-    async with _prompt_lock_for(session_process):
-        if (
-            session_process.is_busy
-            and session_process.status.state != "error"
-            and not getattr(session_process, "waiting_on_background", False)
-        ):
-            await websocket.send_text(
-                JSONRPCErrorResponse(
-                    id=in_message.id,
-                    error=JSONRPCErrorObject(
-                        code=ErrorCodes.INVALID_STATE,
-                        message=(
-                            "Session is busy; wait for completion before sending a new prompt."
-                        ),
-                    ),
-                ).model_dump_json()
-            )
-            return False
+) -> None:
+    """Hand one prompt to the runner as an indivisible API step.
 
+    This never refuses because a turn is running. Whether the prompt may
+    interrupt that turn is decided by the worker against its live state; a
+    "not now" answer (PROMPT_NOT_NOW) is held on the session process and run
+    when the turn ends. Predicting that decision here from the mirrored
+    ``waiting_on_background`` snapshot raced the worker: a prompt that landed
+    as a foreground tool started bounced back with "An agent turn is already in
+    progress" and ended up in the browser's in-memory queue.
+
+    A prompt that arrives while others are already waiting still goes to the
+    worker first: only it knows whether the running turn is interruptible. If
+    the turn is parked on background task(s) the prompt replaces it; otherwise
+    the worker answers PROMPT_NOT_NOW and the runner holds the prompt behind
+    whatever is already waiting, so messages still run in the order the user
+    typed them. A queue left over from an earlier turn (a stopped worker, a
+    crash-loop skip) is flushed first: it must not block this message forever
+    with nothing left to drain it.
+    """
+    async with _prompt_lock_for(session_process):
         if session_process.status.state == "error":
             logger.info(
                 "Clearing stale in-flight prompts for "
@@ -1789,8 +1899,31 @@ async def _send_session_prompt(
             )
             session_process.clear_in_flight()
 
+        if session_process.is_busy:
+            # Hand it to the worker even when older prompts are held: queueing
+            # here instead made one held message disable the parked-turn
+            # interrupt for good. Every later prompt went straight into the
+            # hold queue, so a turn parked in TaskOutput(block=true) could
+            # never be replaced — even though the worker would have accepted
+            # it. A refusal (PROMPT_NOT_NOW) is held by the runner, appended
+            # behind the prompts already waiting, so order is still preserved
+            # when the turn is genuinely uninterruptible.
+            await session_process.send_message(message)
+            return
+
+        if session_process.pending_prompt_count > 0:
+            # A prompt can outlive the turn it was held for: a stopped worker or
+            # a crash-loop skip leaves the queue behind with nothing to drain
+            # it. Flushing first keeps such a leftover from sitting in front of
+            # this message forever; whatever is still held after the flush gets
+            # this message behind it.
+            await session_process.drain_pending_prompt()
+            if session_process.pending_prompt_count > 0 and session_process.enqueue_prompt(
+                in_message.id, message
+            ):
+                return
+
         await session_process.send_message(message)
-        return True
 
 
 _WS_TOKEN_PROTOCOL = "kimo-token"
@@ -2001,11 +2134,7 @@ async def session_stream(
                     in_message = None
 
                 if isinstance(in_message, JSONRPCPromptMessage):
-                    accepted = await _send_session_prompt(
-                        session_process, websocket, in_message, message
-                    )
-                    if not accepted:
-                        continue
+                    await _send_session_prompt(session_process, in_message, message)
                     if not last_session_id_updated:
                         await asyncio.to_thread(_update_last_session_id, session)
                         last_session_id_updated = True
@@ -2138,6 +2267,9 @@ def _get_work_dirs_sync(user: dict[str, Any] | None = None) -> list[str]:
         # Filter out IM-bridge managed workspaces (per-sender internal dirs).
         if _is_im_bridge_dir(wd.path):
             continue
+        # The computer-use workspace belongs to its own entry, not the picker.
+        if _is_computer_workspace(wd.path):
+            continue
         # Filter out directories the caller may not select.
         if not may_access_work_dir(wd.path, user):
             continue
@@ -2185,7 +2317,15 @@ async def get_startup_dir(request: Request) -> str:
             and may_access_work_dir(last_work_dir, user)
             and Path(last_work_dir).is_dir()
         ):
-            return last_work_dir
+            # A computer-use session makes its reserved workspace the last work
+            # dir. The picker must offer its parent instead: the reserved
+            # directory itself rejects ordinary sessions. Older builds could nest
+            # the workspace inside itself, so walk out of every level; the name
+            # rule is the same one the create guard uses.
+            base = Path(last_work_dir)
+            while _is_computer_workspace(base):
+                base = base.parent
+            return str(base)
         return cast(str, request.app.state.startup_dir)
 
     return await asyncio.to_thread(_startup_dir)
@@ -2204,7 +2344,14 @@ def _discover_agents_sync(work_dir: str | None) -> list[DiscoveredAgent]:
     # discover_user_agent_specs silently skips missing project dirs.
     wd_path = Path(work_dir).expanduser() if work_dir else Path("/nonexistent")
     discovered = discover_user_agent_specs(wd_path)
-    return [DiscoveredAgent(name=d.name, path=str(d.path), source=d.source) for d in discovered]
+    # A discovered spec whose name matches a built-in can never run: create
+    # resolves built-ins first. Offering it in the picker meant choosing an
+    # agent that silently runs as the packaged one.
+    return [
+        DiscoveredAgent(name=d.name, path=str(d.path), source=d.source)
+        for d in discovered
+        if builtin_agent_file(d.name) is None
+    ]
 
 
 @agents_router.get("/discovered", summary="List discovered agent specs")

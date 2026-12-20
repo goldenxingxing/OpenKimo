@@ -1,171 +1,174 @@
 name: macos-code-sign
-description: Sign and notarize macOS PyInstaller binaries
+description: >
+  Import a Developer ID certificate into a temporary keychain, sign, and notarize
+  a macOS artifact. Ported from the archived kimi-cli action of the same name.
+  Driven by `mode` so one file covers the whole lifecycle:
+  import → (build) → sign → notarize → cleanup.
 
 inputs:
-  binary-path:
-    description: Path to the binary to sign
+  mode:
+    description: "import | sign | notarize | cleanup"
     required: true
-  apple-certificate-p12:
-    description: Base64-encoded Apple signing certificate (P12)
-    required: true
-  apple-certificate-password:
+  path:
+    description: Artifact to sign or notarize (.app, .dmg or binary)
+    required: false
+    default: ""
+  staple-path:
+    description: Extra path to staple after notarization (usually the .app inside the .dmg)
+    required: false
+    default: ""
+  certificate-p12:
+    description: Base64-encoded Developer ID Application certificate (P12)
+    required: false
+    default: ""
+  certificate-password:
     description: Password for the signing certificate
-    required: true
-  apple-notarization-key-p8:
-    description: Base64-encoded Apple notarization key (P8)
-    required: true
-  apple-notarization-key-id:
-    description: Apple notarization key ID
-    required: true
-  apple-notarization-issuer-id:
-    description: Apple notarization issuer ID
-    required: true
+    required: false
+    default: ""
+  notarization-key-p8:
+    description: Base64-encoded App Store Connect API key (P8)
+    required: false
+    default: ""
+  notarization-key-id:
+    description: Notarization key ID
+    required: false
+    default: ""
+  notarization-issuer-id:
+    description: Notarization issuer ID
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
     - name: Import signing certificate
+      if: inputs.mode == 'import'
       shell: bash
       env:
-        APPLE_CERTIFICATE_P12: ${{ inputs.apple-certificate-p12 }}
-        APPLE_CERTIFICATE_PASSWORD: ${{ inputs.apple-certificate-password }}
+        APPLE_CERTIFICATE_P12: ${{ inputs.certificate-p12 }}
+        APPLE_CERTIFICATE_PASSWORD: ${{ inputs.certificate-password }}
         KEYCHAIN_PASSWORD: actions
       run: |
         set -euo pipefail
-
-        # Decode certificate
         cert_path="${RUNNER_TEMP}/certificate.p12"
-        echo "$APPLE_CERTIFICATE_P12" | base64 -d > "$cert_path"
-        chmod 600 "$cert_path"
+        echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
 
-        # Create temporary keychain
+        # A throwaway keychain, so the runner's default keychain is untouched and
+        # cleanup can delete everything the job created.
         keychain_path="${RUNNER_TEMP}/signing.keychain-db"
         security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain_path"
         security set-keychain-settings -lut 21600 "$keychain_path"
         security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain_path"
-
-        # Add to keychain search list
-        original_default_keychain=$(security default-keychain 2>/dev/null | tr -d '"' | xargs || true)
-        echo "ORIGINAL_DEFAULT_KEYCHAIN=$original_default_keychain" >> "$GITHUB_ENV"
         security list-keychains -d user -s "$keychain_path" $(security list-keychains -d user | tr -d '"')
         security default-keychain -s "$keychain_path"
 
-        # Import certificate
-        security import "$cert_path" -k "$keychain_path" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-        security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$keychain_path" > /dev/null
+        security import "$cert_path" -k "$keychain_path" -P "$APPLE_CERTIFICATE_PASSWORD" \
+          -T /usr/bin/codesign -T /usr/bin/security
+        # Without this codesign blocks on a GUI prompt that never appears on CI.
+        security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" \
+          "$keychain_path" > /dev/null
 
-        # Find signing identity
-        IDENTITY=$(security find-identity -v -p codesigning "$keychain_path" | grep "Developer ID Application" | head -1 | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p')
-        
+        IDENTITY=$(security find-identity -v -p codesigning "$keychain_path" \
+          | grep "Developer ID Application" | head -1 \
+          | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p')
         if [[ -z "$IDENTITY" ]]; then
-          echo "❌ No Developer ID Application identity found"
+          echo "::error::No 'Developer ID Application' identity in the imported certificate"
           security find-identity -v -p codesigning "$keychain_path"
           exit 1
         fi
 
-        echo "✅ Found signing identity: $IDENTITY"
-        echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-        echo "APPLE_KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
-
+        echo "✅ Signing identity: $IDENTITY"
+        {
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY"
+          echo "CODESIGN_IDENTITY=$IDENTITY"   # packaging/build.py reads this
+          echo "APPLE_KEYCHAIN_PATH=$keychain_path"
+        } >> "$GITHUB_ENV"
         rm -f "$cert_path"
 
-    - name: Sign PyInstaller binary and embedded libraries
+    - name: Sign artifact
+      if: inputs.mode == 'sign'
       shell: bash
       env:
-        BINARY_PATH: ${{ inputs.binary-path }}
+        TARGET: ${{ inputs.path }}
       run: |
         set -euo pipefail
-
-        echo "Signing PyInstaller binary: $BINARY_PATH"
-
-        # PyInstaller onefile binaries embed libraries that get extracted at
-        # runtime. --deep signs the outer bundle only; the embedded libraries
-        # are not individually signed. Verify the result so a partial
-        # signature is caught here instead of at notarization.
+        [ -e "$TARGET" ] || { echo "::error::not found: $TARGET"; exit 1; }
+        # Hardened runtime + secure timestamp: what notarization requires.
         codesign --deep --force --options runtime --timestamp \
           --sign "$APPLE_SIGNING_IDENTITY" \
           --keychain "$APPLE_KEYCHAIN_PATH" \
-          "$BINARY_PATH"
+          "$TARGET"
+        codesign --verify --deep --strict "$TARGET"
+        codesign -dv --verbose=2 "$TARGET"
 
-        codesign --verify --deep --strict --verbose=2 "$BINARY_PATH"
-        echo "✅ Binary signed and verified"
-        codesign -dv --verbose=2 "$BINARY_PATH"
-
-    - name: Notarize binary
+    - name: Notarize artifact
+      if: inputs.mode == 'notarize'
       shell: bash
       env:
-        BINARY_PATH: ${{ inputs.binary-path }}
-        APPLE_NOTARIZATION_KEY_P8: ${{ inputs.apple-notarization-key-p8 }}
-        APPLE_NOTARIZATION_KEY_ID: ${{ inputs.apple-notarization-key-id }}
-        APPLE_NOTARIZATION_ISSUER_ID: ${{ inputs.apple-notarization-issuer-id }}
+        TARGET: ${{ inputs.path }}
+        STAPLE_PATH: ${{ inputs.staple-path }}
+        APPLE_NOTARIZATION_KEY_P8: ${{ inputs.notarization-key-p8 }}
+        APPLE_NOTARIZATION_KEY_ID: ${{ inputs.notarization-key-id }}
+        APPLE_NOTARIZATION_ISSUER_ID: ${{ inputs.notarization-issuer-id }}
       run: |
         set -euo pipefail
-
-        # Save API key
         key_path="${RUNNER_TEMP}/AuthKey.p8"
-        echo "$APPLE_NOTARIZATION_KEY_P8" | base64 -d > "$key_path"
-        chmod 600 "$key_path"
+        echo "$APPLE_NOTARIZATION_KEY_P8" | base64 --decode > "$key_path"
 
-        # Create zip for notarization
-        binary_name=$(basename "$BINARY_PATH")
-        zip_path="${RUNNER_TEMP}/${binary_name}.zip"
-        ditto -c -k --keepParent "$BINARY_PATH" "$zip_path"
+        # notarytool accepts a .zip or .dmg; anything else is zipped first.
+        case "$TARGET" in
+          *.dmg|*.zip) submit_path="$TARGET" ;;
+          *)
+            submit_path="${RUNNER_TEMP}/$(basename "$TARGET").zip"
+            ditto -c -k --keepParent "$TARGET" "$submit_path"
+            ;;
+        esac
 
-        echo "Submitting for notarization..."
-        
-        # Submit and wait
-        result=$(xcrun notarytool submit "$zip_path" \
+        echo "Submitting $(basename "$submit_path") for notarization..."
+        result=$(xcrun notarytool submit "$submit_path" \
           --key "$key_path" \
           --key-id "$APPLE_NOTARIZATION_KEY_ID" \
           --issuer "$APPLE_NOTARIZATION_ISSUER_ID" \
-          --wait \
-          --timeout 10m \
-          --output-format json 2>&1) || true
-
+          --wait --timeout 30m --output-format json 2>&1) || true
         echo "$result"
-        
-        status=$(echo "$result" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || echo "unknown")
-        
-        if [[ "$status" == "Accepted" ]]; then
-          echo "✅ Notarization successful"
-        else
-          echo "⚠️ Notarization status: $status"
-          # Get detailed log
-          submission_id=$(echo "$result" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || echo "")
+
+        status=$(echo "$result" | grep -o '"status":"[^"]*"' | cut -d'"' -f4 || echo unknown)
+        if [[ "$status" != "Accepted" ]]; then
+          submission_id=$(echo "$result" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 || true)
           if [[ -n "$submission_id" ]]; then
-            echo "Fetching notarization log..."
-            xcrun notarytool log "$submission_id" \
-              --key "$key_path" \
+            xcrun notarytool log "$submission_id" --key "$key_path" \
               --key-id "$APPLE_NOTARIZATION_KEY_ID" \
               --issuer "$APPLE_NOTARIZATION_ISSUER_ID" || true
           fi
-          rm -f "$key_path" "$zip_path"
+          echo "::error::Notarization status: $status"
           exit 1
         fi
 
-        # Cleanup
-        rm -f "$key_path" "$zip_path"
+        # Stapling attaches the ticket so Gatekeeper works offline.
+        xcrun stapler staple "$TARGET"
+        if [[ -n "$STAPLE_PATH" ]]; then
+          xcrun stapler staple "$STAPLE_PATH"
+        fi
+        rm -f "$key_path"
 
-    - name: Verify signature
+    - name: Verify notarized artifact
+      if: inputs.mode == 'notarize'
       shell: bash
       env:
-        BINARY_PATH: ${{ inputs.binary-path }}
+        TARGET: ${{ inputs.path }}
+        STAPLE_PATH: ${{ inputs.staple-path }}
       run: |
         set -euo pipefail
-        
-        echo "Verifying signature and notarization..."
-        codesign -dv --verbose=2 "$BINARY_PATH"
-        echo ""
-        echo "Gatekeeper check:"
-        spctl -a -vv "$BINARY_PATH" 2>&1 || true
+        for p in "$TARGET" ${STAPLE_PATH:+"$STAPLE_PATH"}; do
+          echo "==> $p"
+          xcrun stapler validate "$p" || true
+          spctl -a -vv "$p" 2>&1 || echo "::warning::spctl rejected $p"
+        done
 
-    - name: Cleanup keychain
-      if: always()
+    - name: Delete keychain
+      if: always() && inputs.mode == 'cleanup'
       shell: bash
       run: |
-        if [[ -n "${ORIGINAL_DEFAULT_KEYCHAIN:-}" ]]; then
-          security default-keychain -s "$ORIGINAL_DEFAULT_KEYCHAIN" || true
-        fi
         if [[ -n "${APPLE_KEYCHAIN_PATH:-}" && -f "${APPLE_KEYCHAIN_PATH}" ]]; then
           security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
         fi

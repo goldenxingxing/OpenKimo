@@ -51,11 +51,17 @@
     "queuedTitle": "消息已排队",
     "queuedDesc": "将在当前回复完成后发送。",
     "sessionSwitchedTitle": "已切换会话",
-    "sessionSwitchedDesc": "消息已排入原会话的队列。"
+    "sessionSwitchedDesc": "消息已排入原会话的队列。",
+    "afterTurnTitle": "消息已发送",
+    "afterTurnDesc": "当前回复仍在进行，这条消息会在它结束后立即处理。"
   },
   "fork": {
     "successTitle": "会话已成功复刻",
     "errorTitle": "复刻失败",
     "fallbackError": "复刻会话失败"
+  },
+  "computerUse": {
+    "busyTitle": "电脑操作会话正在运行",
+    "busyDesc": "等当前回复结束后再新建运行。"
   }
 }

@@ -130,7 +130,9 @@
     "hideFiles": "隐藏工作区文件",
     "searchMessages": "搜索消息",
     "foldAll": "折叠所有块",
-    "unfoldAll": "展开所有块"
+    "unfoldAll": "展开所有块",
+    "newOperation": "新操作",
+    "newOperationHint": "结束当前操作，开一个新的空白会话"
   },
   "conversation": {
     "startingEnv": "正在启动环境…",

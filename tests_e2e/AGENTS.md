@@ -32,7 +32,7 @@
   capabilities enabled.
 - W-10 Thinking toggle: `--thinking` emits `ContentPart(type=think)`, `--no-thinking` does not
   (real LLM).
-- W-11 Concurrent prompt: second `prompt` returns `-32000` (turn already in progress).
+- W-11 Concurrent prompt: second `prompt` returns `-32005` (turn busy, run it after this one); the caller holds the prompt rather than failing it.
 - W-12 Cancel turn: `cancel` returns `{}`, original `prompt` becomes `status=cancelled`
   (may emit `StepInterrupted`, real LLM).
 

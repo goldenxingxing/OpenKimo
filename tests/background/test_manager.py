@@ -1411,6 +1411,14 @@ def test_can_replace_parked_turn_matrix(runtime, tmp_path):
         # Active background task + no pending foreground tool call -> interruptible.
         assert manager.can_replace_parked_turn is True
 
+        # A compaction in flight is foreground work, not a parked turn: a prompt
+        # must not cancel the summary. (A compaction holds no tool call, so the
+        # idle-with-active-tasks heuristic alone would wrongly allow it.)
+        manager.begin_compaction()
+        assert manager.can_replace_parked_turn is False
+        manager.end_compaction()
+        assert manager.can_replace_parked_turn is True
+
         # Foreground tool call in flight -> protected.
         manager.begin_tool_call()
         assert manager.has_pending_tool_calls is True

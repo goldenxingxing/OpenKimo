@@ -81,6 +81,7 @@ type UseSessionsReturn = {
     thinking?: boolean,
     agentName?: string | null,
     model?: string | null,
+    yolo?: boolean,
   ) => Promise<Session>;
   /** Update a session's per-session model override */
   updateSessionModel: (sessionId: string, model: string) => Promise<boolean>;
@@ -802,6 +803,7 @@ export function useSessions(): UseSessionsReturn {
       thinking?: boolean,
       agentName?: string | null,
       model?: string | null,
+      yolo?: boolean,
     ): Promise<Session> => {
       beginLoading();
       setError(null);
@@ -814,6 +816,7 @@ export function useSessions(): UseSessionsReturn {
           thinking?: boolean;
           agent_name?: string;
           model?: string;
+          yolo?: boolean;
         } = {};
         if (workDir) {
           body.work_dir = workDir;
@@ -829,6 +832,9 @@ export function useSessions(): UseSessionsReturn {
         }
         if (model) {
           body.model = model;
+        }
+        if (yolo !== undefined) {
+          body.yolo = yolo;
         }
         const hasBody = Object.keys(body).length > 0;
         const response = await fetch(`${basePath}/api/sessions/`, {

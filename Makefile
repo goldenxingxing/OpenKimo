@@ -1,5 +1,21 @@
 .DEFAULT_GOAL := prepare
 
+# Signing identity for the standalone binaries: the same stable identity the .app
+# is signed with, so macOS TCC grants keyed to it survive rebuilds. CI exports
+# APPLE_SIGNING_IDENTITY (Developer ID) and that wins; with no identity installed
+# the value stays empty and PyInstaller signs ad-hoc.
+#
+# Resolved inside the recipes, once per target: as a make variable it would run
+# `security find-identity` either on every `make` (immediate) or on every
+# expansion (recursive).
+RESOLVE_IDENT = IDENT="$${APPLE_SIGNING_IDENTITY:-$$(security find-identity -v -p codesigning 2>/dev/null | grep -qF '"OpenKimo Local Signing"' && echo 'OpenKimo Local Signing')}";
+
+# Loud, because the failure is otherwise silent: an empty IDENT makes PyInstaller
+# sign ad-hoc, whose designated requirement is a per-build cdhash — System
+# Settings keeps showing the TCC grants as enabled while the app stops matching
+# them. On Linux/Windows there is nothing to sign, so stay quiet there.
+WARN_NO_IDENT = if [ -z "$$IDENT" ] && [ "$$(uname -s)" = Darwin ]; then echo "!! No code-signing identity resolved: signing ad-hoc, so macOS TCC grants will not survive the next rebuild (run packaging/make_local_signing_identity.sh)."; fi;
+
 .PHONY: help
 help: ## Show available make targets.
 	@echo "Available make targets:"
@@ -137,6 +153,21 @@ test-pykaos: ## Run pykaos tests.
 	@echo "==> Running pykaos tests"
 	@uv run --project packages/kaos --directory packages/kaos pytest tests -vv
 
+.PHONY: app verify-app
+app: ## Build the macOS .app + .dmg (signed with [build] sign_identity).
+	@echo "==> Building the macOS app bundle"
+	@# `uv run python`, not the host `python3`: the build imports `tomllib`
+	@# (python 3.11+), while a stock macOS `python3` is 3.9. venvstacks itself is
+	@# reached through `uvx`, so it need not be installed in this environment.
+	@cd packaging && uv run python build.py
+
+verify-app: ## Check the installed .app signature (TCC grants depend on it).
+	@packaging/sign_app.sh --verify-only /Applications/OpenKimo.app
+
+.PHONY: bench-cua
+bench-cua: ## Benchmark the computer-use layer (frames saved, per-call overhead).
+	@uv run python scripts/bench_cua.py
+
 .PHONY: build build-kimo-cli build-kosong build-pykaos build-web build-vis build-bin build-bin-onedir
 build: build-web build-vis build-kimo-cli build-kosong build-pykaos ## Build Python packages and UIs for release.
 
@@ -166,18 +197,22 @@ build-bin: build-web build-vis ## Build the standalone executable with PyInstall
 	@echo "==> Injecting build SHA"
 	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py
 	@echo "==> Building PyInstaller binary (one-file)"
-	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run pyinstaller kimo.spec
-	@mkdir -p dist/onefile
-	@if [ -f dist/kimo.exe ]; then mv dist/kimo.exe dist/onefile/; elif [ -f dist/kimo ]; then mv dist/kimo dist/onefile/; fi
+	@$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
+		APPLE_SIGNING_IDENTITY="$$IDENT" uv run pyinstaller kimo.spec && \
+		mkdir -p dist/onefile && \
+		{ if [ -f dist/kimo.exe ]; then mv dist/kimo.exe dist/onefile/; elif [ -f dist/kimo ]; then mv dist/kimo dist/onefile/; fi; } && \
+		{ [ -z "$$IDENT" ] || packaging/sign_app.sh --verify-only "dist/onefile/kimo"; }
 
 build-bin-onedir: build-web build-vis ## Build the standalone executable with PyInstaller (one-dir mode).
 	@echo "==> Injecting build SHA"
 	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py
 	@echo "==> Building PyInstaller binary (one-dir)"
 	@rm -rf dist/onedir dist/kimo
-	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) PYINSTALLER_ONEDIR=1 uv run pyinstaller kimo.spec
-	@if [ -f dist/kimo/kimo-exe.exe ]; then mv dist/kimo/kimo-exe.exe dist/kimo/kimo.exe; elif [ -f dist/kimo/kimo-exe ]; then mv dist/kimo/kimo-exe dist/kimo/kimo; fi
-	@mkdir -p dist/onedir && mv dist/kimo dist/onedir/
+	@$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
+		APPLE_SIGNING_IDENTITY="$$IDENT" PYINSTALLER_ONEDIR=1 uv run pyinstaller kimo.spec && \
+		{ if [ -f dist/kimo/kimo-exe.exe ]; then mv dist/kimo/kimo-exe.exe dist/kimo/kimo.exe; elif [ -f dist/kimo/kimo-exe ]; then mv dist/kimo/kimo-exe dist/kimo/kimo; fi; } && \
+		mkdir -p dist/onedir && mv dist/kimo dist/onedir/ && \
+		{ [ -z "$$IDENT" ] || packaging/sign_app.sh --verify-only "dist/onedir/kimo/kimo"; }
 
 .PHONY: ai-test
 ai-test: ## Run the test suite with Kimo Code CLI.

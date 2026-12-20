@@ -233,6 +233,7 @@ interface PromptResult {
 | `-32001` | LLM not configured |
 | `-32002` | Specified LLM not supported |
 | `-32003` | LLM service error |
+| `-32005` | The turn is busy; run this prompt after it finishes |
 
 ### `replay`
 

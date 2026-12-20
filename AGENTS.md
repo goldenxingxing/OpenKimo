@@ -103,6 +103,8 @@ shell UI, ACP server mode for IDE integrations, and MCP tool loading.
 
 - Python >=3.12 (ty config uses 3.14); line length 100.
 - Ruff handles lint + format (rules: E, F, UP, B, SIM, I); pyright + ty for type checks.
+- Web: `npm run typecheck` (= `tsc -b`) — a bare `tsc --noEmit` does not check the project
+  references and reports a false pass; then `npx vitest run` and `npx biome check src`.
 - Tests use pytest + pytest-asyncio; files are `tests/test_*.py`.
 - CLI entry points: `kimo` / `kimo-cli` -> `src/kimo_cli/__main__.py` (routes to `src/kimo_cli/cli/__init__.py`).
 - User config: `~/.kimo/config.toml`; logs, sessions, and MCP config live in `~/.kimo/`.
@@ -131,6 +133,50 @@ Examples: `0.68.0` → `0.69.0` → `0.70.0`; never `0.68.1`.
 
 This rule applies to all packages in the repo (root, `packages/*`) as well as release
 and skill workflows.
+
+## Packaging the macOS app
+
+`packaging/build.py` produces `dist/<App>.app` + `.dmg` (`make app`). Builds are
+code-signed with `[build] sign_identity` from `packaging/brand.toml`, which defaults to
+the local identity `OpenKimo Local Signing`.
+
+**Keep that identity stable.** An ad-hoc signature (`--sign-identity -`) has no Team ID,
+so its designated requirement is a per-build cdhash. macOS TCC stores that requirement
+with every grant, so the next build stops matching it — Screen Recording, Accessibility
+and Full Disk Access stop working while System Settings still shows them as enabled.
+
+- First build on a machine: `packaging/make_local_signing_identity.sh` (idempotent).
+- The build fails early when the identity is missing, and again after signing when the
+  seal or the identity is wrong (`require_signing_identity` / `verify_signed`).
+- Changing an installed bundle in place (copying files in) breaks its seal: re-sign with
+  `packaging/sign_app.sh [<app>]`, and check an installed app with `make verify-app`.
+  The same script takes a plain binary (`--verify-only dist/onefile/kimo`).
+- Standalone binaries (`make build-bin`, `make build-bin-onedir`) are signed with the same
+  identity, so a TCC grant made to the CLI survives rebuilds too. `$APPLE_SIGNING_IDENTITY`
+  (set by CI) wins over the local identity; with neither, PyInstaller signs ad-hoc.
+
+### Release builds (GitHub Actions)
+
+`release.yml` imports a Developer ID certificate when the secrets below exist, then
+`build.py` signs with the exported `$CODESIGN_IDENTITY` and the DMG is notarized +
+stapled. Without them the build prints `::warning::` and signs ad-hoc, so a release can
+never *silently* ship a signature that breaks TCC grants.
+
+Secrets: `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_NOTARIZATION_KEY_P8`, `APPLE_NOTARIZATION_KEY_ID`, `APPLE_NOTARIZATION_ISSUER_ID`.
+
+The helper is `.github/actions/macos-code-sign` (modes: `import`, `sign`, `notarize`,
+`cleanup`), ported from the archived `kimi-cli` repo. `release-kimo-cli.yml` already
+signs + notarizes the CLI binaries with the same kind of certificate.
+
+### Windows
+
+There is no TCC equivalent: Win32 apps have no per-binary permission database, so a
+rebuild cannot silently lose Screen Recording / Accessibility access. The analogous
+exposure is *trust*: unsigned EXEs and installers trigger SmartScreen "unknown publisher"
+and never accumulate reputation, and AppLocker/WDAC publisher rules cannot be used.
+`packaging/build_windows.py` currently does no Authenticode signing — it needs a
+Windows code-signing certificate before that gap can be closed.
 
 ## Release workflow
 

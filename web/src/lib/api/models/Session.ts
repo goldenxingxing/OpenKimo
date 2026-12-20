@@ -80,6 +80,12 @@ export interface Session {
      * @memberof Session
      */
     model?: string | null;
+    /**
+     * Agent spec the session was created with; null = built-in default agent
+     * @type {string}
+     * @memberof Session
+     */
+    agentName?: string | null;
 }
 
 /**
@@ -111,6 +117,7 @@ export function SessionFromJSONTyped(json: any, ignoreDiscriminator: boolean): S
         'sessionDir': json['session_dir'] == null ? undefined : json['session_dir'],
         'archived': json['archived'] == null ? undefined : json['archived'],
         'model': json['model'] == null ? undefined : json['model'],
+        'agentName': json['agent_name'] == null ? undefined : json['agent_name'],
     };
 }
 
@@ -134,6 +141,7 @@ export function SessionToJSONTyped(value?: Session | null, ignoreDiscriminator: 
         'session_dir': value['sessionDir'],
         'archived': value['archived'],
         'model': value['model'],
+        'agent_name': value['agentName'],
     };
 }
 

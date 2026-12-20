@@ -454,6 +454,10 @@ type PendingSettingRpc = {
  */
 /** `INVALID_STATE` from the server: a prompt sent while a turn is running. */
 const SESSION_BUSY_ERROR_CODE = -32000;
+/** `PROMPT_NOT_NOW`: the turn cannot be interrupted and the server's hold queue
+ *  is full, so the message is still the user's to send again. The server holds
+ *  such refusals itself; this only surfaces when its queue overflows. */
+const PROMPT_NOT_NOW_ERROR_CODE = -32005;
 
 /**
  * True only for a frame whose parsed JSON-RPC method is "ping". The server
@@ -3149,7 +3153,10 @@ export function useSessionStream(
           typeof message.id === "string" ? sentPromptsRef.current.get(message.id) : undefined;
         if (sentPrompt !== undefined && (message.error || message.result)) {
           sentPromptsRef.current.delete(message.id as string);
-          if (message.error?.code === SESSION_BUSY_ERROR_CODE) {
+          if (
+            message.error?.code === SESSION_BUSY_ERROR_CODE ||
+            message.error?.code === PROMPT_NOT_NOW_ERROR_CODE
+          ) {
             // Refused, not failed: the session is still on an earlier turn,
             // as its own status will say. Seen when a dropped socket read as
             // the turn ending and the queue sent its next message — which was

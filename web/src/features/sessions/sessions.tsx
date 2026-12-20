@@ -16,6 +16,7 @@ import {
 import { createPortal } from "react-dom";
 import {
   Plus,
+  RotateCcw,
   Trash2,
   Search,
   X,
@@ -33,6 +34,7 @@ import {
   PanelLeftClose,
   BookmarkPlus,
   MessagesSquare,
+  MonitorPlay,
 } from "lucide-react";
 import { Virtuoso } from "react-virtuoso";
 import { useTranslation } from "react-i18next";
@@ -97,6 +99,8 @@ type SessionSummary = {
   backgroundTasks?: number;
   /** Interrupted background tasks the user has not been notified of yet. */
   backgroundInterrupted?: number;
+  /** Agent spec the session runs; "computer" is the desktop-use session. */
+  agentName?: string | null;
   /** Turn in flight: the backend rejects edits until it finishes. */
   isBusy?: boolean;
 };
@@ -496,7 +500,10 @@ type SessionsSidebarProps = {
   archivedSessions?: SessionSummary[];
   selectedSessionId: string;
   onSelectSession: (id: string) => void;
-  onDeleteSession: (id: string) => void | Promise<void>;
+  // `unknown` return: callers only await it. This keeps a handler that reports
+  // success ("did the delete land") assignable — `Promise<boolean>` is not a
+  // `Promise<void>`, and `void | Promise<...>` is a confusing-void union.
+  onDeleteSession: (id: string) => unknown;
   onRenameSession?: (id: string, newTitle: string) => Promise<boolean>;
   onArchiveSession?: (id: string) => Promise<boolean>;
   onUnarchiveSession?: (id: string) => Promise<boolean>;
@@ -518,6 +525,11 @@ type SessionsSidebarProps = {
   onOpenCreateDialog: () => void;
   onCreateSessionInDir?: (workDir: string) => void;
   onOpenImBridge?: () => void;
+  onOpenComputerUse?: () => void;
+  /** The computer-use session, shown under its own entry instead of the list. */
+  computerSession?: SessionSummary | null;
+  /** Start a fresh computer-use session (deletes the current one). */
+  onNewComputerOperation?: () => void;
   onClose?: () => void;
   streamStatus?: "ready" | "streaming" | "submitted" | "error";
 };
@@ -588,6 +600,9 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
   onOpenCreateDialog,
   onCreateSessionInDir,
   onOpenImBridge,
+  onOpenComputerUse,
+  computerSession,
+  onNewComputerOperation,
   onClose,
 }: SessionsSidebarProps): ReactElement {
   const { t } = useTranslation(["sessions", "toasts"]);
@@ -1609,6 +1624,49 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
               />
             )}
             </div>
+
+            {/* Computer use entry — the only place the desktop tools exist */}
+            {onOpenComputerUse && (
+              <div className="group mx-2 mb-2 shrink-0 rounded-lg border border-border bg-muted/30">
+                <div className="flex items-center gap-0.5 pr-1">
+                  <button
+                    type="button"
+                    className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-2 text-xs hover:bg-muted/50 ${
+                      computerSession?.id === selectedSessionId
+                        ? "text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    onClick={onOpenComputerUse}
+                    aria-current={
+                      computerSession?.id === selectedSessionId ? "page" : undefined
+                    }
+                  >
+                    <MonitorPlay className="size-3.5 shrink-0" />
+                    <span className="truncate text-left font-medium">
+                      {t("computerUse.entry")}
+                    </span>
+                  </button>
+                  {onNewComputerOperation && computerSession ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={t("computerUse.newOperation")}
+                          disabled={computerSession.isBusy === true}
+                          className="shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity hover:bg-muted/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent lg:opacity-0 lg:group-hover:opacity-100 lg:focus-visible:opacity-100"
+                          onClick={onNewComputerOperation}
+                        >
+                          <RotateCcw className="size-3.5" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="right">
+                        {t("computerUse.newOperation")}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : null}
+                </div>
+              </div>
+            )}
 
             {/* IM Bridge entry */}
             {onOpenImBridge && (

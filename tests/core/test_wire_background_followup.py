@@ -388,3 +388,74 @@ async def test_waiting_on_background_with_active_task_and_no_pending_tool(
     finally:
         runtime.background_tasks.kill_all_active(reason="test cleanup")
         runtime.background_tasks.reconcile()
+
+
+@pytest.mark.asyncio
+async def test_loop_keeps_polling_while_a_follow_up_turn_is_running(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """The poll loop must not await the follow-up turn it starts.
+
+    While a follow-up turn runs (it parks on `TaskOutput(block=true)` just
+    like any other turn), the `waiting_on_background` transition still has to
+    be published — otherwise the client never learns the turn is parked and
+    queues the user's messages instead of replacing the parked turn. The loop
+    used to block inside `await self._run_followup_turn()` for the whole turn
+    (2026-12-16 regression: session 1ec41a13, 21:19-22:06 follow-up turn).
+    """
+    from kimo_cli.wire.jsonrpc import JSONRPCEventMessage
+    from kimo_cli.wire.types import StatusUpdate
+
+    server = WireServer(_make_soul(runtime, tmp_path))
+    server._followup_armed = True
+    runtime.config.background.wait_poll_interval_ms = 20
+    runtime.config.background.auto_followup_coalesce_ms = 0
+    runtime.notifications.has_pending_for_sink = lambda sink: True  # type: ignore[method-assign]
+
+    turns: list[str] = []
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def slow_turn() -> None:
+        turns.append("turn")
+        turn_started.set()
+        await release_turn.wait()
+
+    server._run_followup_turn = slow_turn  # type: ignore[method-assign]
+
+    sent: list[object] = []
+
+    async def capture(msg: object) -> None:
+        sent.append(msg)
+
+    server._send_msg = capture  # type: ignore[method-assign]
+
+    waiting_state = {"value": False}
+    server._waiting_on_background = lambda: waiting_state["value"]  # type: ignore[method-assign]
+
+    task = asyncio.create_task(server._background_followup_loop())
+    await asyncio.wait_for(turn_started.wait(), timeout=2)
+
+    # The follow-up turn is in flight and has not returned: the loop must
+    # still be polling and publishing the parked-state transitions.
+    waiting_state["value"] = True
+    await asyncio.sleep(0.4)
+    waiting_state["value"] = False
+    await asyncio.sleep(0.4)
+
+    # And it must not have started a second follow-up turn on top of it.
+    assert turns == ["turn"]
+
+    release_turn.set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    waiting_values = [
+        msg.params.waiting_on_background
+        for msg in sent
+        if isinstance(msg, JSONRPCEventMessage)
+        and isinstance(msg.params, StatusUpdate)
+        and msg.params.waiting_on_background is not None
+    ]
+    assert waiting_values == [True, False], waiting_values

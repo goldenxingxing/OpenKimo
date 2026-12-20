@@ -7,6 +7,31 @@ from pathlib import Path
 from inline_snapshot import snapshot
 
 
+def _cua_driver_installed() -> bool:
+    """Whether the optional computer-use runtime wheel is installed.
+
+    ``cua-driver`` is collected into the frozen build only when present; a
+    checkout without it still builds a working app (the computer-use tools skip
+    themselves at runtime), so the expectations follow the environment the same
+    way the bundled binaries below do.
+    """
+    try:
+        import cua_driver  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+_CUA_DRIVER_MODULES = [
+    "cua_driver",
+    "cua_driver.__main__",
+    "cua_driver._daemon",
+    "cua_driver._native",
+    "cua_driver._native_contract",
+    "cua_driver.wrapper",
+]
+
+
 def test_pyinstaller_datas():
     from kimo_cli.utils.pyinstaller import datas
 
@@ -118,6 +143,11 @@ def test_pyinstaller_datas():
             "src/kimo_cli/tools/file/write.md",
             "kimo_cli/tools/file",
         ),
+        ("src/kimo_cli/agents/computer/agent.yaml", "kimo_cli/agents/computer"),
+        ("src/kimo_cli/tools/computer/act.md", "kimo_cli/tools/computer"),
+        ("src/kimo_cli/tools/computer/app.md", "kimo_cli/tools/computer"),
+        ("src/kimo_cli/tools/computer/browser.md", "kimo_cli/tools/computer"),
+        ("src/kimo_cli/tools/computer/observe.md", "kimo_cli/tools/computer"),
         ("src/kimo_cli/tools/memory/description.md", "kimo_cli/tools/memory"),
         ("src/kimo_cli/tools/plan/description.md", "kimo_cli/tools/plan"),
         ("src/kimo_cli/tools/plan/enter_description.md", "kimo_cli/tools/plan"),
@@ -147,13 +177,21 @@ def test_pyinstaller_datas():
         if (project_root / "src/kimo_cli/deps/bin" / binary).exists():
             expected_datas.append((f"src/kimo_cli/deps/bin/{binary}", "kimo_cli/deps/bin"))
 
+    if _cua_driver_installed():
+        expected_datas.extend(
+            [
+                (f"{site_packages}/cua_driver/libcua_driver_sdk.dylib", "cua_driver"),
+                (f"{site_packages}/cua_driver/bin/cua-driver", "cua_driver/bin"),
+            ]
+        )
+
     assert sorted(datas) == sorted(expected_datas)
 
 
 def test_pyinstaller_hiddenimports():
     from kimo_cli.utils.pyinstaller import hiddenimports
 
-    assert sorted(hiddenimports) == snapshot(
+    expected = snapshot(
         [
             "kimo_cli._build_info",
             "kimo_cli.cli.export",
@@ -167,6 +205,12 @@ def test_pyinstaller_hiddenimports():
             "kimo_cli.tools.agent",
             "kimo_cli.tools.ask_user",
             "kimo_cli.tools.background",
+            "kimo_cli.tools.computer",
+            "kimo_cli.tools.computer.act",
+            "kimo_cli.tools.computer.app",
+            "kimo_cli.tools.computer.browser",
+            "kimo_cli.tools.computer.observe",
+            "kimo_cli.tools.computer.shared",
             "kimo_cli.tools.context_retrieve",
             "kimo_cli.tools.display",
             "kimo_cli.tools.dmail",
@@ -196,6 +240,9 @@ def test_pyinstaller_hiddenimports():
             "setproctitle",
         ]
     )
+    # Same environment dependency as the data files: the runtime is optional.
+    cua_modules = _CUA_DRIVER_MODULES if _cua_driver_installed() else []
+    assert sorted(hiddenimports) == sorted([*expected, *cua_modules])
 
 
 def test_pyinstaller_hiddenimports_include_lazy_cli_subcommands():

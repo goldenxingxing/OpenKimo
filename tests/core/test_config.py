@@ -81,6 +81,13 @@ def test_default_config_dump():
             },
             "mcp": {"client": {"tool_call_timeout_ms": 60000}},
             "hooks": [],
+            "computer": {
+                "enabled": True,
+                "require_approval": False,
+                "max_image_dimension": 768,
+                "delivery_mode": "background",
+                "browser_enabled": True,
+            },
             "merge_all_available_skills": True,
             "skill_brands": ["kimo"],
             "extra_skill_dirs": [],

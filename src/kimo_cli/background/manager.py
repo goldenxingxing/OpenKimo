@@ -110,6 +110,11 @@ class BackgroundTaskManager:
         # While > 0 the turn is doing substantive foreground work; when 0 with
         # active background tasks, the turn is treated as parked.
         self._pending_tool_calls = 0
+        # Compaction LLM calls currently in flight. A compaction holds no tool
+        # call, so without this counter a prompt arriving mid-compaction looked
+        # like a prompt to a parked turn and replaced it — aborting the summary
+        # and leaving the client with "Compaction was interrupted".
+        self._compactions_in_flight = 0
 
     @property
     def completion_event(self) -> asyncio.Event:
@@ -560,6 +565,18 @@ class BackgroundTaskManager:
     def has_pending_tool_calls(self) -> bool:
         return self._pending_tool_calls > 0
 
+    def begin_compaction(self) -> None:
+        """Mark a compaction LLM call as in flight.
+
+        Compaction is real foreground work even though it holds no tool call.
+        The parked-turn heuristic (no tool call + active background tasks) would
+        otherwise let a user prompt cancel the turn mid-summary.
+        """
+        self._compactions_in_flight += 1
+
+    def end_compaction(self) -> None:
+        self._compactions_in_flight = max(0, self._compactions_in_flight - 1)
+
     @property
     def can_replace_parked_turn(self) -> bool:
         """Whether a user prompt may interrupt the current turn without losing
@@ -569,11 +586,13 @@ class BackgroundTaskManager:
         or when background tasks are running while the agent has no pending
         foreground tool call (e.g. it is generating between steps). A turn
         actively executing a foreground tool (such as a foreground Shell
-        command) is still protected.
+        command) or an in-flight compaction is still protected.
         """
         if self.has_blocking_wait:
             return True
         if self._pending_tool_calls > 0:
+            return False
+        if self._compactions_in_flight > 0:
             return False
         return self._owner_role == "root" and self.has_active_tasks()
 

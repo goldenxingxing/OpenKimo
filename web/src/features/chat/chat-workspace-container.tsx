@@ -60,6 +60,7 @@ type ChatWorkspaceContainerProps = {
   onOpenSidebar?: () => void;
   generateTitle?: (sessionId: string) => Promise<string | null>;
   onRenameSession?: (sessionId: string, newTitle: string) => Promise<boolean>;
+  onNewComputerOperation?: () => void;
   onForkSession?: (sessionId: string, turnIndex: number) => Promise<void>;
   onSelectSessionModel?: (sessionId: string, model: string) => Promise<boolean>;
   /** Staged draft model shown when no session exists yet */
@@ -82,6 +83,7 @@ export function ChatWorkspaceContainer({
   onOpenSidebar,
   generateTitle,
   onRenameSession,
+  onNewComputerOperation,
   onForkSession,
   onSelectSessionModel,
   draftModel,
@@ -231,8 +233,11 @@ export function ChatWorkspaceContainer({
         store.requeueFront(text);
       }
       queueArmedRef.current = true;
+      toast.info(t("queue.queuedTitle"), {
+        description: t("queue.queuedDesc"),
+      });
     },
-    [sessionId],
+    [sessionId, t],
   );
 
   const sessionStream = useSessionStream({
@@ -271,7 +276,6 @@ export function ChatWorkspaceContainer({
   } = sessionStream;
 
   const clearNewFiles = useToolEventsStore((state) => state.clearNewFiles);
-  const enqueue = useQueueStore((s) => s.enqueue);
   const queueLength = useQueueStore((s) => s.queue.length);
   const dequeue = useQueueStore((s) => s.dequeue);
   const setActiveQueueSession = useQueueStore((s) => s.setActiveSession);
@@ -460,27 +464,27 @@ export function ChatWorkspaceContainer({
       }
 
       if (
+        message.files.length > 0 &&
         (status === "streaming" || status === "submitted") &&
         !waitingOnBackground
       ) {
-        // Queue text-only messages when AI is processing. Not when the turn
-        // is only parked on background task(s): the server replaces that
-        // wait with the new prompt, so this goes straight through.
-        if (message.files.length > 0) {
-          toast.info(t("queue.stillProcessingTitle"), {
-            description: t("queue.stillProcessingDesc"),
-          });
-          return;
-        }
-        const messageText = message.text.trim();
-        if (messageText) {
-          enqueue(messageText);
-          toast.info(t("queue.queuedTitle"), {
-            description: t("queue.queuedDesc"),
-          });
-        }
+        // Attachments are uploaded before the prompt and cannot be held on the
+        // session process: wait for the running turn to finish. Text-only
+        // messages are sent straight through — the server holds them and runs
+        // them when the turn ends, or replaces a parked (waiting on background
+        // tasks) turn right away. Queueing them here only worked while this
+        // session stayed mounted, so switching away stranded them.
+        toast.info(t("queue.stillProcessingTitle"), {
+          description: t("queue.stillProcessingDesc"),
+        });
         return;
       }
+
+      // Text messages go straight through; the server holds them and runs them
+      // when the current turn ends, and nothing appears in the transcript until
+      // then. Say so once the send has actually gone out.
+      const heldForNextTurn =
+        (status === "streaming" || status === "submitted") && !waitingOnBackground;
 
       // Note: This check is defensive - the submit button is disabled when no session exists
       if (!selectedSessionId) {
@@ -518,6 +522,11 @@ export function ChatWorkspaceContainer({
         }
 
         await sendMessage(messageText);
+        if (heldForNextTurn) {
+          toast.info(t("queue.afterTurnTitle"), {
+            description: t("queue.afterTurnDesc"),
+          });
+        }
       } catch (error) {
         const submitError =
           error instanceof Error ? error : new Error(String(error));
@@ -527,7 +536,7 @@ export function ChatWorkspaceContainer({
         }));
       }
     },
-    [status, waitingOnBackground, isUploadingFiles, selectedSessionId, uploadFilesToSession, sendMessage, enqueue, t, clearSessionError],
+    [status, waitingOnBackground, isUploadingFiles, selectedSessionId, uploadFilesToSession, sendMessage, t, clearSessionError],
   );
 
   const handlePlanModeChange = useCallback((enabled: boolean) => {
@@ -610,6 +619,7 @@ export function ChatWorkspaceContainer({
       onGetSessionFile={onGetSessionFile}
       onOpenSidebar={onOpenSidebar}
       onRenameSession={onRenameSession}
+      onNewComputerOperation={onNewComputerOperation}
       slashCommands={slashCommands}
       planMode={planMode}
       onPlanModeChange={handlePlanModeChange}

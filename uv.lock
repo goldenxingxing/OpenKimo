@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -719,6 +719,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e3/73/6503028a2105194d139a463e6b9c5586ace65ba6fb8120852e444a1a1c15/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_aarch64.whl", hash = "sha256:113c0b44fd338759c34f3abeb13e702f1eafba3208ab17657a837871ce6be955", size = 4841127, upload-time = "2026-12-04T04:10:33.062Z" },
     { url = "https://files.pythonhosted.org/packages/76/4c/828e5e5b73593ed694896aaaa5ee532883529090932f6e1704169b56da0b/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_x86_64.whl", hash = "sha256:1f4ade0139eedcecb3777744c75b200b1886ca5d039f817030f5b6f49fdc40b8", size = 4878349, upload-time = "2026-12-04T04:10:34.726Z" },
     { url = "https://files.pythonhosted.org/packages/e5/b7/c528a77e13748c9cca7c23a270e5bd7400ef3697cf0951b768ffab254d3a/cryptography-51.0.1-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:8d0835ab911560fe3f05a7788962702100bdc7a0673448f9079fe1daf5218a80", size = 3930455, upload-time = "2026-12-04T04:10:36.457Z" },
+]
+
+[[package]]
+name = "cua-driver"
+version = "0.73.7"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/50/43/86255b11a129fb8c401645d2772066cca18b9451d763109a8f21f0383c44/cua_driver-0.73.7-py3-none-macosx_13_0_universal2.whl", hash = "sha256:3b3cc02c2dff3198d7aa54d34f4d9c8228e1aee978a686d9c8bb4e1d751fad1a", size = 42838461, upload-time = "2026-12-14T15:11:52.99Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/b3/156792077a378f5cd4292f026ffb60f58c3333c36888aedcf7ff5cdac309/cua_driver-0.73.7-py3-none-manylinux_2_31_aarch64.whl", hash = "sha256:0065428555a55fe28e03319adeb385c873908a9e606ec6eb74db455839885a15", size = 27638173, upload-time = "2026-12-14T15:12:01.235Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/c5/5279b2b1438ad26bf6505b2d36d81fb39afcab0732c8f441ffc3f94f6678/cua_driver-0.73.7-py3-none-manylinux_2_31_x86_64.whl", hash = "sha256:a76f21267072f2d67aef1431c6b39e6bb3460f67175887ad5e948b749d4c68e9", size = 29637761, upload-time = "2026-12-14T15:11:57.606Z" },
+    { url = "https://files.pythonhosted.org/packages/83/12/0f00fdd5c060241224336af8ef4f3903c3fe1a5f4c8964ed8864eaa6d376/cua_driver-0.73.7-py3-none-win_amd64.whl", hash = "sha256:7b988ced39e488ff86b677b7cca123249a380db5dd438925f4565dad686ed574", size = 30931877, upload-time = "2026-12-14T15:12:04.844Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/28/27a3e718bbebf392058ceb49ea31fe8a021ce57ffd9db5477a22a344da0b/cua_driver-0.73.7-py3-none-win_arm64.whl", hash = "sha256:87189ca7074e423c77381d9c16cc85febda9b90bb39ea91b81e9574aa2e77606", size = 28600024, upload-time = "2026-12-14T15:12:08.422Z" },
 ]
 
 [[package]]
@@ -1513,7 +1525,7 @@ wheels = [
 
 [[package]]
 name = "kimo-cli"
-version = "0.5.10"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1521,6 +1533,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "batrachian-toad", marker = "python_full_version >= '3.14'" },
     { name = "carryover" },
+    { name = "cua-driver" },
     { name = "dingtalk-stream" },
     { name = "fastapi" },
     { name = "fastmcp" },
@@ -1572,6 +1585,7 @@ requires-dist = [
     { name = "aiohttp", specifier = "==3.13.3" },
     { name = "batrachian-toad", marker = "python_full_version >= '3.14'", specifier = "==0.5.23" },
     { name = "carryover", editable = "packages/carryover" },
+    { name = "cua-driver", specifier = "==0.73.7" },
     { name = "dingtalk-stream", specifier = ">=0.24.3,<0.25" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "fastmcp", specifier = "==3.2.4" },

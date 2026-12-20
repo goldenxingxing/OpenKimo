@@ -118,5 +118,13 @@
     "list": "列表视图",
     "grouped": "分组视图",
     "groupedTitle": "按文件夹分组"
+  },
+  "computerUse": {
+    "entry": "电脑操作",
+    "newOperation": "新操作",
+    "newTitle": "开始新操作？",
+    "newDescription": "当前电脑操作会话会被删除，无法恢复。",
+    "newConfirm": "删除并开始",
+    "cancel": "取消"
   }
 }

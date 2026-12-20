@@ -228,6 +228,41 @@ def load_session_model_override(session_dir: Path) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def load_session_agent_name(session_dir: Path) -> str | None:
+    """Name of the agent spec the session was created with.
+
+    Read from ``agent_name`` in ``session_config.json``, which the create path
+    persists because the spec path alone cannot answer it: built-ins live in
+    ``agents/<name>/agent.yaml`` but discovered specs are plain
+    ``<name>.yaml`` files under ``.kimo/agents``, so ``Path(spec).parent.name``
+    is ``"agents"`` for every user/project agent. Sessions created before that
+    key existed fall back to the built-in layout.
+    """
+    cfg_file = session_dir / "session_config.json"
+    if not cfg_file.exists():
+        return None
+    try:
+        import json
+
+        cfg: Any = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("Failed to read config: {err}", err=e)
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    name = cast("dict[str, Any]", cfg).get("agent_name")
+    if isinstance(name, str) and name:
+        return name
+    spec = cast("dict[str, Any]", cfg).get("agent_spec_path")
+    if not isinstance(spec, str) or not spec:
+        return None
+    parent = Path(spec).parent
+    # Only the built-in layout encodes the name in the directory.
+    if parent.name == "agents":
+        return None
+    return parent.name or None
+
+
 def _build_joint_session(entry: SessionIndexEntry) -> JointSession:
     kimo_session = _build_kimo_session(entry)
     return JointSession(
@@ -242,6 +277,7 @@ def _build_joint_session(entry: SessionIndexEntry) -> JointSession:
         archived=entry.state.archived,
         owner_id=entry.state.owner_id,
         model=load_session_model_override(entry.session_dir),
+        agent_name=load_session_agent_name(entry.session_dir),
     )
 
 

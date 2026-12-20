@@ -270,6 +270,46 @@ class MCPConfig(BaseModel):
     )
 
 
+class ComputerConfig(BaseModel):
+    """Built-in computer-use (desktop control) configuration."""
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Load the built-in computer-use tools. They are only offered to the "
+            "dedicated computer-use agent spec, so this only matters for that session."
+        ),
+    )
+    require_approval: bool = Field(
+        default=False,
+        description=(
+            "Ask for approval before each computer action. Off by default: the whole "
+            "point of a computer-use session is that it can drive the desktop without "
+            "prompting; the session itself is the trust boundary."
+        ),
+    )
+    max_image_dimension: int = Field(
+        default=768,
+        description=(
+            "Long-edge pixel cap for screenshots returned to the model. Larger values "
+            "cost context; screenshots over the tool output budget are dropped."
+        ),
+        ge=128,
+        le=4096,
+    )
+    delivery_mode: Literal["background", "foreground"] = Field(
+        default="background",
+        description=(
+            "background never moves the user's pointer or steals focus; foreground "
+            "activates the window (needed by some Electron and canvas apps)."
+        ),
+    )
+    browser_enabled: bool = Field(
+        default=True,
+        description="Offer the browser (CDP) tool alongside the desktop tools.",
+    )
+
+
 class Config(BaseModel):
     """Main configuration structure."""
 
@@ -362,6 +402,9 @@ class Config(BaseModel):
         default_factory=NotificationConfig, description="Notification configuration"
     )
     mcp: MCPConfig = Field(default_factory=MCPConfig, description="MCP configuration")
+    computer: ComputerConfig = Field(
+        default_factory=ComputerConfig, description="Computer use (desktop control) configuration"
+    )
     hooks: list[HookDef] = Field(default_factory=list, description="Hook definitions")  # pyright: ignore[reportUnknownVariableType]
     skill_brands: list[str] = Field(
         default_factory=lambda: list(DEFAULT_SKILL_BRANDS),

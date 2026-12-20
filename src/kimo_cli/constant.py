@@ -75,7 +75,11 @@ def get_build_sha() -> str:
     try:
         from kimo_cli._build_info import BUILD_SHA  # type: ignore[reportMissingImports]
 
-        return cast(str, BUILD_SHA)
+        # The tracked file carries an empty placeholder: a SHA baked into the
+        # source tree made every dev and ``pip install git+…`` build report that
+        # SHA instead of its own. Wheel / PyInstaller builds inject the real one.
+        if BUILD_SHA:
+            return cast(str, BUILD_SHA)
     except ImportError:
         pass
 

@@ -137,6 +137,10 @@ jobs:
       contents: write       # upload release assets
     env:
       TAG: ${{ inputs.tag }}
+      # Optional Developer ID signing. Without these secrets the build falls back
+      # to ad-hoc and says so — brand.toml's local identity is not on the runner.
+      HAS_SIGNING_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' }}
 
     steps:
       - uses: actions/checkout@v5
@@ -164,17 +168,55 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-venvstacks-
 
+      - name: Import Developer ID certificate
+        if: env.HAS_SIGNING_CERT == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: import
+          certificate-p12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
       - name: Build .app + DMG
+        # build.py signs with $CODESIGN_IDENTITY, which the import step exports.
+        # Without a certificate the build has to opt out explicitly: brand.toml's
+        # local identity does not exist on the runner, and an ad-hoc signature
+        # means the app's macOS TCC grants stop matching on the next update.
         run: |
           cd packaging
-          python build.py --version "${TAG#v}"
+          if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+            python build.py --version "${TAG#v}"
+          else
+            echo "::warning::No signing certificate configured — building ad-hoc; the app's macOS TCC grants will not survive updates."
+            python build.py --sign-identity - --version "${TAG#v}"
+          fi
 
       - name: Verify DMG was produced
+        id: dmg
         run: |
           shopt -s nullglob
           dmgs=(dist/*.dmg)
           if [ ${#dmgs[@]} -eq 0 ]; then echo '::error::No DMG found under dist/'; exit 1; fi
+          app=$(ls -d dist/*.app | head -1)
+          echo "path=${dmgs[0]}" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
           ls -lh "${dmgs[@]}"
+
+      - name: Notarize DMG
+        if: env.HAS_SIGNING_CERT == 'true' && env.HAS_NOTARY_KEY == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: notarize
+          path: ${{ steps.dmg.outputs.path }}
+          staple-path: ${{ steps.dmg.outputs.app }}
+          notarization-key-p8: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 }}
+          notarization-key-id: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+          notarization-issuer-id: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+
+      - name: Delete signing keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: cleanup
 
 
       # The exact dependency set this release resolved, with hashes. It is not
@@ -210,6 +252,9 @@ jobs:
       contents: write       # upload release assets
     env:
       TAG: ${{ inputs.tag }}
+      # Same as the arm64 job: Developer ID when the secrets exist, ad-hoc otherwise.
+      HAS_SIGNING_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' }}
 
     steps:
       - uses: actions/checkout@v5
@@ -237,17 +282,52 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-venvstacks-
 
+      - name: Import Developer ID certificate
+        if: env.HAS_SIGNING_CERT == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: import
+          certificate-p12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
       - name: Build .app + DMG
+        # Same as the arm64 job: sign with the imported identity when there is one.
         run: |
           cd packaging
-          python build.py --arch x86_64 --version "${TAG#v}"
+          if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+            python build.py --arch x86_64 --version "${TAG#v}"
+          else
+            echo "::warning::No signing certificate configured — building ad-hoc; the app's macOS TCC grants will not survive updates."
+            python build.py --sign-identity - --arch x86_64 --version "${TAG#v}"
+          fi
 
       - name: Verify DMG was produced
+        id: dmg
         run: |
           shopt -s nullglob
           dmgs=(dist/*.dmg)
           if [ ${#dmgs[@]} -eq 0 ]; then echo '::error::No DMG found under dist/'; exit 1; fi
+          app=$(ls -d dist/*.app | head -1)
+          echo "path=${dmgs[0]}" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
           ls -lh "${dmgs[@]}"
+
+      - name: Notarize DMG
+        if: env.HAS_SIGNING_CERT == 'true' && env.HAS_NOTARY_KEY == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: notarize
+          path: ${{ steps.dmg.outputs.path }}
+          staple-path: ${{ steps.dmg.outputs.app }}
+          notarization-key-p8: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 }}
+          notarization-key-id: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+          notarization-issuer-id: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+
+      - name: Delete signing keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        uses: ./.github/actions/macos-code-sign
+        with:
+          mode: cleanup
 
 
       # The exact dependency set this release resolved, with hashes. It is not
