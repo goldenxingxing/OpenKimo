@@ -13,13 +13,14 @@ def _cua_driver_installed() -> bool:
     ``cua-driver`` is collected into the frozen build only when present; a
     checkout without it still builds a working app (the computer-use tools skip
     themselves at runtime), so the expectations follow the environment the same
-    way the bundled binaries below do.
+    way the bundled binaries below do. Use ``find_spec``, not an import: the
+    wheel's shared library needs system libs (libxkbcommon/libXi) that a bare
+    container may lack, but ``collect_data_files`` still sees the package and
+    ``datas()`` still bundles it.
     """
-    try:
-        import cua_driver  # noqa: F401
-    except Exception:
-        return False
-    return True
+    from importlib.util import find_spec
+
+    return find_spec("cua_driver") is not None
 
 
 def _cua_driver_modules() -> list[str]:

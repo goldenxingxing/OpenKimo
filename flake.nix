@@ -76,8 +76,8 @@
                 # "could not satisfy dependency libxkbcommon.so.0".
                 "cua-driver" = prev."cua-driver".overrideAttrs (old: {
                   buildInputs = (old.buildInputs or [ ]) ++ [
-                    final.libxkbcommon
-                    final.libXi
+                    pkgs.libxkbcommon
+                    pkgs.xorg.libXi
                   ];
                 });
                 # Replace README symlink with real file for Nix builds.

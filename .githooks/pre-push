@@ -68,16 +68,26 @@ else
 fi
 
 # 5) Linux runtime: a macOS host cannot exercise Linux-only branches (the
-#    cua-driver wheel ships different modules/artifacts per OS). Run the same
-#    suite in a Linux container when Docker is available.
+#    cua-driver wheel ships different modules/artifacts per OS). Run the
+#    platform-sensitive suite in a Linux container when Docker is available.
+#    The bare image needs the same system libs the ubuntu runner has; the
+#    full suite stays on macOS + GitHub CI because some tools tests need the
+#    Linux rg binary and a non-root user.
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    echo "pre-push: linux pytest (container)"
+    echo "pre-push: linux platform tests (container)"
     docker run --rm -v "$root":/src -w /src \
         -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
         -e UV_CACHE_DIR=/tmp/uv-cache \
         -e UV_PYTHON=3.12 \
+        -e PYTHONDONTWRITEBYTECODE=1 \
         ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
-        sh -c 'uv sync --frozen && uv run pytest tests -q --inline-snapshot=disable'
+        sh -c 'apt-get update -qq && apt-get install -y -qq libxkbcommon0 libxi6 libmagic1 git >/dev/null 2>&1; \
+               git config --global --add safe.directory /src; \
+               uv sync --frozen && \
+               uv run pytest tests/utils/test_pyinstaller_utils.py tests/utils/test_file_filter.py \
+                 tests/web/test_session_git_diff.py tests/utils/test_list_directory.py \
+                 -q --inline-snapshot=disable -p no:cacheprovider \
+                 --deselect tests/utils/test_list_directory.py::test_list_directory_unreadable_subdir'
 else
     echo "pre-push: docker not available, skipping Linux tests (CI covers them)." >&2
 fi
@@ -87,8 +97,11 @@ fi
 if [ "${OPENKIMO_PREPUSH_NIX:-0}" = "1" ]; then
     if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         echo "pre-push: nix build .#kimo-cli (container)"
+        # `path:` keeps submodule contents (packages/carryover); the git flake
+        # ref would copy only the superproject's tracked files and fail with
+        # "Project root for package 'carryover' is empty".
         docker run --rm -v "$root":/src -w /src nixos/nix:latest \
-            sh -c 'nix --extra-experimental-features "nix-command flakes" build .#kimo-cli --no-link'
+            sh -c 'nix --extra-experimental-features "nix-command flakes" build "path:.#kimo-cli" --no-link'
     else
         echo "pre-push: OPENKIMO_PREPUSH_NIX=1 but docker is not available." >&2
         exit 1
