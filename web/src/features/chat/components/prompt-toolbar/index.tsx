@@ -22,6 +22,7 @@ import type { BackgroundTaskSummary } from "@/hooks/wireTypes";
 type TabId = "bgtasks" | "queue" | "todo";
 
 type PromptToolbarProps = {
+  /** Kept for caller compatibility; plan-mode styling lives in PromptInput. */
   planMode?: boolean;
   activityStatus?: ActivityDetail;
   usagePercent?: number;
@@ -35,7 +36,6 @@ type PromptToolbarProps = {
 // ─── Main toolbar ────────────────────────────────────────────
 
 export const PromptToolbar = memo(function PromptToolbarComponent({
-  planMode = false,
   activityStatus,
   usagePercent,
   usedTokens,
@@ -77,7 +77,7 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
   const toggleTodoTab = useCallback(() => toggleTab("todo"), [toggleTab]);
   const toggleBgTasksTab = useCallback(() => toggleTab("bgtasks"), [toggleTab]);
 
-  if (!(hasTabs || activityStatus || hasContext || planMode)) return null;
+  if (!(hasTabs || activityStatus || hasContext)) return null;
 
   return (
     <div className={cn("w-full px-1 sm:px-2 flex flex-col gap-1 mb-2")}>

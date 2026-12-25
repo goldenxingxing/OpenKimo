@@ -9,7 +9,7 @@ export default defineConfig({
       "@": path.resolve(import.meta.dirname, "./src"),
       "@ai-elements": path.resolve(
         import.meta.dirname,
-        "./src/components/ai-elements/index.ts",
+        "./src/components/ai-elements",
       ),
     },
   },

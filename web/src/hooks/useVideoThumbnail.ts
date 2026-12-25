@@ -1,5 +1,17 @@
 import { useEffect, useState } from "react";
 
+/**
+ * Where to seek so the browser decodes a frame. A live or MediaRecorder WebM
+ * reports an infinite duration, and `loadeddata` is not guaranteed to fire
+ * without a seek, so fall back to a small fixed offset.
+ */
+export function thumbnailSeekTarget(duration: number): number {
+  if (Number.isFinite(duration) && duration > 0) {
+    return Math.min(0.1, duration / 2);
+  }
+  return 0.1;
+}
+
 export function useVideoThumbnail(url?: string): string | null {
   const [poster, setPoster] = useState<string | null>(null);
 
@@ -15,7 +27,7 @@ export function useVideoThumbnail(url?: string): string | null {
     const video = document.createElement("video");
     video.muted = true;
     video.playsInline = true;
-    video.preload = "metadata";
+    video.preload = "auto";
     video.crossOrigin = "anonymous";
 
     const capture = () => {
@@ -51,14 +63,11 @@ export function useVideoThumbnail(url?: string): string | null {
     };
 
     const handleLoadedMetadata = () => {
-      const duration = video.duration;
-      if (Number.isFinite(duration) && duration > 0) {
-        const targetTime = Math.min(0.1, duration / 2);
-        try {
-          video.currentTime = targetTime;
-        } catch {
-          // Some browsers may reject the seek; rely on loadeddata instead.
-        }
+      const targetTime = thumbnailSeekTarget(video.duration);
+      try {
+        video.currentTime = targetTime;
+      } catch {
+        // Some browsers may reject the seek; rely on loadeddata instead.
       }
     };
 

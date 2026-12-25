@@ -1,4 +1,4 @@
-import { type ReactElement, memo, useEffect, useState } from "react";
+import { type ReactElement, memo, useEffect, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
   BotIcon,
@@ -26,9 +26,15 @@ function formatSeconds(total: number): string {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
-function BgTaskRow({ task, now }: { task: BackgroundTaskSummary; now: number }): ReactElement {
+function BgTaskRow({
+  task,
+  elapsedS,
+}: {
+  task: BackgroundTaskSummary;
+  elapsedS: number | null;
+}): ReactElement {
   const { t } = useTranslation("chat");
-  const elapsed = task.started_at ? formatSeconds(now / 1000 - task.started_at) : null;
+  const elapsed = elapsedS === null ? null : formatSeconds(elapsedS);
   const expected = task.expected_duration_s ? formatSeconds(task.expected_duration_s) : null;
   const meta = [elapsed, expected ? t("bgTasks.expected", { duration: expected }) : null]
     .filter(Boolean)
@@ -69,20 +75,65 @@ type ToolbarBgTasksPanelProps = {
   tasks: BackgroundTaskSummary[];
 };
 
+/**
+ * When a task is first seen, its elapsed time is measured once against the
+ * server clock; from then on it advances with the browser's monotonic clock,
+ * so client clock skew or adjustments no longer make the row jump.
+ */
+export type TaskClock = {
+  elapsedMs: number;
+  perfMs: number;
+};
+
+export function anchorTaskClock(
+  startedAtS: number,
+  wallNowMs: number,
+  perfNowMs: number,
+): TaskClock {
+  return { elapsedMs: Math.max(0, wallNowMs - startedAtS * 1000), perfMs: perfNowMs };
+}
+
+export function clockElapsedSeconds(clock: TaskClock, perfNowMs: number): number {
+  return (clock.elapsedMs + Math.max(0, perfNowMs - clock.perfMs)) / 1000;
+}
+
 export const ToolbarBgTasksPanel = memo(function ToolbarBgTasksPanelComponent({
   tasks,
 }: ToolbarBgTasksPanelProps): ReactElement {
-  const [now, setNow] = useState(() => Date.now());
+  const [, setTick] = useState(0);
+  const clocksRef = useRef<Map<string, TaskClock>>(new Map());
   useEffect(() => {
     if (tasks.length === 0) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 5000);
+    const timer = window.setInterval(() => setTick((n) => n + 1), 5000);
     return () => window.clearInterval(timer);
   }, [tasks.length]);
 
+  // Forget clocks of tasks that are gone, so a reused id starts fresh.
+  useEffect(() => {
+    const alive = new Set(tasks.map((task) => task.id));
+    for (const id of clocksRef.current.keys()) {
+      if (!alive.has(id)) clocksRef.current.delete(id);
+    }
+  }, [tasks]);
+
+  const perfNow = performance.now();
+  const wallNow = Date.now();
+  const rows = tasks.map((task) => {
+    if (!task.started_at) {
+      return { task, elapsedS: null };
+    }
+    let clock = clocksRef.current.get(task.id);
+    if (!clock) {
+      clock = anchorTaskClock(task.started_at, wallNow, perfNow);
+      clocksRef.current.set(task.id, clock);
+    }
+    return { task, elapsedS: clockElapsedSeconds(clock, perfNow) };
+  });
+
   return (
     <>
-      {tasks.map((task) => (
-        <BgTaskRow key={task.id} task={task} now={now} />
+      {rows.map(({ task, elapsedS }) => (
+        <BgTaskRow key={task.id} task={task} elapsedS={elapsedS} />
       ))}
     </>
   );

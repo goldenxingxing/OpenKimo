@@ -90,22 +90,46 @@ async function response<T>(value: Response): Promise<T> {
   if (!value.ok) {
     let message = `Request failed (${value.status})`;
     try {
-      const body = (await value.json()) as { detail?: string };
-      message = body.detail || message;
+      const body = (await value.json()) as { detail?: unknown } | null;
+      const detail = body?.detail;
+      if (typeof detail === "string") {
+        message = detail;
+      } else if (Array.isArray(detail)) {
+        // FastAPI 422 returns detail as an array of {loc, msg, type} objects.
+        message = detail
+          .map((item) =>
+            item && typeof item === "object" && "msg" in item
+              ? String((item as { msg: unknown }).msg)
+              : String(item),
+          )
+          .join("; ");
+      }
     } catch {
       // Keep the status-based fallback.
     }
     throw new Error(message);
   }
-  return value.json() as Promise<T>;
+  try {
+    return (await value.json()) as T;
+  } catch {
+    // A 2xx with an empty or non-JSON body: the parser error says nothing
+    // useful to the person looking at the toast.
+    throw new Error("The server sent an unexpected response. Try again.");
+  }
 }
 
-function request(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(url(path), {
-    credentials: "include",
-    ...init,
-    headers: { ...getAuthHeader(), ...init?.headers },
-  });
+async function request(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url(path), {
+      credentials: "include",
+      ...init,
+      headers: { ...getAuthHeader(), ...init?.headers },
+    });
+  } catch {
+    // fetch rejects with a raw browser TypeError ("Failed to fetch") when the
+    // server is unreachable; name the actual problem instead.
+    throw new Error("Cannot reach the server. Check your connection and try again.");
+  }
 }
 
 function jsonRequest(

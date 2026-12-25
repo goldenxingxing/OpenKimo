@@ -242,7 +242,8 @@
     "workingDirectory": "Working Directory",
     "sessionDirectory": "Session Directory",
     "info": "Session info",
-    "copy": "Copy {{label}}"
+    "copy": "Copy {{label}}",
+    "copyFailed": "Failed to copy"
   },
   "system": {
     "gitBashMissingTitle": "Git for Windows is required",

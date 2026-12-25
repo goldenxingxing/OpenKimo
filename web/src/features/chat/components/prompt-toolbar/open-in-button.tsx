@@ -20,6 +20,7 @@ import { isMacOS } from "@/hooks/utils";
 import {
   type OpenTargetDef,
   ALL_OPEN_TARGETS,
+  isOpenInSupported,
   openViaBackend,
   setLastOpenTargetId,
 } from "@/features/chat/open-in-shared";
@@ -46,14 +47,18 @@ export function OpenInButton({
 }) {
   const { t } = useTranslation("chat");
   const isMac = isMacOS();
+  // The backend refuses /api/open-in on every platform but macOS and Windows,
+  // so offering the menu elsewhere would only produce error toasts.
+  const supported = isOpenInSupported();
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: t re-snapshots translated labels when the language changes
   const targets = useMemo<OpenTarget[]>(
     () =>
       ALL_OPEN_TARGETS.filter(
-        (t) => BUTTON_TARGET_IDS.has(t.id) && (!t.macOnly || isMac),
+        (t) =>
+          supported && BUTTON_TARGET_IDS.has(t.id) && (!t.macOnly || isMac),
       ).map((t) => ({ ...t, icon: ICON_MAP[t.id] })),
-    [isMac, t],
+    [isMac, t, supported],
   );
 
   const handleOpen = useCallback(
@@ -84,6 +89,8 @@ export function OpenInButton({
     },
     [path, t],
   );
+
+  if (!supported) return null;
 
   return (
     <DropdownMenu>

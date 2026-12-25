@@ -12,6 +12,7 @@ import type { Session } from "@/lib/api/models";
 import { CheckIcon, CopyIcon, InfoIcon } from "lucide-react";
 import { useState, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 
 type SessionInfoItemProps = {
   label: string;
@@ -31,8 +32,9 @@ function SessionInfoItem({ label, value }: SessionInfoItemProps) {
       copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch (error) {
       console.error("Failed to copy:", error);
+      toast.error(t("sessionInfo.copyFailed"));
     }
-  }, [value]);
+  }, [value, t]);
 
   return (
     <div className="space-y-1">

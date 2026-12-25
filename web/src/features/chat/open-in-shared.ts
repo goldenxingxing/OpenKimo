@@ -86,30 +86,73 @@ export function useLastOpenTargetId(): string | null {
   return useSyncExternalStore(subscribe, getSnapshot, () => null);
 }
 
+/** The backend's /api/open-in only launches apps on macOS and Windows. */
+export function isOpenInSupported(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  return platform.includes("mac") || platform.includes("win");
+}
+
+async function postJson(
+  endpoint: string,
+  body: unknown,
+  fallbackMessage: string,
+): Promise<Response> {
+  try {
+    return await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...getAuthHeader() },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // fetch rejects with a raw browser TypeError ("Failed to fetch") when
+    // offline; show the localized sentence instead of that technical string.
+    throw new Error(fallbackMessage);
+  }
+}
+
+async function readJson<T>(
+  response: Response,
+  fallbackMessage: string,
+): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    // A 2xx with a non-JSON or truncated body: the parser message names the
+    // problem, the localized sentence tells the person what happened.
+    throw new Error(fallbackMessage);
+  }
+}
+
+async function errorDetail(
+  response: Response,
+  fallback: string,
+): Promise<string> {
+  try {
+    const data = (await response.json()) as { detail?: unknown } | null;
+    if (data?.detail) {
+      return String(data.detail);
+    }
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+}
+
 export async function openViaBackend(
   app: BackendApp,
   path: string,
 ): Promise<void> {
-  const response = await fetch("/api/open-in", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...getAuthHeader() },
-    body: JSON.stringify({ app, path }),
-  });
+  const fallback = i18n.t("chat:openIn.openFailedSentence");
+  const response = await postJson("/api/open-in", { app, path }, fallback);
 
   if (response.ok) {
     return;
   }
 
-  let detail = i18n.t("chat:openIn.openFailedSentence");
-  try {
-    const data = await response.json();
-    if (data?.detail) {
-      detail = String(data.detail);
-    }
-  } catch {
-    /* ignore */
-  }
-  throw new Error(detail);
+  throw new Error(await errorDetail(response, fallback));
 }
 
 /**
@@ -122,20 +165,21 @@ export async function resolveViaBackend(
   path: string,
   workDir?: string | null,
 ): Promise<string> {
-  const response = await fetch("/api/open-in/resolve", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...getAuthHeader() },
-    body: JSON.stringify({ path, work_dir: workDir || null }),
-  });
+  const fallback = i18n.t("chat:openIn.openFailedSentence");
+  const response = await postJson(
+    "/api/open-in/resolve",
+    { path, work_dir: workDir || null },
+    fallback,
+  );
 
   if (!response.ok) {
-    throw new Error(i18n.t("chat:openIn.openFailedSentence"));
+    throw new Error(await errorDetail(response, fallback));
   }
-  const data = (await response.json()) as {
+  const data = await readJson<{
     found: boolean;
     resolved?: string | null;
-  };
-  if (!(data.found && data.resolved)) {
+  } | null>(response, fallback);
+  if (!(data?.found && data.resolved)) {
     throw new Error(i18n.t("chat:openIn.pathNotFound", { path }));
   }
   return data.resolved;

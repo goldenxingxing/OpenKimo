@@ -40,8 +40,9 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const isInitializedRef = useRef(false);
   const requestIdRef = useRef(0);
+  const inFlightRef = useRef<Promise<void> | null>(null);
 
-  const refresh = useCallback(async () => {
+  const loadBranding = useCallback(async () => {
     const requestId = ++requestIdRef.current;
     setIsLoading(true);
     try {
@@ -57,6 +58,17 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
       }
     }
   }, []);
+
+  // A save in this tab announces itself twice (window event and
+  // BroadcastChannel); coalescing concurrent refreshes keeps that to one fetch.
+  const refresh = useCallback((): Promise<void> => {
+    if (inFlightRef.current) return inFlightRef.current;
+    const task = loadBranding().finally(() => {
+      if (inFlightRef.current === task) inFlightRef.current = null;
+    });
+    inFlightRef.current = task;
+    return task;
+  }, [loadBranding]);
 
   useEffect(() => {
     if (isInitializedRef.current) return;

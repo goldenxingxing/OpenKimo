@@ -41,11 +41,19 @@ export interface RetryLabels {
 
 export function retryReason(retry: StepRetryInfo): RetryReason {
   if (retry.status_code === 429) return "rateLimit";
+  if (retry.status_code === 408) return "timeout";
   if (typeof retry.status_code === "number" && retry.status_code >= 500) return "serverError";
   switch (retry.error_type) {
+    // The backend retries the builtin timeouts and connection errors (with
+    // their subclasses) as well as the provider-specific ones.
     case "APITimeoutError":
+    case "TimeoutError":
       return "timeout";
     case "APIConnectionError":
+    case "ConnectionError":
+    case "ConnectionResetError":
+    case "ConnectionAbortedError":
+    case "BrokenPipeError":
       return "connection";
     case "APIEmptyResponseError":
       return "emptyResponse";

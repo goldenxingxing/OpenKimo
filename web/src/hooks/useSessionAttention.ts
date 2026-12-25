@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -121,18 +121,45 @@ export function useSessionAttention(
 
   // The title the page had before anything was waiting, to put back after.
   const baseTitle = useRef<string | null>(null);
+  // The last title this hook wrote, so its own writes are not taken for
+  // changes made by someone else.
+  const writtenTitle = useRef<string | null>(null);
+  const labelRef = useRef<string | null>(label);
+  labelRef.current = label;
+
+  const writeTitle = useCallback((value: string) => {
+    writtenTitle.current = value;
+    document.title = value;
+  }, []);
 
   useEffect(
     () => () => {
-      if (baseTitle.current !== null) document.title = baseTitle.current;
+      if (baseTitle.current !== null) writeTitle(baseTitle.current);
     },
-    [],
+    [writeTitle],
   );
+
+  // Branding writes document.title too (on load and on every branding change).
+  // Take such a write as the new base title and put the attention label back,
+  // so the label is not lost and the base is not stale when it is restored.
+  useEffect(() => {
+    const titleElement = document.querySelector("title");
+    if (!titleElement || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      const current = document.title;
+      if (current === writtenTitle.current) return;
+      baseTitle.current = current;
+      const attentionLabel = labelRef.current;
+      if (attentionLabel !== null) writeTitle(attentionLabel);
+    });
+    observer.observe(titleElement, { childList: true, characterData: true, subtree: true });
+    return () => observer.disconnect();
+  }, [writeTitle]);
 
   useEffect(() => {
     if (label === null) {
       if (baseTitle.current !== null) {
-        document.title = baseTitle.current;
+        writeTitle(baseTitle.current);
         baseTitle.current = null;
       }
       return;
@@ -141,19 +168,19 @@ export function useSessionAttention(
       baseTitle.current = document.title;
     }
     const original = baseTitle.current;
-    document.title = label;
+    writeTitle(label);
     if (present) {
       return;
     }
     let showingLabel = true;
     const timer = window.setInterval(() => {
       showingLabel = !showingLabel;
-      document.title = showingLabel ? label : original;
+      writeTitle(showingLabel ? label : original);
     }, FLASH_INTERVAL_MS);
     return () => {
       window.clearInterval(timer);
     };
-  }, [label, present]);
+  }, [label, present, writeTitle]);
 
   return attention.pending;
 }

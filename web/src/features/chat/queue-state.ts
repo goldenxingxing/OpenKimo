@@ -29,8 +29,12 @@ export const initialQueueState: QueueState = {
   queue: [],
 };
 
-const queueFor = (queues: QueuesBySession, sessionId: string): QueuedItem[] =>
-  queues[sessionId] ?? [];
+// `in`/index reads would find Object.prototype keys ("constructor", "toString")
+// for a session id taken from the ?session= query param, so only own entries count.
+const queueFor = (queues: QueuesBySession, sessionId: string): QueuedItem[] => {
+  const queue = Object.hasOwn(queues, sessionId) ? queues[sessionId] : undefined;
+  return Array.isArray(queue) ? queue : [];
+};
 
 /** Point the store at another session, leaving every queue where it is. */
 export function selectSession(state: QueueState, sessionId: string): QueueState {
@@ -95,7 +99,7 @@ export function requeueFrontTo(
 
 /** Forget one session's queue entirely, e.g. once it is deleted. */
 export function forgetSession(state: QueueState, sessionId: string): QueueState {
-  if (!(sessionId in state.queues)) {
+  if (!Object.hasOwn(state.queues, sessionId)) {
     return state;
   }
   const queues = { ...state.queues };

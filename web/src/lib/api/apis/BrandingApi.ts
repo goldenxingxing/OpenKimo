@@ -19,9 +19,19 @@ async function handleResponse<T>(resp: Response): Promise<T> {
     let message = `Request failed (${resp.status})`;
     try {
       const data = await resp.json();
-      if (typeof data.detail === "string") {
-        message = data.detail;
-      } else if (typeof data.msg === "string") {
+      const detail = data?.detail;
+      if (typeof detail === "string") {
+        message = detail;
+      } else if (Array.isArray(detail)) {
+        // FastAPI 422 returns detail as an array of {loc, msg, type} objects.
+        message = detail
+          .map((item: unknown) =>
+            item && typeof item === "object" && "msg" in item
+              ? String((item as { msg: unknown }).msg)
+              : String(item),
+          )
+          .join("; ");
+      } else if (typeof data?.msg === "string") {
         message = data.msg;
       }
     } catch {

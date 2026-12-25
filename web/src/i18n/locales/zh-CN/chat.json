@@ -242,7 +242,8 @@
     "workingDirectory": "工作目录",
     "sessionDirectory": "会话目录",
     "info": "会话信息",
-    "copy": "复制{{label}}"
+    "copy": "复制{{label}}",
+    "copyFailed": "复制失败"
   },
   "system": {
     "gitBashMissingTitle": "需要安装 Git for Windows",
