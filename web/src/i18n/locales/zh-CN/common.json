@@ -25,6 +25,10 @@
     "signOut": "退出登录",
     "adminPanel": "管理面板"
   },
+  "codeBlock": {
+    "htmlPreview": "HTML 预览",
+    "closePreview": "关闭预览"
+  },
   "logo": "标志",
   "carousel": {
     "slide": "幻灯片",

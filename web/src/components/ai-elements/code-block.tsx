@@ -29,6 +29,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 import type { BundledLanguage, ShikiTransformer } from "shiki";
 
 type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
@@ -654,6 +655,7 @@ export const CodeBlockPreviewButton = ({
   ...props
 }: CodeBlockPreviewButtonProps) => {
   const { code } = useContext(CodeBlockContext);
+  const { t } = useTranslation("common");
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
   const closePreview = useCallback(() => {
@@ -708,7 +710,7 @@ export const CodeBlockPreviewButton = ({
           >
             <iframe
               sandbox="allow-scripts"
-              title="HTML preview"
+              title={t("codeBlock.htmlPreview")}
               srcDoc={code}
               className="fixed inset-0 z-[2147483646] h-full w-full border-0 bg-white"
             />
@@ -717,9 +719,10 @@ export const CodeBlockPreviewButton = ({
                 type="button"
                 size="sm"
                 variant="secondary"
+                data-testid="code-block-preview-close"
                 onClick={closePreview}
               >
-                Close preview
+                {t("codeBlock.closePreview")}
               </Button>
             </div>
           </div>,

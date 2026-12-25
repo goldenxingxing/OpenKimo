@@ -124,10 +124,10 @@ describe("HTML preview overlay (pkg_008)", () => {
     expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame?.getAttribute("srcdoc")).toBe("<h1>hi</h1>");
 
-    const closeButton = Array.from(document.body.querySelectorAll("button")).find(
-      (button) => button.textContent?.includes("Close preview"),
+    const closeButton = document.body.querySelector(
+      '[data-testid="code-block-preview-close"]',
     );
-    expect(closeButton).toBeDefined();
+    expect(closeButton).not.toBeNull();
     fireEvent.click(closeButton!);
     expect(document.body.querySelector("iframe")).toBeNull();
 

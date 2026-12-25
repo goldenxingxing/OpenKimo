@@ -237,6 +237,7 @@ function ResetPasswordDialog({ user, onOpenChange, onUpdated }: ResetPasswordDia
   activeUserIdRef.current = user?.id ?? null;
 
   // A different (or no) user means a fresh dialog: drop the previous draft.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset draft when the signed-in user changes (user?.id is the trigger)
   useEffect(() => {
     setNewPassword("");
     setError(null);

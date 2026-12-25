@@ -103,16 +103,16 @@ const renderSection = ({
                   : "hover:bg-muted",
               )}
               onMouseDown={(event) => {
-                // 只在主键按下时阻止默认行为（保持 textarea 焦点、避免 blur 关菜单）；
-                // 右键/中键不拦截，保留上下文菜单且不触发选中。
+                // Only block the default for the primary button (keeps textarea focus so blur
+                // does not close the menu); right/middle click keep their context menu.
                 if (event.button !== 0) {
                   return;
                 }
                 event.preventDefault();
               }}
               onClick={(event) => {
-                // 选中放在 click：只有主键点击与键盘 Enter/Space 触发的 click 会命中，
-                // 右键/中键的 mousedown 不会再误插入 mention。
+                // Select on click: only primary-button clicks and keyboard Enter/Space clicks
+                // reach here, so right/middle mousedown can no longer insert a mention.
                 if (event.button !== 0) {
                   return;
                 }
@@ -228,8 +228,8 @@ export const FileMentionMenu = ({
                 <button
                   type="button"
                   className="text-xs font-semibold text-primary underline underline-offset-2"
-                  // mousedown 的默认行为会把焦点移出 textarea，触发 blur →
-                  // closeMentionMenu() 卸载本按钮，click 永远来不及触发。
+                  // mousedown would move focus out of the textarea, blurring it and letting
+                  // closeMentionMenu() unmount this button before click can fire.
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={onRetryWorkspace}
                 >

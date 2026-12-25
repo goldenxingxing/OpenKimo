@@ -25,6 +25,10 @@
     "signOut": "Sign out",
     "adminPanel": "Admin Panel"
   },
+  "codeBlock": {
+    "htmlPreview": "HTML preview",
+    "closePreview": "Close preview"
+  },
   "logo": "Logo",
   "carousel": {
     "slide": "slide",
