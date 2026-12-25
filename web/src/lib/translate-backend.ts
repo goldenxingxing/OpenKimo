@@ -20,7 +20,7 @@ type BackendTemplate = {
 
 // Every pattern uses the `s` (dotAll) flag: the captured tail is free-form
 // text (e.g. rejection feedback) that can span multiple lines.
-const BACKEND_TEMPLATES: BackendTemplate[] = [
+export const BACKEND_TEMPLATES: BackendTemplate[] = [
   {
     pattern: /^Background task completed:\s*(.*)$/s,
     key: "backend:bgTask.completed",
@@ -50,6 +50,44 @@ const BACKEND_TEMPLATES: BackendTemplate[] = [
     pattern: /^Rejected:\s*(.*)$/s,
     key: "backend:approval.rejectedWithFeedback",
     capture: (m) => ({ feedback: m[1] ?? "" }),
+  },
+  // Tool approval descriptions. Their backtick-wrapped payload is free-form
+  // (commands can contain backticks and newlines), so capture greedily up to
+  // the closing backtick at the end of the string.
+  {
+    pattern: /^Run background command `([\s\S]*)`$/,
+    key: "backend:approval.runBackgroundCommand",
+    capture: (m) => ({ command: m[1] ?? "" }),
+  },
+  {
+    pattern: /^Run command `([\s\S]*)`$/,
+    key: "backend:approval.runCommand",
+    capture: (m) => ({ command: m[1] ?? "" }),
+  },
+  {
+    pattern: /^Write file `([\s\S]*)`$/,
+    key: "backend:approval.writeFile",
+    capture: (m) => ({ path: m[1] ?? "" }),
+  },
+  {
+    pattern: /^Edit file `([\s\S]*)`$/,
+    key: "backend:approval.editFile",
+    capture: (m) => ({ path: m[1] ?? "" }),
+  },
+  {
+    pattern: /^Stop background task `([\s\S]*)`$/,
+    key: "backend:approval.stopBackgroundTask",
+    capture: (m) => ({ taskId: m[1] ?? "" }),
+  },
+  {
+    pattern: /^Run plugin tool `([^`]*)` with ([\s\S]*)$/,
+    key: "backend:approval.runPluginTool",
+    capture: (m) => ({ name: m[1] ?? "", params: m[2] ?? "" }),
+  },
+  {
+    pattern: /^Call MCP tool `([\s\S]*)`\.$/,
+    key: "backend:approval.callMcpTool",
+    capture: (m) => ({ name: m[1] ?? "" }),
   },
 ];
 

@@ -12,6 +12,13 @@
   },
   "approval": {
     "rejected": "工具调用已被用户拒绝。用户不允许该工具调用继续执行。",
-    "rejectedWithFeedback": "已拒绝：{{feedback}}"
+    "rejectedWithFeedback": "已拒绝：{{feedback}}",
+    "runCommand": "运行命令 `{{command}}`",
+    "runBackgroundCommand": "运行后台命令 `{{command}}`",
+    "writeFile": "写入文件 `{{path}}`",
+    "editFile": "编辑文件 `{{path}}`",
+    "stopBackgroundTask": "停止后台任务 `{{taskId}}`",
+    "runPluginTool": "运行插件工具 `{{name}}`，参数 {{params}}",
+    "callMcpTool": "调用 MCP 工具 `{{name}}`。"
   }
 }

@@ -49,6 +49,7 @@ export const ToolbarTodoPanel = memo(function ToolbarTodoPanelComponent({
   items,
   stale,
 }: ToolbarTodoPanelProps): ReactElement {
+  const { t } = useTranslation("chat");
   return (
     <>
       {stale && (
@@ -70,6 +71,8 @@ export const ToolbarTodoPanel = memo(function ToolbarTodoPanelComponent({
           {item.status === "pending" && (
             <CircleIcon className="size-3 flex-shrink-0 text-muted-foreground" />
           )}
+          {/* The icon, colour and strike-through carry the status visually only. */}
+          <span className="sr-only">{t(`todo.status.${item.status}`)}</span>
           <span
             className={cn(
               "truncate",

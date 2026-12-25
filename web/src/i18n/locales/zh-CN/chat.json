@@ -375,7 +375,12 @@
   "todo": {
     "progress": "任务 {{done}}/{{total}}",
     "staleInterrupted": "已中断",
-    "staleCarried": "上轮遗留"
+    "staleCarried": "上轮遗留",
+    "status": {
+      "done": "已完成",
+      "in_progress": "进行中",
+      "pending": "待进行"
+    }
   },
   "outputTime": {
     "justNow": "刚刚",

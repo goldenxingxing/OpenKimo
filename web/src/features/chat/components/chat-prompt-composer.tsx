@@ -23,7 +23,11 @@ import { MEDIA_CONFIG } from "@/config/media";
 
 import { FileMentionMenu } from "../file-mention-menu";
 import { useFileMentions } from "../useFileMentions";
-import { SlashCommandMenu } from "../slash-command-menu";
+import {
+  SlashCommandMenu,
+  getSlashMenuListboxId,
+  getSlashMenuOptionId,
+} from "../slash-command-menu";
 import { useSlashCommands, type SlashCommandDef } from "../useSlashCommands";
 import { PromptToolbar } from "./prompt-toolbar";
 import { ArrowUpIcon, Loader2Icon, SquareIcon, Maximize2Icon, Minimize2Icon } from "lucide-react";
@@ -43,6 +47,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -117,6 +122,7 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
   const attachmentContext = usePromptInputAttachments();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
+  const slashMenuId = useId();
 
   // Switching sessions lands on the composer: put the caret there so the
   // user can type without first clicking into the box. One focus per
@@ -254,6 +260,14 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
     ],
   );
 
+  const isSlashMenuOpen = !isInputDisabled && isSlashOpen && !isMentionOpen;
+  const activeSlashOptionId =
+    isSlashMenuOpen &&
+    slashActiveIndex >= 0 &&
+    slashActiveIndex < slashOptions.length
+      ? getSlashMenuOptionId(slashMenuId, slashActiveIndex)
+      : undefined;
+
   const handleFileError = useCallback(
     (err: { code: string; message: string }) => {
       toast.error(t("upload.fileError"), { description: err.message });
@@ -339,6 +353,16 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
                         : t("composer.placeholderDefault")
                 }
                 aria-busy={isUploading}
+                role="combobox"
+                aria-haspopup="listbox"
+                aria-autocomplete="list"
+                aria-expanded={isSlashMenuOpen}
+                aria-controls={
+                  isSlashMenuOpen
+                    ? getSlashMenuListboxId(slashMenuId)
+                    : undefined
+                }
+                aria-activedescendant={activeSlashOptionId}
                 disabled={isInputDisabled}
                 onChange={handleTextareaChange}
                 onSelect={handleTextareaSelection}
@@ -349,7 +373,8 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
               />
               {/* Slash command menu - mutually exclusive with file mention menu */}
               <SlashCommandMenu
-                open={!isInputDisabled && isSlashOpen && !isMentionOpen}
+                open={isSlashMenuOpen}
+                idPrefix={slashMenuId}
                 query={slashQuery}
                 options={slashOptions}
                 activeIndex={slashActiveIndex}

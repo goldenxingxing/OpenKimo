@@ -78,6 +78,11 @@ export const ToolbarContextIndicator = memo(
 
           {tokenUsage && (
             <div className="border-t p-3 space-y-2.5 text-xs">
+              {/* Per-step usage: the totals above are context-wide, these
+                  rows only cover the current step. */}
+              <div className="text-[11px] font-medium text-foreground">
+                {t("context.thisStep")}
+              </div>
               <div className="space-y-1">
                 <div className="text-[11px] font-medium text-muted-foreground">
                   {t('context.inputToken')}

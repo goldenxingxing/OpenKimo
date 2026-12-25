@@ -379,7 +379,12 @@
   "todo": {
     "progress": "{{done}}/{{total}} Tasks",
     "staleInterrupted": "Interrupted",
-    "staleCarried": "From earlier turns"
+    "staleCarried": "From earlier turns",
+    "status": {
+      "done": "Done",
+      "in_progress": "In progress",
+      "pending": "Pending"
+    }
   },
   "outputTime": {
     "justNow": "just now",

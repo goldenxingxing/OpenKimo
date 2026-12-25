@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 
 export type Theme = "light" | "dark";
 
-const THEME_STORAGE_KEY = "kimo-theme";
+export const THEME_STORAGE_KEY = "kimo-theme";
 const THEME_SWITCHING_ATTR = "data-theme-switching";
 const THEME_SWITCH_DURATION_MS = 260;
 
@@ -26,22 +26,37 @@ type UseThemeResult = {
   toggleThemeWithTransition: (event?: ThemeTransitionEvent) => Promise<void>;
 };
 
+/**
+ * Resolve the theme from a stored preference and the system colour scheme.
+ * Exported so the pre-paint script in index.html can be kept in lockstep with
+ * this logic by a test; it cannot import this module.
+ */
+export function resolveInitialTheme(
+  stored: string | null,
+  prefersDark: boolean,
+): Theme {
+  if (stored === "light" || stored === "dark") return stored;
+  return prefersDark ? "dark" : "light";
+}
+
 function getInitialTheme(): ThemeState {
   if (typeof window === "undefined") {
     return { theme: "light", hasUserPreference: false };
   }
 
+  let stored: string | null = null;
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === "light" || stored === "dark") {
-      return { theme: stored, hasUserPreference: true };
-    }
+    stored = window.localStorage.getItem(THEME_STORAGE_KEY);
   } catch {
     // Storage can be blocked in private browsing / sandboxed iframes.
   }
+  const hasUserPreference = stored === "light" || stored === "dark";
 
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  return { theme: prefersDark ? "dark" : "light", hasUserPreference: false };
+  return {
+    theme: resolveInitialTheme(stored, prefersDark),
+    hasUserPreference,
+  };
 }
 
 const SERVER_STATE: ThemeState = { theme: "light", hasUserPreference: false };

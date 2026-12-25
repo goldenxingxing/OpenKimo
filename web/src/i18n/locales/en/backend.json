@@ -12,6 +12,13 @@
   },
   "approval": {
     "rejected": "The tool call is rejected by the user. The user does not allow this tool call to proceed.",
-    "rejectedWithFeedback": "Rejected: {{feedback}}"
+    "rejectedWithFeedback": "Rejected: {{feedback}}",
+    "runCommand": "Run command `{{command}}`",
+    "runBackgroundCommand": "Run background command `{{command}}`",
+    "writeFile": "Write file `{{path}}`",
+    "editFile": "Edit file `{{path}}`",
+    "stopBackgroundTask": "Stop background task `{{taskId}}`",
+    "runPluginTool": "Run plugin tool `{{name}}` with {{params}}",
+    "callMcpTool": "Call MCP tool `{{name}}`."
   }
 }

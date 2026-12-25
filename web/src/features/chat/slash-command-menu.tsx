@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { TerminalSquareIcon } from "lucide-react";
@@ -11,7 +11,14 @@ type SlashCommandMenuProps = {
   activeIndex: number;
   onSelect: (option: SlashCommandOption) => void;
   onHover: (index: number) => void;
+  /** Prefix for the listbox / option ids; defaults to a generated useId. */
+  idPrefix?: string;
 };
+
+/** Ids the composer references via aria-controls / aria-activedescendant. */
+export const getSlashMenuListboxId = (idPrefix: string) => `${idPrefix}-listbox`;
+export const getSlashMenuOptionId = (idPrefix: string, index: number) =>
+  `${idPrefix}-option-${index}`;
 
 export const SlashCommandMenu = ({
   open,
@@ -20,8 +27,11 @@ export const SlashCommandMenu = ({
   activeIndex,
   onSelect,
   onHover,
+  idPrefix,
 }: SlashCommandMenuProps) => {
   const { t } = useTranslation("chat");
+  const generatedId = useId();
+  const menuId = idPrefix ?? generatedId;
   const activeItemRef = useRef<HTMLButtonElement | null>(null);
 
   // Scroll active item into view when activeIndex changes
@@ -48,6 +58,7 @@ export const SlashCommandMenu = ({
               {t("commands.heading")}
             </div>
             <div
+              id={getSlashMenuListboxId(menuId)}
               role="listbox"
               aria-label={t("commands.heading")}
               className="max-h-80 overflow-y-auto px-1 [-webkit-overflow-scrolling:touch]"
@@ -57,6 +68,7 @@ export const SlashCommandMenu = ({
                 return (
                   <button
                     key={option.id}
+                    id={getSlashMenuOptionId(menuId, index)}
                     ref={isActive ? activeItemRef : null}
                     type="button"
                     tabIndex={-1}
