@@ -2,6 +2,7 @@ import {
   useState,
   useCallback,
   useEffect,
+  useRef,
   type FormEvent,
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -57,6 +58,14 @@ const URL_SCHEME_RULE_KEY = "plugins.urlSchemeRule";
 const URL_SCHEME_RULE_DEFAULT =
   "URL must use https:// (or http:// on localhost, 127.0.0.1, or [::1]).";
 
+// Published plugin authoring guide (docs/{en,zh}/customization/plugins.md).
+const PLUGIN_GUIDE_URL_BASE = "https://goldenxingxing.github.io/OpenKimo";
+
+function pluginDevelopmentGuideUrl(language: string): string {
+  const locale = language.toLowerCase().startsWith("zh") ? "zh" : "en";
+  return `${PLUGIN_GUIDE_URL_BASE}/${locale}/customization/plugins`;
+}
+
 // Keep in sync with the protocol check in registry-store.ts importPluginFromUrl.
 function isAllowedPluginUrl(rawUrl: string): boolean {
   let parsed: URL;
@@ -84,12 +93,26 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
   const [url, setUrl] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Monotonic id of the active import request; bumping it discards stale results.
+  const requestSeqRef = useRef(0);
 
   const handleClose = useCallback(() => {
+    requestSeqRef.current += 1;
+    setIsLoading(false);
     setUrl("");
     setError(null);
     onOpenChange(false);
   }, [onOpenChange]);
+
+  // Radix reports every open/close request here (Escape, overlay click, close
+  // button). Ignore dismissals while an import is still in flight; the open
+  // state itself is owned by the parent.
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!(nextOpen || isLoading)) handleClose();
+    },
+    [isLoading, handleClose],
+  );
 
   const handleSubmit = useCallback(
     async (e?: FormEvent) => {
@@ -105,12 +128,15 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
       }
       setError(null);
       setIsLoading(true);
+      const seq = ++requestSeqRef.current;
       try {
         const { plugin } = await importPluginFromUrl(trimmed);
+        if (seq !== requestSeqRef.current) return;
         toast.success(t("plugins.imported", { name: plugin.name }));
         onImported();
         handleClose();
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         const message = err instanceof Error ? err.message : "";
         if (message.startsWith("Plugin URL must use https:")) {
           setError(t(URL_SCHEME_RULE_KEY, { defaultValue: URL_SCHEME_RULE_DEFAULT }));
@@ -118,15 +144,17 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
           setError(message || t("plugins.importFailed"));
         }
       } finally {
-        setIsLoading(false);
+        if (seq === requestSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [url, onImported, handleClose, t],
   );
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent showCloseButton={!isLoading}>
         <DialogHeader>
           <DialogTitle>{t("plugins.importTitle")}</DialogTitle>
           <DialogDescription>
@@ -159,7 +187,7 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
                 components={{ mono: <span className="font-mono" /> }}
               />{" "}
               <a
-                href="/docs/plugin-development-guide.md"
+                href={pluginDevelopmentGuideUrl(i18n.language)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-0.5 text-primary hover:underline"
@@ -471,7 +499,7 @@ export function AdminPluginsPanel() {
       <AlertDialog
         open={!!deleteTarget}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
+          if (!(open || isDeleting)) setDeleteTarget(null);
         }}
       >
         <AlertDialogContent>
@@ -490,7 +518,12 @@ export function AdminPluginsPanel() {
             <AlertDialogAction
               className="bg-destructive text-white hover:bg-destructive/90"
               disabled={isDeleting}
-              onClick={handleDeleteConfirm}
+              onClick={(event) => {
+                // Keep the dialog open until the removal actually succeeds:
+                // Radix closes AlertDialogAction on click unless prevented.
+                event.preventDefault();
+                handleDeleteConfirm().catch(() => undefined);
+              }}
             >
               {isDeleting ? (
                 <><Loader2 className="animate-spin size-4" />{t("plugins.removing")}</>

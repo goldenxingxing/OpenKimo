@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -242,7 +243,7 @@ def convert_httpx_error(error: httpx.HTTPError) -> ChatProviderError:
 
     if isinstance(error, httpx.TimeoutException):
         return APITimeoutError(str(error))
-    if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
+    if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)):
         return APIConnectionError(str(error))
     if isinstance(error, httpx.HTTPStatusError):
         req_id = error.response.headers.get("x-request-id")
@@ -281,19 +282,25 @@ def parse_retry_after(headers: Mapping[str, Any] | None) -> float | None:
                     break
         return None if value is None else str(value).strip()
 
-    if (raw_ms := get("retry-after-ms")) is not None:
+    def parse_seconds(value: str) -> float | None:
+        # float() accepts "nan"/"inf" (and overflows such as "1e309"); those are
+        # not usable delays, so let the caller fall through to the next header.
         try:
-            return max(0.0, float(raw_ms) / 1000.0)
+            seconds = float(value)
         except ValueError:
-            pass
+            return None
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+
+    if (raw_ms := get("retry-after-ms")) is not None and (
+        delay := parse_seconds(raw_ms)
+    ) is not None:
+        return delay / 1000.0
 
     raw = get("retry-after")
     if not raw:
         return None
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        pass
+    if (delay := parse_seconds(raw)) is not None:
+        return delay
     try:
         when = parsedate_to_datetime(raw)
     except (TypeError, ValueError, OverflowError):

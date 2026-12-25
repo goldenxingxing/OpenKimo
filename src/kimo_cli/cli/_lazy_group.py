@@ -52,8 +52,18 @@ class LazySubcommandGroup(typer.core.TyperGroup):
                 param.flag_value = self._optional_value_options[param.name]
         return super().make_context(info_name, args, parent=parent, **extra)
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Resolved lazy commands live here rather than in ``self.commands`` so
+        # help output and command order never depend on prior resolutions.
+        self._resolved_commands: dict[str, click.Command] = {}
+
     def list_commands(self, ctx: click.Context) -> list[str]:
-        commands = list(super().list_commands(ctx))
+        # Lazy names are always listed in ``lazy_command_order``, never pulled
+        # forward into the alphabetical eager block.
+        commands = [
+            name for name in super().list_commands(ctx) if name not in self.lazy_subcommands
+        ]
         for name in self.lazy_command_order:
             if name not in commands:
                 commands.append(name)
@@ -64,6 +74,10 @@ class LazySubcommandGroup(typer.core.TyperGroup):
         if command is not None:
             return command
 
+        resolved = self._resolved_commands.get(cmd_name)
+        if resolved is not None:
+            return resolved
+
         lazy_spec = self.lazy_subcommands.get(cmd_name)
         if lazy_spec is None:
             return None
@@ -71,7 +85,7 @@ class LazySubcommandGroup(typer.core.TyperGroup):
         module_name, attribute_name, _ = lazy_spec
         command = get_command(getattr(import_module(module_name), attribute_name))
         command.name = cmd_name
-        self.commands[cmd_name] = command
+        self._resolved_commands[cmd_name] = command
         return command
 
     def format_help(self, ctx: click.Context, formatter: HelpFormatter) -> None:

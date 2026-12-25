@@ -123,11 +123,18 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
   // session switch — this ref is what stops every re-render from yanking
   // focus back while the user works elsewhere in the page.
   const lastFocusedSessionRef = useRef<string | undefined>(undefined);
+  const lastSeenSessionIdRef = useRef<string | undefined>(undefined);
   const sessionId = currentSession?.sessionId;
   const inputReady = Boolean(
     sessionId && canSendMessage && !isUploading && !isAwaitingIdle,
   );
   useEffect(() => {
+    // Leaving a session (including the draft state where sessionId is
+    // undefined) resets the one-focus marker so returning to it focuses again.
+    if (lastSeenSessionIdRef.current !== sessionId) {
+      lastSeenSessionIdRef.current = sessionId;
+      lastFocusedSessionRef.current = undefined;
+    }
     if (!inputReady) return;
     if (lastFocusedSessionRef.current === sessionId) return;
     // Defer past this render: right after a switch the textarea can still
@@ -138,6 +145,12 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
     });
     return () => cancelAnimationFrame(raf);
   }, [inputReady, sessionId]);
+
+  // Single source of truth for "the textarea cannot take input right now" —
+  // the menus and key routing must be gated by exactly the same condition.
+  const isInputDisabled = Boolean(
+    !canSendMessage || isUploading || !currentSession || isAwaitingIdle,
+  );
 
   const {
     isOpen: isMentionOpen,
@@ -208,17 +221,37 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
 
   const handleTextareaKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (isInputDisabled) return;
       // Priority: slash menu first, then mention menu
       if (isSlashOpen) {
         handleSlashKeyDown(event);
-        return;
-      }
-      if (isMentionOpen) {
+      } else if (isMentionOpen) {
         handleMentionKeyDown(event);
-        return;
+      }
+      if (event.defaultPrevented) return;
+      // An open menu owns Enter even when it has no selectable option (empty
+      // option list, files still loading): an unhandled Enter would otherwise
+      // reach PromptInputTextarea and submit the raw "/query" or "@query" text.
+      // IME composition must keep its Enter (candidate confirmation).
+      const composing =
+        event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+      const plainEnter =
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey;
+      if ((isSlashOpen || isMentionOpen) && plainEnter && !composing) {
+        event.preventDefault();
       }
     },
-    [isSlashOpen, isMentionOpen, handleSlashKeyDown, handleMentionKeyDown],
+    [
+      isInputDisabled,
+      isSlashOpen,
+      isMentionOpen,
+      handleSlashKeyDown,
+      handleMentionKeyDown,
+    ],
   );
 
   const handleFileError = useCallback(
@@ -306,7 +339,7 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
                         : t("composer.placeholderDefault")
                 }
                 aria-busy={isUploading}
-                disabled={!canSendMessage || isUploading || !currentSession || isAwaitingIdle}
+                disabled={isInputDisabled}
                 onChange={handleTextareaChange}
                 onSelect={handleTextareaSelection}
                 onKeyUp={handleTextareaSelection}
@@ -316,7 +349,7 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
               />
               {/* Slash command menu - mutually exclusive with file mention menu */}
               <SlashCommandMenu
-                open={isSlashOpen && canSendMessage && !isMentionOpen}
+                open={!isInputDisabled && isSlashOpen && !isMentionOpen}
                 query={slashQuery}
                 options={slashOptions}
                 activeIndex={slashActiveIndex}
@@ -325,7 +358,7 @@ export const ChatPromptComposer = memo(function ChatPromptComposerComponent({
               />
               {/* File mention menu - only show when slash menu is not open */}
               <FileMentionMenu
-                open={isMentionOpen && canSendMessage && !isSlashOpen}
+                open={!isInputDisabled && isMentionOpen && !isSlashOpen}
                 query={mentionQuery}
                 sections={mentionSections}
                 flatOptions={mentionOptions}

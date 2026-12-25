@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,9 @@ if TYPE_CHECKING:
 _TURN_INTERVAL = 5
 # Every N-th reminder is the full version; others are sparse.
 _FULL_EVERY_N = 5
+# Injected reminders are wrapped in these tags (see soul.message.system_reminder);
+# several reminders may be joined into one TextPart.
+_SYSTEM_REMINDER_BLOCK = re.compile(r"<system-reminder>(.*?)</system-reminder>", re.DOTALL)
 
 
 class PlanModeInjectionProvider(DynamicInjectionProvider):
@@ -109,8 +113,18 @@ def _has_plan_reminder(msg: Message) -> bool:
         _full_reminder().split("\n")[0],  # "Plan mode is active. ..."
     )
     for part in msg.content:
-        if isinstance(part, TextPart) and any(key in part.text for key in keys):
-            return True
+        if not isinstance(part, TextPart):
+            continue
+        # Injected reminders arrive inside <system-reminder> wrappers (several
+        # may share one TextPart); a hand-built message may carry the reminder
+        # as its whole text. Either way the reminder has to lead the block, so
+        # user text or a compaction summary merely quoting the wording does
+        # not count.
+        candidates = _SYSTEM_REMINDER_BLOCK.findall(part.text)
+        for block in candidates or [part.text]:
+            stripped = block.strip()
+            if any(stripped.startswith(key) for key in keys):
+                return True
     return False
 
 

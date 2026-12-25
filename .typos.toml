@@ -1,12 +1,14 @@
 # Vendored Mozilla PDF.js bundle (including 100+ non-English locale files).
+# kimo.spec / pyinstaller.py were excluded in pyproject.toml before this file
+# existed; typos reads only one config per directory, so they live here now.
 [files]
-extend-exclude = ["app/pdf-viewer/**"]
+extend-exclude = ["app/pdf-viewer/**", "kimo.spec", "pyinstaller.py"]
 
 [default.extend-words]
-# Regex stems and fragments
-temporar = "temporar"
+# Regex stems and fragments used by real fixtures (verified with typos 1.38.1:
+# removing them flags tests/web/test_admin_mcp.py, tests/web/test_open_in.py,
+# tests/tools/test_todo.py, tests/utils/test_result_builder.py, ...).
 ment = "ment"
-profil = "profil"
 mis = "mis"
 # Proper nouns / product & API identifiers
 Sur = "Sur"

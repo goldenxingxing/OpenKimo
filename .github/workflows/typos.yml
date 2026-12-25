@@ -12,9 +12,10 @@ jobs:
   run:
     name: Spell Check with Typos
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
     - name: Checkout Actions Repository
       uses: actions/checkout@v4
 
     - name: Check spelling of the entire repository
-      uses: crate-ci/typos@v1.38.1
+      uses: crate-ci/typos@80c8a4945eec0f6d464eaf9e65ed98ef085283d1 # v1.38.1

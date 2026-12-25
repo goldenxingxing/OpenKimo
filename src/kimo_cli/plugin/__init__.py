@@ -85,7 +85,7 @@ def inject_config(plugin_dir: Path, spec: PluginSpec, values: dict[str, str]) ->
 
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PluginError(f"Failed to read config file {config_path}: {exc}") from exc
     if not isinstance(config, dict):
         raise PluginError(f"Config file must be a JSON object: {config_path}")
@@ -95,10 +95,13 @@ def inject_config(plugin_dir: Path, spec: PluginSpec, values: dict[str, str]) ->
             raise PluginError(f"Host does not provide required inject key '{source_key}'")
         _set_nested(config, target_path, values[source_key])
 
-    config_path.write_text(
-        json.dumps(config, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        config_path.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except (OSError, UnicodeEncodeError) as exc:
+        raise PluginError(f"Failed to write config file {config_path}: {exc}") from exc
 
 
 def write_runtime(plugin_dir: Path, runtime: PluginRuntime) -> None:
@@ -106,15 +109,18 @@ def write_runtime(plugin_dir: Path, runtime: PluginRuntime) -> None:
     plugin_json_path = plugin_dir / PLUGIN_JSON
     try:
         data = json.loads(plugin_json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PluginError(f"Failed to read {plugin_json_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise PluginError(f"plugin.json must be an object in {plugin_json_path}")
     data["runtime"] = runtime.model_dump()
-    plugin_json_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        plugin_json_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except (OSError, UnicodeEncodeError) as exc:
+        raise PluginError(f"Failed to write {plugin_json_path}: {exc}") from exc
 
 
 def _set_nested(obj: dict[str, Any], dotted_path: str, value: object) -> None:

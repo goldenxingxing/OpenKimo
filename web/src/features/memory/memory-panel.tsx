@@ -88,7 +88,7 @@ function SuggestedTab({
   state: ReturnType<typeof useCandidates>;
 }) {
   const { t, i18n } = useTranslation(["memory", "common"]);
-  const { candidates, loading, error, promote, dismiss } = state;
+  const { candidates, loading, error, promote, dismiss, refresh } = state;
   const [busy, setBusy] = useState(false);
 
   const decide = async (action: () => Promise<void>, done: string) => {
@@ -104,13 +104,26 @@ function SuggestedTab({
     }
   };
 
-  if (loading) {
-    return (
-      <p className="text-sm text-muted-foreground">{t("common:states.loading")}</p>
-    );
-  }
-  if (error) return <p className="text-sm text-destructive">{error}</p>;
+  // The hook keeps the last loaded candidates when a refresh fails, so only
+  // take over the whole area when there is nothing to show yet.
   if (candidates.length === 0) {
+    if (loading) {
+      return (
+        <p className="text-sm text-muted-foreground">{t("common:states.loading")}</p>
+      );
+    }
+    if (error) {
+      return (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-destructive">{error}</p>
+          <div>
+            <Button size="sm" variant="outline" onClick={() => refresh()}>
+              <RefreshCcw className="mr-1 h-3.5 w-3.5" /> {t("common:actions.retry")}
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return (
       <p className="text-sm text-muted-foreground">
         {t("suggested.empty")}
@@ -120,6 +133,18 @@ function SuggestedTab({
 
   return (
     <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-end">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            refresh();
+          }}
+        >
+          <RefreshCcw className="mr-1 h-3.5 w-3.5" /> {t("refresh")}
+        </Button>
+      </div>
+      {error && <div className="text-sm text-red-500">{error}</div>}
       {candidates.map((c) => (
         <Card key={c.id}>
           <CardHeader className="flex flex-row items-center justify-between">
@@ -155,21 +180,40 @@ function PersistentTab() {
   const [newKind, setNewKind] = useState<MemoryKind>("user");
   const [newContent, setNewContent] = useState("");
   const [adding, setAdding] = useState(false);
+  const [pendingAdd, setPendingAdd] = useState<{
+    kind: MemoryKind;
+    content: string;
+  } | null>(null);
 
   const handleAdd = async () => {
     const trimmed = newContent.trim();
     if (!trimmed || adding) return;
     setAdding(true);
+    setPendingAdd({ kind: newKind, content: trimmed });
     try {
       await add(newKind, trimmed);
-      setNewContent("");
-      toast.success(t("persistent.added"));
     } catch (e) {
+      setPendingAdd(null);
       toast.error((e as Error).message);
     } finally {
       setAdding(false);
     }
   };
+
+  // `add` resolves even when its follow-up list refresh fails, so only clear
+  // the draft and report success once the entry shows up in the refreshed
+  // list (otherwise a retry would create a duplicate).
+  useEffect(() => {
+    if (!pendingAdd || adding) return;
+    const landed = entries.some(
+      (e) => e.kind === pendingAdd.kind && e.content === pendingAdd.content,
+    );
+    setPendingAdd(null);
+    if (landed) {
+      setNewContent("");
+      toast.success(t("persistent.added"));
+    }
+  }, [pendingAdd, adding, entries, t]);
 
   return (
     <div className="flex flex-col gap-3">
@@ -181,6 +225,7 @@ function PersistentTab() {
           <select
             className="rounded border px-2 py-1 text-sm"
             value={newKind}
+            disabled={adding}
             onChange={(e) => setNewKind(e.target.value as MemoryKind)}
           >
             {Object.entries(KIND_LABEL_KEYS).map(([k, labelKey]) => (
@@ -193,6 +238,7 @@ function PersistentTab() {
             value={newContent}
             onChange={(e) => setNewContent(e.target.value)}
             placeholder={t("persistent.placeholder")}
+            disabled={adding}
             rows={3}
           />
           <div className="flex justify-end">
@@ -248,6 +294,7 @@ function PersistentEntryItem({
   const { t, i18n } = useTranslation(["memory", "common"]);
   const [content, setContent] = useState(entry.content);
   const [busy, setBusy] = useState(false);
+  const [pendingSave, setPendingSave] = useState<string | null>(null);
   const busyRef = useRef(false);
   const dirty = content !== entry.content;
   const canSave = dirty && content.trim().length > 0;
@@ -263,17 +310,29 @@ function PersistentEntryItem({
     if (!trimmed || busy) return;
     busyRef.current = true;
     setBusy(true);
+    setPendingSave(trimmed);
     try {
       await onSave(trimmed);
-      setContent(trimmed);
-      toast.success(t("persistent.updated"));
+      setContent((previous) => (previous.trim() === trimmed ? trimmed : previous));
     } catch (e) {
+      setPendingSave(null);
       toast.error((e as Error).message);
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
   };
+
+  // `update` also resolves when its follow-up list refresh fails, which would
+  // leave entry.content stale. Report success only once the saved value is
+  // actually back in the entry list.
+  useEffect(() => {
+    if (pendingSave === null || busy) return;
+    setPendingSave(null);
+    if (entry.content === pendingSave) {
+      toast.success(t("persistent.updated"));
+    }
+  }, [pendingSave, busy, entry.content, t]);
 
   const handleDelete = async () => {
     setBusy(true);
@@ -297,7 +356,12 @@ function PersistentEntryItem({
           </span>
           <span className="font-mono">{entry.id.slice(0, 8)}</span>
         </div>
-        <Textarea value={content} onChange={(e) => setContent(e.target.value)} rows={3} />
+        <Textarea
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          disabled={busy}
+          rows={3}
+        />
         <div className="flex justify-end gap-2">
           <Button
             size="sm"

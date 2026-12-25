@@ -18,34 +18,36 @@ type BackendTemplate = {
   capture: (match: RegExpMatchArray) => Record<string, string>;
 };
 
+// Every pattern uses the `s` (dotAll) flag: the captured tail is free-form
+// text (e.g. rejection feedback) that can span multiple lines.
 const BACKEND_TEMPLATES: BackendTemplate[] = [
   {
-    pattern: /^Background task completed:\s*(.*)$/,
+    pattern: /^Background task completed:\s*(.*)$/s,
     key: "backend:bgTask.completed",
     capture: (m) => ({ desc: m[1] ?? "" }),
   },
   {
-    pattern: /^Background task failed:\s*(.*)$/,
+    pattern: /^Background task failed:\s*(.*)$/s,
     key: "backend:bgTask.failed",
     capture: (m) => ({ desc: m[1] ?? "" }),
   },
   {
-    pattern: /^Background task timed out:\s*(.*)$/,
+    pattern: /^Background task timed out:\s*(.*)$/s,
     key: "backend:bgTask.timedOut",
     capture: (m) => ({ desc: m[1] ?? "" }),
   },
   {
-    pattern: /^Background task killed:\s*(.*)$/,
+    pattern: /^Background task (?:stopped|killed):\s*(.*)$/s,
     key: "backend:bgTask.killed",
     capture: (m) => ({ desc: m[1] ?? "" }),
   },
   {
-    pattern: /^Background task lost:\s*(.*)$/,
+    pattern: /^Background task lost:\s*(.*)$/s,
     key: "backend:bgTask.lost",
     capture: (m) => ({ desc: m[1] ?? "" }),
   },
   {
-    pattern: /^Rejected:\s*(.*)$/,
+    pattern: /^Rejected:\s*(.*)$/s,
     key: "backend:approval.rejectedWithFeedback",
     capture: (m) => ({ feedback: m[1] ?? "" }),
   },
