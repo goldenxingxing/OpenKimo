@@ -109,7 +109,9 @@ const CATEGORY_ALIASES: Record<string, KnownCategoryId> = {
   office: "docs",
   documentation: "docs",
   compliance: "legal",
-  security: "legal",
+  // Matches the fallback `engineering` rule (\bsecurity\b); in SKILL.md
+  // frontmatter "security" means information security, not legal compliance.
+  security: "engineering",
   education: "learning",
   training: "learning",
   career: "learning",
@@ -196,15 +198,31 @@ const DISPLAY_NAME_SLUGS: Record<string, KnownCategoryId> = Object.fromEntries(
  * extra section.
  */
 export function resolveDeclaredCategory(declared: string): SkillCategoryId | null {
-  const slug = slugify(declared);
+  let slug = slugify(declared);
+  // Accept an id that already carries the prefix (`custom:foo`), so resolving
+  // an already-resolved id is idempotent instead of `custom:custom:foo`.
+  while (slug.startsWith(CUSTOM_PREFIX)) {
+    slug = slug.slice(CUSTOM_PREFIX.length);
+  }
   if (!slug) return null;
   if (CATEGORY_RANK.has(slug)) return slug as KnownCategoryId;
   return (
-    LABEL_SLUGS[slug] ??
-    DISPLAY_NAME_SLUGS[slug] ??
-    CATEGORY_ALIASES[slug] ??
+    ownLookup(LABEL_SLUGS, slug) ??
+    ownLookup(DISPLAY_NAME_SLUGS, slug) ??
+    ownLookup(CATEGORY_ALIASES, slug) ??
     `${CUSTOM_PREFIX}${slug}`
   );
+}
+
+/**
+ * Own-property lookup on a plain object.
+ *
+ * The slug is an untrusted value from SKILL.md frontmatter, so indexing a
+ * plain object directly would also return inherited members (`constructor`,
+ * `toString`, ...) and hand a function to the renderer as a category id.
+ */
+function ownLookup<T>(table: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
 }
 
 /**

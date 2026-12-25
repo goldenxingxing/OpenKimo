@@ -7,6 +7,7 @@ except ModuleNotFoundError as exc:
     ) from exc
 
 import copy
+import inspect
 import json
 import logging
 import re
@@ -346,7 +347,18 @@ class Anthropic:
                     case "thinking" | "redacted_thinking":
                         pass
         generation_kwargs: dict[str, Any] = {}
-        generation_kwargs.update(self._generation_kwargs)
+        # `None` in GenerationKwargs means "unset": forwarding it would send
+        # JSON null, which the Messages API rejects (e.g. max_tokens: null).
+        generation_kwargs.update(
+            {key: value for key, value in self._generation_kwargs.items() if value is not None}
+        )
+        if "max_tokens" not in generation_kwargs:
+            # max_tokens is required by the Messages API; omitting it would
+            # fail in the SDK's own argument check with a less clear message.
+            raise ChatProviderError(
+                "Anthropic requires max_tokens; pass an integer via default_max_tokens "
+                "or with_generation_kwargs(max_tokens=...)."
+            )
         betas: list[BetaFeatures] = generation_kwargs.pop("beta_features", None) or []
         extra_headers: dict[str, str] = {}
         if betas:
@@ -536,9 +548,13 @@ class Anthropic:
 
 class AnthropicStreamedMessage:
     def __init__(self, response: AnthropicMessage | AsyncStream[RawMessageStreamEvent]):
+        # Kept for aclose(): closing the generator before its first __anext__
+        # never enters the body, so `async with manager` inside it never runs.
+        self._stream_manager: AsyncStream[RawMessageStreamEvent] | None = None
         if isinstance(response, AnthropicMessage):
             self._iter = self._convert_non_stream_response(response)
         else:
+            self._stream_manager = response
             self._iter = self._convert_stream_response(response)
         self._id: str | None = None
         self._usage = Usage(input_tokens=0, output_tokens=0)
@@ -551,7 +567,19 @@ class AnthropicStreamedMessage:
         early — otherwise leaves the connection held until the GC finalizes
         this generator. `kosong.generate` calls this in a finally.
         """
-        await self._iter.aclose()
+        try:
+            await self._iter.aclose()
+        finally:
+            # Close the stream directly as well: the generator's `async with
+            # manager` only runs once iteration has started.
+            manager = self._stream_manager
+            self._stream_manager = None
+            if manager is not None:
+                close = getattr(manager, "close", None)
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
 
     def __aiter__(self) -> AsyncIterator[StreamedMessagePart]:
         return self

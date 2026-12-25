@@ -7,6 +7,8 @@ import os
 import threading
 from pathlib import Path
 
+_MISSING = object()
+
 
 class SessionMap:
     def __init__(self, path: Path) -> None:
@@ -20,7 +22,14 @@ class SessionMap:
             if self.path.exists():
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 # 合法 JSON 也可能是 null/list/数字；非对象一律回退空映射。
-                self._map = data if isinstance(data, dict) else {}
+                # 对象里也只保留字符串键值：非字符串的值（如数字/列表）会被
+                # 当成 session_id 拼进 WebSocket URL，按缺失处理更安全。
+                if isinstance(data, dict):
+                    self._map = {
+                        k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)
+                    }
+                else:
+                    self._map = {}
         except Exception as e:
             print(f"[session_map] load failed ({self.path}): {e}", flush=True)
             self._map = {}
@@ -37,7 +46,10 @@ class SessionMap:
             )
             os.replace(tmp, self.path)
         except Exception as e:
-            print(f"[session_map] persist failed: {e}")
+            print(f"[session_map] persist failed: {e}", flush=True)
+            # 写盘失败必须让调用方知道：以前吞掉异常会让内存与磁盘不一致，
+            # 例如 drop() 报成功但重启后旧映射又“复活”。
+            raise
 
     def get(self, key: str) -> str | None:
         with self._lock:
@@ -45,11 +57,25 @@ class SessionMap:
 
     def set(self, key: str, value: str) -> None:
         with self._lock:
+            previous = self._map.get(key, _MISSING)
             self._map[key] = value
-            self._save()
+            try:
+                self._save()
+            except Exception:
+                # 写盘失败则回滚内存，避免内存与磁盘各说各话。
+                if previous is _MISSING:
+                    self._map.pop(key, None)
+                else:
+                    self._map[key] = previous  # type: ignore[assignment]
+                raise
 
     def drop(self, key: str) -> None:
         with self._lock:
-            if key in self._map:
-                del self._map[key]
+            if key not in self._map:
+                return
+            previous = self._map.pop(key)
+            try:
                 self._save()
+            except Exception:
+                self._map[key] = previous
+                raise

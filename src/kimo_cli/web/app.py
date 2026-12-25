@@ -136,8 +136,14 @@ class _StaticCacheHeadersMiddleware:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 status: int = message.get("status", 500)
+                content_type = headers.get("content-type", "").lower()
                 if path.startswith("/assets/"):
-                    if 200 <= status < 300:
+                    # An extensionless /assets/<name> misses the static files
+                    # and falls through to the SPA shell (HTML, status 200). It
+                    # must keep the route's no-cache header: caching the HTML
+                    # shell at an /assets/ URL for a year breaks every later
+                    # deploy.
+                    if 200 <= status < 300 and not content_type.startswith("text/html"):
                         headers["cache-control"] = (
                             f"public, max-age={_IMMUTABLE_MAX_AGE}, immutable"
                         )
@@ -617,25 +623,25 @@ def run_web_server(
         if response != "I UNDERSTAND THE RISKS":
             raise RuntimeError("Aborted by user.")
 
+    configured_token = os.environ.get(ENV_SESSION_TOKEN) or None
     if dangerously_omit_auth:
         session_token = None
     elif auth_token:
         session_token = auth_token
+    elif configured_token:
+        # Honour a token the operator configured through the documented
+        # KIMO_WEB_SESSION_TOKEN env var instead of dropping or replacing it.
+        session_token = configured_token
     elif public_mode:
         session_token = secrets.token_urlsafe(32)
     else:
         session_token = None
 
-    if session_token:
-        os.environ[ENV_SESSION_TOKEN] = session_token
-    else:
-        os.environ.pop(ENV_SESSION_TOKEN, None)
-
     # Local-owner mode: a loopback deployment (127.0.0.1) may run without a
-    # login page.  Only for a local host with no explicit token — LAN/public
-    # deployments keep their auth.  create_app() reads this env in the uvicorn
-    # factory, so it must be set before uvicorn.run() starts.
-    enable_local_owner = local_owner and not public_mode and not auth_token
+    # login page.  Only for a local host with no effective token — LAN/public
+    # deployments keep their auth.  The token itself is handed to create_app
+    # directly (see below), never copied into the process environment.
+    enable_local_owner = local_owner and not public_mode and not session_token
     os.environ[ENV_LOCAL_OWNER] = "1" if enable_local_owner else "0"
 
     # Find available port first (needed for auto-populating origins)
@@ -794,8 +800,32 @@ def run_web_server(
     print_banner(banner_lines)
     # print(f"API docs available at {url}/docs")
 
+    app_target: Any
+    if reload:
+        # uvicorn's reloader re-imports an import-string factory in a child
+        # process, so the token has to travel through the environment there.
+        if session_token:
+            os.environ[ENV_SESSION_TOKEN] = session_token
+        else:
+            os.environ.pop(ENV_SESSION_TOKEN, None)
+        app_target = "kimo_cli.web.app:create_app"
+    else:
+        # Hand the token to create_app() through a closure instead of writing
+        # it to the process environment: worker and shell subprocesses inherit
+        # os.environ (get_clean_env copies it), so a token placed there would
+        # let any agent-run command read the master bearer credential.
+        if session_token is None:
+            # create_app() falls back to the env var; drop any inherited one so
+            # "no token" (including --no-auth) really means no token.
+            os.environ.pop(ENV_SESSION_TOKEN, None)
+
+        def _cli_app_factory() -> FastAPI:
+            return create_app(session_token=session_token, local_owner=enable_local_owner)
+
+        app_target = _cli_app_factory
+
     uvicorn.run(
-        "kimo_cli.web.app:create_app",
+        app_target,
         factory=True,
         host=host,
         port=actual_port,

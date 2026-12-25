@@ -132,15 +132,23 @@ async def step(
     """
 
     tool_calls: list[ToolCall] = []
-    tool_result_futures: dict[str, ToolResultFuture] = {}
+    # One future per tool call, by position — NOT keyed by tool_call.id: ids
+    # are not guaranteed unique within a response, and a dict keyed by id let
+    # a duplicate overwrite (and leak) the earlier call's future.
+    tool_result_futures: list[ToolResultFuture] = []
+    # Set once this step is aborting. A done callback that was already queued
+    # on the event loop before remove_done_callback() still runs, so the
+    # callback itself must stay quiet after an abort.
+    aborted = False
 
     def future_done_callback(future: ToolResultFuture):
-        if on_tool_result:
-            try:
-                result = future.result()
-                on_tool_result(result)
-            except asyncio.CancelledError:
-                return
+        if aborted or not on_tool_result:
+            return
+        try:
+            result = future.result()
+        except asyncio.CancelledError:
+            return
+        on_tool_result(result)
 
     async def on_tool_call(tool_call: ToolCall):
         tool_calls.append(tool_call)
@@ -150,10 +158,10 @@ async def step(
             future = ToolResultFuture()
             future.add_done_callback(future_done_callback)
             future.set_result(result)
-            tool_result_futures[tool_call.id] = future
         else:
-            result.add_done_callback(future_done_callback)
-            tool_result_futures[tool_call.id] = result
+            future = result
+            future.add_done_callback(future_done_callback)
+        tool_result_futures.append(future)
 
     try:
         result = await generate(
@@ -171,10 +179,20 @@ async def step(
         # anything else out of generate() — an on_message_part callback
         # raising, a provider error nobody mapped, a conversion failure —
         # left the tool tasks running with no one awaiting them.
-        for future in tool_result_futures.values():
+        aborted = True
+        for future in tool_result_futures:
             future.remove_done_callback(future_done_callback)
             future.cancel()
-        await asyncio.gather(*tool_result_futures.values(), return_exceptions=True)
+        # Drain shielded: a second cancellation while waiting must not
+        # interrupt the children's own cleanup (e.g. subprocess teardown) or
+        # replace the exception we are about to re-raise.
+        if tool_result_futures:
+            drain = asyncio.gather(*tool_result_futures, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
         raise
 
     for tool_call in result.undispatched_tool_calls:
@@ -184,7 +202,7 @@ async def step(
         future.set_result(
             ToolResult(tool_call_id=tool_call.id, return_value=_truncated_tool_call_error())
         )
-        tool_result_futures[tool_call.id] = future
+        tool_result_futures.append(future)
 
     return StepResult(
         result.id,
@@ -223,8 +241,8 @@ class StepResult:
     tool_calls: list[ToolCall]
     """All the tool calls generated in this step."""
 
-    _tool_result_futures: dict[str, ToolResultFuture]
-    """@private The futures of the results of the spawned tool calls."""
+    _tool_result_futures: list[ToolResultFuture]
+    """@private The futures of the results, positionally parallel to `tool_calls`."""
 
     trace_id: str | None = None
     """The ``x-trace-id`` response header of the request, if the provider exposes it."""
@@ -234,18 +252,20 @@ class StepResult:
 
     async def tool_results(self) -> list[ToolResult]:
         """All the tool results returned by corresponding tool calls."""
-        if not self._tool_result_futures:
+        futures = [future for future in self._tool_result_futures if future is not None]
+        if not futures:
             return []
 
         try:
             results: list[ToolResult] = []
-            for tool_call in self.tool_calls:
-                future = self._tool_result_futures[tool_call.id]
+            # Positional: the future for a call sits at the call's own index,
+            # so duplicate tool_call ids still map to their own futures.
+            for future in futures:
                 result = await future
                 results.append(result)
             return results
         finally:
             # one exception should cancel all the futures to avoid hanging tasks
-            for future in self._tool_result_futures.values():
+            for future in futures:
                 future.cancel()
-            await asyncio.gather(*self._tool_result_futures.values(), return_exceptions=True)
+            await asyncio.gather(*futures, return_exceptions=True)

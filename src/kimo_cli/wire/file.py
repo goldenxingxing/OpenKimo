@@ -63,25 +63,35 @@ def parse_wire_file_line(line: str) -> WireFileMetadata | WireMessageRecord:
 @dataclass(slots=True)
 class WireFile:
     path: Path
-    protocol_version: str = WIRE_PROTOCOL_VERSION
+    protocol_version: str | None = None
     #: Optional epoch lease (see kimo_cli.session_lease). When set, every
     #: append re-checks the lease; a lost lease aborts the write instead of
     #: letting a stale worker fork the transcript.
     lease: SessionLease | None = None
 
     def __post_init__(self) -> None:
+        explicit = self.protocol_version
         if self.path.exists():
             version = _load_protocol_version(self.path)
-            self.protocol_version = version if version is not None else WIRE_PROTOCOL_LEGACY_VERSION
+            if version is not None:
+                self.protocol_version = version
+            elif _file_is_blank(self.path):
+                # An empty (0-byte or whitespace-only) file was never written
+                # in the legacy format; header records appended to it use the
+                # current version.
+                self.protocol_version = explicit or WIRE_PROTOCOL_VERSION
+            else:
+                self.protocol_version = explicit or WIRE_PROTOCOL_LEGACY_VERSION
         else:
-            self.protocol_version = WIRE_PROTOCOL_VERSION
+            # A caller-supplied version for a new file is kept, not discarded.
+            self.protocol_version = explicit or WIRE_PROTOCOL_VERSION
 
     def __str__(self) -> str:
         return str(self.path)
 
     @property
     def version(self) -> str:
-        return self.protocol_version
+        return self.protocol_version or WIRE_PROTOCOL_VERSION
 
     def is_empty(self) -> bool:
         if not self.path.exists():
@@ -101,26 +111,25 @@ class WireFile:
         return True
 
     async def iter_records(self) -> AsyncIterator[WireMessageRecord]:
+        # Read/decode failures (OSError, UnicodeDecodeError) propagate: callers
+        # replay history and must be able to tell a truncated read from EOF
+        # instead of announcing a partial transcript as complete. Only
+        # unparseable individual lines are skipped.
         if not self.path.exists():
             return
-        try:
-            async with aiofiles.open(self.path, encoding="utf-8") as f:
-                async for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        parsed = parse_wire_file_line(line)
-                    except Exception:
-                        logger.exception(
-                            "Failed to parse line in wire file {file}:", file=self.path
-                        )
-                        continue
-                    if isinstance(parsed, WireFileMetadata):
-                        continue
-                    yield parsed
-        except Exception:
-            logger.exception("Failed to read wire file {file}:", file=self.path)
+        async with aiofiles.open(self.path, encoding="utf-8") as f:
+            async for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = parse_wire_file_line(line)
+                except (ValidationError, ValueError):
+                    logger.exception("Failed to parse line in wire file {file}:", file=self.path)
+                    continue
+                if isinstance(parsed, WireFileMetadata):
+                    continue
+                yield parsed
 
     async def append_message(self, msg: WireMessage, *, timestamp: float | None = None) -> None:
         record = WireMessageRecord.from_wire_message(
@@ -136,11 +145,15 @@ class WireFile:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if sys.platform.startswith("win"):
                 # Windows has no fcntl; fall back to the old racy path.
-                needs_header = not self.path.exists() or self.path.stat().st_size == 0
+                size = self.path.stat().st_size if self.path.exists() else 0
                 with self.path.open(mode="a", encoding="utf-8") as f:
-                    if needs_header:
-                        metadata = WireFileMetadata(protocol_version=self.protocol_version)
+                    if size == 0:
+                        metadata = WireFileMetadata(protocol_version=self.version)
                         f.write(_dump_line(metadata))
+                    elif not _ends_with_newline(self.path):
+                        # A crash-truncated last line must not swallow the next
+                        # record by being concatenated with it.
+                        f.write("\n")
                     f.write(data)
             else:
                 # Run synchronous file locking + I/O in a thread to avoid
@@ -174,13 +187,21 @@ class WireFile:
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            os.lseek(fd, 0, os.SEEK_SET)
-            first = os.read(fd, 1)
-            has_header = first == b"{"  # header is a JSON object
-            os.lseek(fd, 0, os.SEEK_END)
-            if not has_header:
-                metadata = WireFileMetadata(protocol_version=self.protocol_version)
+            size = os.lseek(fd, 0, os.SEEK_END)
+            if size == 0:
+                # Only a genuinely empty file gets a header: it is the only
+                # one we know is in the current format. A header appended at
+                # EOF of a non-empty file was never seen by version detection.
+                metadata = WireFileMetadata(protocol_version=self.version)
                 os.write(fd, _dump_line(metadata).encode("utf-8"))
+            else:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    # Keep the new record on its own line when the previous
+                    # write was truncated without a trailing newline.
+                    os.lseek(fd, 0, os.SEEK_END)
+                    os.write(fd, b"\n")
+                os.lseek(fd, 0, os.SEEK_END)
             os.write(fd, data.encode("utf-8"))
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -191,9 +212,29 @@ def _dump_line(model: BaseModel) -> str:
     return json.dumps(model.model_dump(mode="json"), ensure_ascii=False) + "\n"
 
 
+def _file_is_blank(path: Path) -> bool:
+    """True when the file has no non-whitespace line (0 bytes included)."""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            return not any(line.strip() for line in f)
+    except OSError:
+        return True
+
+
+def _ends_with_newline(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) == b"\n"
+    except OSError:
+        return False
+
+
 def _load_protocol_version(path: Path) -> str | None:
     try:
-        with path.open(encoding="utf-8") as f:
+        # errors="replace": a corrupt byte later in the file must not stop the
+        # metadata header on the first line from being read.
+        with path.open(encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:

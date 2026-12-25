@@ -8,7 +8,7 @@ import {
 } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import type { ComponentProps } from "react";
-import { createContext, memo, useContext, useEffect, useState } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
 import { Streamdown } from "streamdown";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -75,13 +75,11 @@ export const Reasoning = memo(
     });
 
     const [hasAutoClosed, setHasAutoClosed] = useState(false);
-    const [hasStreamed, setHasStreamed] = useState(false);
     const [startTime, setStartTime] = useState<number | null>(null);
 
     // Track duration when streaming starts and ends
     useEffect(() => {
       if (isStreaming) {
-        setHasStreamed(true);
         if (startTime === null) {
           setStartTime(Date.now());
         }
@@ -91,35 +89,49 @@ export const Reasoning = memo(
       }
     }, [isStreaming, startTime, setDuration]);
 
-    // Auto-open when streaming starts, auto-close when streaming ends (once only)
-    useEffect(() => {
-      if (
-        !disableAutoClose &&
-        defaultOpen &&
-        !isStreaming &&
-        hasStreamed &&
-        isOpen &&
-        !hasAutoClosed
-      ) {
-        // Add a small delay before closing to allow user to see the content
-        const timer = setTimeout(() => {
-          setIsOpen(false);
-          setHasAutoClosed(true);
-        }, AUTO_CLOSE_DELAY);
+    // Auto-close when streaming ends (once only).
+    // Only the streaming -> finished transition arms the timer: re-running on
+    // `isOpen` or `disableAutoClose` changes used to close a panel the user
+    // had reopened, or one that was remounted for a finished message.
+    const wasStreamingRef = useRef(isStreaming);
+    const isOpenRef = useRef(isOpen);
+    isOpenRef.current = isOpen;
+    const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-        return () => clearTimeout(timer);
+    useEffect(() => {
+      const wasStreaming = wasStreamingRef.current;
+      wasStreamingRef.current = isStreaming;
+      if (isStreaming || !wasStreaming) {
+        return;
       }
-    }, [
-      isStreaming,
-      isOpen,
-      defaultOpen,
-      setIsOpen,
-      hasAutoClosed,
-      hasStreamed,
-      disableAutoClose,
-    ]);
+      if (disableAutoClose || !defaultOpen || hasAutoClosed || !isOpenRef.current) {
+        return;
+      }
+      // Add a small delay before closing to allow user to see the content
+      const timer = setTimeout(() => {
+        autoCloseTimerRef.current = null;
+        setIsOpen(false);
+        setHasAutoClosed(true);
+      }, AUTO_CLOSE_DELAY);
+      autoCloseTimerRef.current = timer;
+
+      return () => {
+        clearTimeout(timer);
+        if (autoCloseTimerRef.current === timer) {
+          autoCloseTimerRef.current = null;
+        }
+      };
+    }, [isStreaming, defaultOpen, disableAutoClose, hasAutoClosed, setIsOpen]);
 
     const handleOpenChange = (newOpen: boolean) => {
+      if (newOpen) {
+        // A user-initiated open consumes the pending auto-close so the panel is
+        // never closed under the user a moment after they opened it.
+        if (autoCloseTimerRef.current !== null) {
+          clearTimeout(autoCloseTimerRef.current);
+          autoCloseTimerRef.current = null;
+        }
+      }
       setIsOpen(newOpen);
     };
 
@@ -210,6 +222,7 @@ export type ReasoningContentProps = ComponentProps<
 
 export const ReasoningContent = memo(
   ({ className, children, ...props }: ReasoningContentProps) => {
+    const { isStreaming } = useReasoning();
     const escaped = escapeHtmlOutsideCodeBlocks(children);
     return (
       <CollapsibleContent
@@ -225,6 +238,8 @@ export const ReasoningContent = memo(
           components={streamdownComponents}
           rehypePlugins={safeRehypePlugins}
           remarkPlugins={safeRemarkPlugins}
+          mode={isStreaming ? "streaming" : "static"}
+          parseIncompleteMarkdown={isStreaming}
         >
           {escaped}
         </Streamdown>

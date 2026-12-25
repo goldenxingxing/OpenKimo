@@ -14,13 +14,14 @@ on:
     types: [created, edited]
 
 concurrency:
-  group: translator-${{ github.event.issue.number || github.event.discussion.number || github.ref }}
+  group: translator-${{ github.event.issue.number || github.event.discussion.number || github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
   translate:
-    # Never react to our own (or other bots') writes back to issues/comments.
-    if: github.actor != 'github-actions[bot]'
+    # Never react to our own or any other bot's writes back to issues/comments
+    # (github-actions[bot], dependabot[bot], renovate[bot], ...).
+    if: github.event.sender.type != 'Bot'
     permissions:
       issues: write
       discussions: write

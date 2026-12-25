@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { login as apiLogin, logout as apiLogout, getMe } from "../lib/api/apis/AuthApi";
 import type { UserInfo } from "../lib/api/apis/AuthApi";
+import { clearAuthToken } from "../lib/auth";
 import { onSessionExpired } from "../lib/session-expiry";
 
 const CURRENT_USER_KEY = "kimo_current_user";
@@ -94,6 +95,8 @@ export function useAuth(): UseAuthReturn {
       lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
       setCurrentUser(null);
       saveUser(null);
+      // A stored Bearer token would otherwise re-authenticate the next /me.
+      clearAuthToken();
     };
 
     const revalidate = () => {
@@ -135,17 +138,28 @@ export function useAuth(): UseAuthReturn {
     // not log the freshly authenticated user straight back out.
     lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
     const user = await apiLogin(username, password);
+    // A /me started while the login was pending (slow request, device sleep)
+    // must not be allowed to overwrite the freshly logged-in user.
+    lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
     setCurrentUser(user);
     saveUser(user);
   }, []);
 
   const logout = useCallback(async (): Promise<void> => {
+    // Sign out locally first: apiLogout() is a fetch with no timeout, and a
+    // hung connection must not leave the user logged in. Bumping the check id
+    // here also invalidates any /me in flight (or one a focus revalidation
+    // starts while the server call is pending).
+    lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
+    setCurrentUser(null);
+    saveUser(null);
+    clearAuthToken();
     try {
       await apiLogout();
     } finally {
+      // Another /me may have been issued around the logout call; keep the user
+      // signed out regardless of its answer.
       lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
-      setCurrentUser(null);
-      saveUser(null);
     }
   }, []);
 

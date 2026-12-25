@@ -78,6 +78,24 @@ export function deriveActivityStatus({
   errorMessage,
   t,
 }: DeriveActivityStatusParams): ActivityDetail {
+  // Handle error state first: an unresolved approval left behind by a failed
+  // turn must not mask the error behind "Waiting for approval...".
+  if (chatStatus === "error") {
+    return {
+      status: "error",
+      description: errorMessage || t("chat:activity.errorFallback"),
+    };
+  }
+
+  // History replay - not AI thinking. A replayed (or reconnect-preserved)
+  // approval is not pending user input yet.
+  if (isReplayingHistory) {
+    return {
+      status: "processing",
+      description: t("chat:activity.loadingHistory"),
+    };
+  }
+
   // Check for pending approval requests (search from end for efficiency)
   if (findPendingApproval(messages)) {
     return {
@@ -94,14 +112,6 @@ export function deriveActivityStatus({
     };
   }
 
-  // Handle error state
-  if (chatStatus === "error") {
-    return {
-      status: "error",
-      description: errorMessage || t("chat:activity.errorFallback"),
-    };
-  }
-
   // Handle submitted state (waiting for first response)
   if (chatStatus === "submitted" || isAwaitingFirstResponse) {
     return {
@@ -112,14 +122,6 @@ export function deriveActivityStatus({
 
   // Handle streaming state
   if (chatStatus === "streaming") {
-    // History replay - not AI thinking
-    if (isReplayingHistory) {
-      return {
-        status: "processing",
-        description: t("chat:activity.loadingHistory"),
-      };
-    }
-
     // Parked on a blocking background wait (TaskOutput): the turn is idle
     // in practice — the user may send a message at any time — so show the
     // same awaiting-input state as an idle session, not "running tool".
@@ -168,6 +170,7 @@ function findPendingApproval(messages: LiveMessage[]): LiveMessage["toolCall"] |
     if (
       msg.toolCall?.approval &&
       !msg.toolCall.approval.resolved &&
+      !msg.toolCall.approval.submitted &&
       msg.toolCall.state === "approval-requested"
     ) {
       return msg.toolCall;
@@ -177,21 +180,41 @@ function findPendingApproval(messages: LiveMessage[]): LiveMessage["toolCall"] |
 }
 
 /**
- * Finds the most recent tool call that is in progress.
- * Active states are: "input-streaming" (streaming input) or "input-available" (executing).
+ * Finds the most recent tool call that is in progress, bounded to the current
+ * turn (the messages after the latest user message).
+ *
+ * Stopping at the turn boundary matters: a failed turn only clears
+ * `isStreaming` and leaves tool calls in "input-available", and reconnect
+ * reconciliation rewrites orphaned approvals to `approval.resolved: true`.
+ * Scanning all of history would surface those stale calls while the next turn
+ * is thinking.
  */
 function findActiveToolCall(messages: LiveMessage[]): LiveMessage["toolCall"] | null {
   // Iterate from the end to find the most recent active tool
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (
-      msg.toolCall &&
-      (msg.toolCall.state === "input-streaming" ||
-        msg.toolCall.state === "input-available") &&
-      msg.role === "assistant"
-    ) {
-      return msg.toolCall;
+    if (msg.role === "user") {
+      // Earlier turns are history; their tools are not running.
+      return null;
     }
+    if (!msg.toolCall || msg.role !== "assistant") {
+      continue;
+    }
+    if (
+      msg.toolCall.state !== "input-streaming" &&
+      msg.toolCall.state !== "input-available"
+    ) {
+      continue;
+    }
+    // A finished message (isStreaming === false) no longer has running tools.
+    if (msg.isStreaming === false) {
+      continue;
+    }
+    // An already answered approval / question means the tool is not executing.
+    if (msg.toolCall.approval?.resolved || msg.toolCall.question?.resolved) {
+      continue;
+    }
+    return msg.toolCall;
   }
   return null;
 }
@@ -315,7 +338,7 @@ export const ToolbarActivityIndicator = memo(function ToolbarActivityIndicatorCo
       aria-live="polite"
       aria-atomic="true"
       className={cn(
-        "flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium border select-none transition-colors",
+        "flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium border select-none transition-colors min-w-0 max-w-full overflow-hidden",
         !(isActive || isError ) && "bg-transparent text-muted-foreground border-transparent",
         isActive && "bg-transparent text-muted-foreground border-border/60",
         isError && "bg-transparent text-red-500 border-red-500/30",
@@ -323,7 +346,7 @@ export const ToolbarActivityIndicator = memo(function ToolbarActivityIndicatorCo
       )}
     >
       {/* Status dot with optional pulse */}
-      <div className="relative flex items-center justify-center">
+      <div className="relative flex items-center justify-center shrink-0">
         {(isActive || isError) && (
           <motion.div
             className={cn(
@@ -356,7 +379,8 @@ export const ToolbarActivityIndicator = memo(function ToolbarActivityIndicatorCo
         initial={{ opacity: 0, y: -4 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.15 }}
-        className="whitespace-nowrap"
+        className="min-w-0 truncate"
+        title={description}
       >
         {description}
       </motion.span>

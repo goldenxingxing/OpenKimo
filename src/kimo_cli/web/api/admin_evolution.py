@@ -44,6 +44,10 @@ def _validate_id(value: str) -> str:
 
 _job: dict[str, Any] | None = None
 _background_tasks: set[asyncio.Task[None]] = set()
+# Set synchronously (no await in between) by adopt_proposal while a rename is
+# running in the threadpool; _start_job refuses to launch a job meanwhile so an
+# adoption and a propose/verify run never mutate the shared baseline together.
+_adoption_in_progress = False
 
 
 async def _default_spawner(coro: Any) -> None:
@@ -80,6 +84,13 @@ async def _start_job(kind: str, proposal_id: str | None, coro: Any) -> JobStatus
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             detail=f"An evolution job is already running ({_job['kind']}); wait for it to finish.",
+        )
+    if _adoption_in_progress:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="An adoption is in progress; wait for it to finish.",
         )
     _job = {
         "status": "running",
@@ -242,9 +253,12 @@ async def get_evidence(
 
 def _rationale_excerpt(entry: library.Entry, width: int = 400) -> str:
     p = entry.proposal_md_path
-    if not p.exists():
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        # One unreadable or concurrently removed PROPOSAL.md must degrade to
+        # an empty rationale instead of failing the whole listing.
         return ""
-    text = p.read_text(encoding="utf-8", errors="replace")
     if "## Rationale" in text:
         text = text.split("## Rationale", 1)[1]
         text = text.split("##", 1)[0]
@@ -344,13 +358,24 @@ async def set_switch(
     # leaves a busy session running its current turn and defers the restart
     # to when it goes idle.
     if runner is not None:
-        summary = await runner.restart_running_workers(reason="config_update", force=False)
-        logger.info(
-            "Self-evolution switch {enabled}; restarted {n} worker(s) (skipped {b} busy)",
-            enabled=body.enabled,
-            n=len(summary.restarted_session_ids),
-            b=len(summary.skipped_busy_session_ids),
-        )
+        try:
+            summary = await runner.restart_running_workers(reason="config_update", force=False)
+        except Exception:
+            # The new switch value is already persisted and audited above; a
+            # failed worker restart must not turn the response into a 500 that
+            # implies the toggle did not apply. Log it and return the persisted
+            # overview so the client sees the saved value.
+            logger.exception(
+                "Self-evolution switch {enabled} saved, but restarting running workers failed",
+                enabled=body.enabled,
+            )
+        else:
+            logger.info(
+                "Self-evolution switch {enabled}; restarted {n} worker(s) (skipped {b} busy)",
+                enabled=body.enabled,
+                n=len(summary.restarted_session_ids),
+                b=len(summary.skipped_busy_session_ids),
+            )
     return await get_overview(admin={})
 
 
@@ -413,31 +438,65 @@ async def adopt_proposal(
     proposal_id: str,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
+    global _adoption_in_progress
     proposal_id = _validate_id(proposal_id)
     config = await _gate_config()
     del config
-    evidence_path = library.verify_runs_dir() / proposal_id / "evidence.json"
-    if not await asyncio.to_thread(evidence_path.exists):
+    # Adoption moves files and mutates the shared baseline, so it must not run
+    # alongside propose/verify (which read the same state) or another adopt.
+    # Checked and flagged without yielding, so the two cannot interleave.
+    if _job is not None and _job["status"] == "running":
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            detail="No verification evidence. Run verify and review evidence.json before adopting.",
+            detail=(
+                f"An evolution job is running ({_job['kind']}); wait for it to finish "
+                "before adopting."
+            ),
         )
-    actor = _actor(admin)
-
-    def _adopt() -> int:
-        library.adopt_proposal(proposal_id, evidence_path, actor=actor)
-        # Re-read N from the state adopt_proposal just wrote, in the same
-        # worker, so the answer matches the write.
-        return library.current_generation_n()
-
+    if _adoption_in_progress:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="Another adoption is already in progress."
+        )
+    _adoption_in_progress = True
     try:
-        # adopt_proposal copies the artifact, rewrites proposal state and
-        # appends to the ledger — blocking file I/O kept off the event loop.
-        generation_n = await asyncio.to_thread(_adopt)
-    except FileNotFoundError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except FileExistsError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        evidence_path = library.verify_runs_dir() / proposal_id / "evidence.json"
+        if not await asyncio.to_thread(evidence_path.exists):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=(
+                    "No verification evidence. Run verify and review evidence.json before adopting."
+                ),
+            )
+        actor = _actor(admin)
+
+        def _adopt() -> int:
+            library.adopt_proposal(proposal_id, evidence_path, actor=actor)
+            # Re-read N from the state adopt_proposal just wrote, in the same
+            # worker, so the answer matches the write.
+            return library.current_generation_n()
+
+        try:
+            # adopt_proposal copies the artifact, rewrites proposal state and
+            # appends to the ledger — blocking file I/O kept off the event loop.
+            generation_n = await asyncio.to_thread(_adopt)
+        except FileNotFoundError as exc:
+            # Losing a rename() race for the same id surfaces as a missing
+            # source; that is a conflict, not a missing proposal.
+            if await asyncio.to_thread((library.adopted_dir() / proposal_id).is_dir):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail=f"Proposal already adopted: {proposal_id}",
+                ) from exc
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=f"Adoption conflicted with another filesystem change: {exc}",
+            ) from exc
+    finally:
+        _adoption_in_progress = False
     return {
         "adopted": proposal_id,
         "generation_current": generation_n,

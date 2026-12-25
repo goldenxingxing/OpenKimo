@@ -20,13 +20,29 @@ cd "$root"
 # either.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 
-if ! command -v uv >/dev/null 2>&1; then
-    echo "pre-commit: uv not found, skipping lint. Install uv or use --no-verify." >&2
+# Ruff runs on its own, never through `uv run`: that syncs the uv workspace,
+# whose member packages/carryover is a submodule a plain `git clone` leaves
+# empty (the sync aborts before ruff starts), and it would download the whole
+# dependency set just to lint. Order: the project venv's binary, then an
+# isolated version-pinned tool run, then whatever ruff is already on PATH.
+RUFF_PIN="ruff==0.14.14"
+
+if [ -x .venv/bin/ruff ]; then
+    run_ruff() { .venv/bin/ruff "$@"; }
+elif command -v uv >/dev/null 2>&1; then
+    run_ruff() { uv tool run --from "$RUFF_PIN" ruff "$@"; }
+elif command -v ruff >/dev/null 2>&1; then
+    run_ruff() { ruff "$@"; }
+else
+    echo "pre-commit: ruff not found, skipping lint. Install ruff or use --no-verify." >&2
     exit 0
 fi
 
 echo "pre-commit: ruff"
-# --no-sync skips installing the project environment, so a fresh clone has
-# no ruff and every commit fails to spawn it. Plain `uv run` syncs on demand.
-uv run --locked ruff check src tests benchmarks
-uv run --locked ruff format --check src tests benchmarks
+run_ruff check src tests benchmarks
+run_ruff format --check src tests benchmarks
+
+# The same error-only pass as `make check-kimo-cli` and ci.yml: syntax errors
+# (E9) and undefined names (F82) outside the paths linted above.
+echo "pre-commit: ruff (errors only: app packaging scripts .github/scripts)"
+run_ruff check --select E9,F63,F7,F82 app packaging scripts .github/scripts
