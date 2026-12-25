@@ -110,7 +110,7 @@ async def test_turn_started_during_awaits_rejects_and_restores_disk_defaults() -
         return SimpleNamespace(default_model="old", default_thinking=False)
 
     def save_config(cfg: Any) -> None:
-        saved.append(SimpleNamespace(cfg.__dict__))
+        saved.append(SimpleNamespace(**cfg.__dict__))
 
     with (
         patch("kimo_cli.acp.server.create_llm", side_effect=create),
@@ -139,7 +139,7 @@ async def test_late_check_passes_when_no_turn_started() -> None:
         return SimpleNamespace(default_model="old", default_thinking=False)
 
     def save_config(cfg: Any) -> None:
-        saved.append(SimpleNamespace(cfg.__dict__))
+        saved.append(SimpleNamespace(**cfg.__dict__))
 
     with (
         patch("kimo_cli.acp.server.create_llm", return_value=new_llm),
