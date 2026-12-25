@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -159,9 +159,76 @@ class BackgroundTaskStore:
     def _write_runtime_under_lock(self, task_id: str, runtime: TaskRuntime, *, fsync: bool) -> None:
         # A stale launch/recover/heartbeat snapshot must never resurrect or
         # replace a terminal state. The lock makes this check-and-write atomic.
-        if is_terminal_status(self.read_runtime(task_id).status):
-            return
-        atomic_json_write(runtime.model_dump(mode="json"), self.runtime_path(task_id), fsync=fsync)
+        #
+        # Read the file strictly here instead of going through `read_runtime`,
+        # whose fallback is a non-terminal default: that fallback fails open and
+        # would let a stale snapshot overwrite a terminal runtime after a
+        # transient read error (or a corrupted file).
+        path = self.runtime_path(task_id)
+        if path.exists():
+            try:
+                current: TaskRuntime | None = TaskRuntime.model_validate_json(
+                    path.read_text(encoding="utf-8")
+                )
+            except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
+                current = None
+                if not is_terminal_status(runtime.status):
+                    logger.warning(
+                        "Refusing to overwrite unreadable task runtime with a non-terminal "
+                        "snapshot for task {task_id}: {error}",
+                        task_id=task_id,
+                        error=exc,
+                    )
+                    return
+                # A terminal state cannot resurrect anything, so it may replace
+                # an unreadable runtime (e.g. `recover` marking a task `lost`).
+                logger.warning(
+                    "Replacing unreadable task runtime with terminal state {status} for "
+                    "task {task_id}: {error}",
+                    task_id=task_id,
+                    status=runtime.status,
+                    error=exc,
+                )
+            if current is not None and is_terminal_status(current.status):
+                return
+        atomic_json_write(runtime.model_dump(mode="json"), path, fsync=fsync)
+
+    def update_runtime(
+        self,
+        task_id: str,
+        mutator: Callable[[TaskRuntime], TaskRuntime | None],
+        *,
+        fsync: bool = True,
+    ) -> TaskRuntime | None:
+        """Read, mutate and write the runtime inside ``_runtime_lock``.
+
+        Callers that read the runtime before entering the lock lose concurrent
+        heartbeat/progress updates from another writer. ``mutator`` receives the
+        freshly read state and returns the new state (or ``None`` to skip the
+        write). Returns the written state, or ``None`` when nothing was written
+        (terminal task or a skipped mutation).
+        """
+        with self._runtime_lock(task_id):
+            path = self.runtime_path(task_id)
+            if path.exists():
+                try:
+                    current = TaskRuntime.model_validate_json(path.read_text(encoding="utf-8"))
+                except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
+                    logger.warning(
+                        "Skipping runtime update for unreadable task {task_id}: {error}",
+                        task_id=task_id,
+                        error=exc,
+                    )
+                    return None
+            else:
+                current = TaskRuntime()
+            if is_terminal_status(current.status):
+                return None
+            updated = mutator(current)
+            if updated is None:
+                return None
+            self._write_runtime_under_lock(task_id, updated, fsync=fsync)
+            return updated
 
     def read_runtime(self, task_id: str) -> TaskRuntime:
         path = self.runtime_path(task_id)
@@ -181,12 +248,11 @@ class BackgroundTaskStore:
         path = self.control_path(task_id)
         if not path.exists():
             return TaskControl()
-        return _read_json_model(
-            path,
-            TaskControl,
-            fallback=TaskControl(),
-            artifact="task control",
-        )
+        # An existing-but-unreadable control.json must not degrade to the
+        # "no kill requested" default: callers make one-shot terminal-state
+        # decisions from it, so a transient error would turn a killed task into
+        # a completed one. Propagate instead of failing open.
+        return TaskControl.model_validate_json(path.read_text(encoding="utf-8"))
 
     def write_consumer(self, task_id: str, consumer: TaskConsumerState) -> None:
         atomic_json_write(consumer.model_dump(mode="json"), self.consumer_path(task_id))
@@ -195,12 +261,10 @@ class BackgroundTaskStore:
         path = self.consumer_path(task_id)
         if not path.exists():
             return TaskConsumerState()
-        return _read_json_model(
-            path,
-            TaskConsumerState,
-            fallback=TaskConsumerState(),
-            artifact="task consumer state",
-        )
+        # Falling back to empty defaults here resets
+        # `delivered_wiki_checkpoint_keys`; callers write the result back, which
+        # would permanently erase the delivery dedupe history. Propagate instead.
+        return TaskConsumerState.model_validate_json(path.read_text(encoding="utf-8"))
 
     def wiki_evidence_path(self, task_id: str) -> Path:
         return self.task_path(task_id) / self.WIKI_EVIDENCE_FILE
@@ -273,18 +337,22 @@ class BackgroundTaskStore:
                 status=status,
             )
 
+        bounded_max_bytes = max(max_bytes, 0)
         with path.open("rb") as f:
             f.seek(0, os.SEEK_END)
             total_size = f.tell()
             bounded_offset = min(max(offset, 0), total_size)
             f.seek(bounded_offset)
-            content = f.read(max_bytes)
+            content = f.read(bounded_max_bytes)
+            # Position after the read is the real cursor; computing it from
+            # `len(content)` after continuation-byte stripping below would
+            # rewind the cursor onto bytes already consumed.
+            next_offset = f.tell()
 
         if bounded_offset > 0:
             # Same orphan-continuation guard as tail_output.
             while content and (content[0] & 0xC0) == 0x80:
                 content = content[1:]
-        next_offset = bounded_offset + len(content)
         return TaskOutputChunk(
             task_id=task_id,
             offset=bounded_offset,

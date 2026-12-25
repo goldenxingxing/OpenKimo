@@ -24,6 +24,37 @@ _COMBINATOR_KEYS = (
 )
 
 
+def _merge_ref_siblings(node: JsonDict, ref: JsonDict) -> JsonDict:
+    """Combine an inlined `ref` with the sibling keywords that sat next to `$ref`.
+
+    A plain ``dict.update`` let the target clobber sibling annotations (a
+    field-level ``description`` was lost to the model's docstring) and dropped
+    sibling constraints (``required`` / ``properties``) entirely. Here the
+    sibling's own keywords win for annotations, while list/dict constraints
+    from both sides are merged so nothing is discarded.
+    """
+    merged: JsonDict = dict(ref)
+    for key, value in node.items():
+        if key == "$ref":
+            continue
+        existing = merged.get(key)
+        if (
+            key in ("required", "prefixItems")
+            and isinstance(value, list)
+            and isinstance(existing, list)
+        ):
+            merged[key] = list(existing) + [v for v in value if v not in existing]
+        elif (
+            key in ("properties", "patternProperties", "$defs", "definitions")
+            and isinstance(value, dict)
+            and isinstance(existing, dict)
+        ):
+            merged[key] = {**existing, **value}
+        else:
+            merged[key] = value
+    return merged
+
+
 def deref_json_schema(schema: JsonDict) -> JsonDict:
     """Expand local `$ref` entries in a JSON Schema without infinite recursion."""
     # Work on a deep copy so we never mutate the caller's schema.
@@ -34,22 +65,49 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
         if pointer in ("#", "#/"):
             # Root pointer refers to the whole schema itself, not an empty key.
             return root
-        parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.lstrip("#/").split("/")]
+        # Strip exactly the leading "#" and the single "/" separator; a
+        # `lstrip("#/")` also ate meaningful leading empty tokens ("#//foo")
+        # and mistook plain-name fragments for pointers.
+        fragment = pointer.removeprefix("#")
+        if fragment.startswith("/"):
+            fragment = fragment[1:]
+        parts = [p.replace("~1", "/").replace("~0", "~") for p in fragment.split("/")]
         current: JsonType = root
         try:
             for part in parts:
                 if isinstance(current, dict):
                     current = current[part]
+                elif isinstance(current, list):
+                    # RFC 6901 indexes arrays with non-negative integers.
+                    if not part.isdigit() or (len(part) > 1 and part.startswith("0")):
+                        raise ValueError
+                    current = current[int(part)]
                 else:
                     raise ValueError
             return current
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, IndexError, TypeError, ValueError):
             raise ValueError(f"Unable to resolve reference path: {pointer}") from None
 
-    # Refs we are in the middle of inlining, and the ones that turned out to
-    # point back into themselves.
+    def find_anchor(node: JsonType, name: str) -> JsonDict | None:
+        """Find the subschema declaring ``$anchor`` / ``$dynamicAnchor`` == name."""
+        if isinstance(node, dict):
+            if node.get("$anchor") == name or node.get("$dynamicAnchor") == name:
+                return node
+            for value in node.values():
+                found = find_anchor(value, name)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = find_anchor(value, name)
+                if found is not None:
+                    return found
+        return None
+
+    # Refs we are in the middle of inlining, and the ones left standing in the
+    # output (pointing back into themselves, or unresolvable).
     expanding: list[str] = []
-    cyclic: set[str] = set()
+    unresolved: set[str] = set()
 
     def traverse(node: JsonType, root: JsonDict) -> JsonType:
         """Recursively traverse every node to inline local references."""
@@ -57,21 +115,29 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
             # Replace local ``$ref`` entries with their referenced payload.
             if "$ref" in node and isinstance(node["$ref"], str):
                 ref_path = node["$ref"]
-                if ref_path.startswith("#"):
-                    if ref_path in expanding:
-                        # A self-referential schema — a tree node whose
-                        # children are nodes. Inlining it never terminates, so
-                        # leave the `$ref` standing and keep `$defs` below for
-                        # it to point at. Without this the whole function blew
-                        # the stack, taking the tool's registration with it.
-                        cyclic.add(ref_path)
-                        # Return a shallow copy so inlining a `$ref` that sits
-                        # inside its own target (e.g. root `$ref: "#"`) never
-                        # mutates the very dict stored inside `ref` and creates
-                        # a circular Python object graph.
-                        return dict(node)
+                is_pointer = ref_path == "#" or ref_path.startswith("#/")
+                if is_pointer or ref_path.startswith("#"):
+                    target: JsonType | None = None
+                    if is_pointer:
+                        if ref_path in expanding:
+                            # A self-referential schema — a tree node whose
+                            # children are nodes. Inlining it never terminates, so
+                            # leave the `$ref` standing and keep `$defs` below for
+                            # it to point at. Without this the whole function blew
+                            # the stack, taking the tool's registration with it.
+                            unresolved.add(ref_path)
+                        else:
+                            target = resolve_pointer(root, ref_path)
+                    else:
+                        # Plain-name fragment ($anchor / $dynamicAnchor).
+                        if ref_path not in expanding:
+                            target = find_anchor(root, ref_path[1:])
+                        if target is None:
+                            unresolved.add(ref_path)
+                    if target is None:
+                        # Keep the `$ref` (and whatever else the node carries).
+                        return {k: traverse(v, root) for k, v in node.items()}
                     # Resolve the local reference target.
-                    target = resolve_pointer(root, ref_path)
                     # Recursively inline the target in case it contains more refs.
                     expanding.append(ref_path)
                     try:
@@ -81,12 +147,17 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
                     if not isinstance(ref, dict):
                         msg = "Local $ref must resolve to a JSON object"
                         raise TypeError(msg)
-                    node.pop("$ref")
-                    node.update(ref)
-                    return node
+                    # Rebuild the node as a fresh dict rather than mutating it:
+                    # `node` may be part of `full_schema`, which `root` still
+                    # uses for pointer resolution. Sibling keywords are
+                    # traversed too, otherwise a local `$ref` nested in them
+                    # stays unexpanded while `$defs` gets dropped below.
+                    siblings = traverse({k: v for k, v in node.items() if k != "$ref"}, root)
+                    return _merge_ref_siblings(cast(JsonDict, siblings), ref)
                 else:
-                    # Ignore remote references such as http://...
-                    return node
+                    # Ignore remote references such as http://..., but still
+                    # traverse the node's own subschemas.
+                    return {k: traverse(v, root) for k, v in node.items()}
 
             # Traverse the remaining mapping entries.
             return {k: traverse(v, root) for k, v in node.items()}
@@ -101,8 +172,9 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
     resolved = cast(JsonDict, traverse(full_schema, full_schema))
 
     # Remove the definition buckets to keep the resolved schema minimal —
-    # unless a cycle left a `$ref` behind that still needs them.
-    if not cyclic:
+    # unless a `$ref` was left standing (a cycle, or an unresolvable fragment)
+    # that still needs them.
+    if not unresolved:
         resolved.pop("$defs", None)
         resolved.pop("definitions", None)
 
@@ -179,6 +251,28 @@ def _recurse_schema(node: JsonType) -> None:
         branches = node.get(key)
         if isinstance(branches, list):
             for value in branches:
+                _normalize_property(value)
+
+    # Conditional subschemas are containers, not properties: recurse into them
+    # without forcing a `type` onto the conditional itself. `if` is left alone:
+    # `test_ensure_property_types_leaves_combinators_alone` pins the current
+    # output for `if.properties.*`, so changing it needs that test updated.
+    for key in ("not", "then", "else"):
+        subschema = node.get(key)
+        if isinstance(subschema, dict):
+            _recurse_schema(subschema)
+
+    dependent = node.get("dependentSchemas")
+    if isinstance(dependent, dict):
+        for value in dependent.values():
+            _recurse_schema(value)
+
+    # `$ref` properties are left untouched, so the definitions they point at
+    # must be walked too — otherwise enum-only definitions stay untyped.
+    for key in ("$defs", "definitions"):
+        defs = node.get(key)
+        if isinstance(defs, dict):
+            for value in defs.values():
                 _normalize_property(value)
 
 

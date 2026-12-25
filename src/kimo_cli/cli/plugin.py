@@ -12,6 +12,33 @@ from kimo_cli.plugin import PluginError
 cli = typer.Typer(help="Manage plugins.")
 
 
+# Bounds for zip extraction: a malicious or corrupt archive must not fill the
+# disk before failing.
+_MAX_ZIP_ENTRIES = 5000
+_MAX_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+
+
+def _looks_like_git_url(target: str) -> bool:
+    """Whether ``target`` should be handled as a git repository URL."""
+    if target.startswith("ssh://"):
+        return True
+    if "://" not in target and "@" in target and ":" in target:
+        # SCP-like shorthand such as git@bitbucket.org:org/repo.
+        user_host, _, rest = target.partition(":")
+        if "@" in user_host and "/" not in user_host and rest:
+            return True
+    if target.startswith(("https://", "http://")):
+        return (
+            ".git/" in target
+            or target.endswith(".git")
+            or "github.com/" in target
+            or "github.com:" in target
+            or "gitlab.com/" in target
+            or "gitlab.com:" in target
+        )
+    return False
+
+
 def _parse_git_url(target: str) -> tuple[str, str | None, str | None]:
     """Parse a git URL into (clone_url, subpath, branch).
 
@@ -42,24 +69,30 @@ def _parse_git_url(target: str) -> tuple[str, str | None, str | None]:
 
     if scp_prefix is not None:
         segments = [s for s in scp_path.split("/") if s]
-        if len(segments) < 2:
-            return target, None, None
-        owner_repo = "/".join(segments[:2])
-        clone_url = f"{scp_prefix}:{owner_repo}"
+        base = f"{scp_prefix}:"
     else:
         # Path 2: GitHub/GitLab short URL (no .git)
         parsed = urlparse(target)
         segments = [s for s in parsed.path.split("/") if s]
-        if len(segments) < 2:
-            return target, None, None
+        base = f"{parsed.scheme}://{parsed.netloc}/"
 
-        owner_repo = "/".join(segments[:2])
-        clone_url = f"{parsed.scheme}://{parsed.netloc}/{owner_repo}"
-    rest_segments = segments[2:]
+    # GitLab inserts an unambiguous `/-/` segment between the project path
+    # (which may be a nested group, e.g. group/subgroup/repo) and the rest of
+    # the browser URL. Split there instead of assuming owner/repo is 2 segments.
+    if "-" in segments:
+        split_at = segments.index("-")
+        project_segments = segments[:split_at]
+        rest_segments = segments[split_at + 1 :]
+        min_project_segments = 1
+    else:
+        project_segments = segments[:2]
+        rest_segments = segments[2:]
+        min_project_segments = 2
 
-    # GitLab uses /-/tree/{branch}/, strip leading "-"
-    if rest_segments and rest_segments[0] == "-":
-        rest_segments = rest_segments[1:]
+    if len(project_segments) < min_project_segments:
+        return target, None, None
+
+    clone_url = base + "/".join(project_segments)
 
     # Strip tree/{branch}/ prefix and extract branch
     branch: str | None = None
@@ -83,16 +116,39 @@ def _extract_zip_to_plugin(zip_path: Path, tmp: Path) -> tuple[Path, Path]:
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            for member in zf.namelist():
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_ENTRIES:
+                shutil.rmtree(tmp, ignore_errors=True)
+                typer.echo(f"Error: zip contains too many entries: {len(infos)}", err=True)
+                raise typer.Exit(1)
+            total_size = sum(info.file_size for info in infos)
+            if total_size > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                shutil.rmtree(tmp, ignore_errors=True)
+                typer.echo(
+                    f"Error: zip expands to {total_size} bytes, refusing to extract",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            for info in infos:
+                member = info.filename
                 member_path = (tmp / member).resolve()
                 if not member_path.is_relative_to(tmp.resolve()):
                     shutil.rmtree(tmp, ignore_errors=True)
                     typer.echo(f"Error: zip contains unsafe path: {member}", err=True)
                     raise typer.Exit(1)
             zf.extractall(tmp)
-    except zipfile.BadZipFile as exc:
+    except typer.Exit:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
         shutil.rmtree(tmp, ignore_errors=True)
         typer.echo(f"Error: invalid zip archive: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        # Encrypted members raise RuntimeError, unsupported compression methods
+        # raise NotImplementedError, corrupt streams raise zlib.error/EOFError,
+        # and a full disk raises OSError. All of them must clean up `tmp`.
+        shutil.rmtree(tmp, ignore_errors=True)
+        typer.echo(f"Error: failed to extract zip archive: {exc}", err=True)
         raise typer.Exit(1) from exc
 
     for candidate in [tmp] + sorted(tmp.iterdir()):
@@ -130,7 +186,9 @@ def _resolve_source(target: str) -> tuple[Path, Path | None]:
                 with zip_path.open("wb") as f:
                     for chunk in resp.iter_bytes():
                         f.write(chunk)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, OSError) as exc:
+            # OSError covers local write failures (disk full, permissions) while
+            # streaming the archive to disk; both must clean up `tmp`.
             shutil.rmtree(tmp, ignore_errors=True)
             typer.echo(f"Error: download failed: {exc}", err=True)
             raise typer.Exit(1) from exc
@@ -140,15 +198,10 @@ def _resolve_source(target: str) -> tuple[Path, Path | None]:
         return plugin_dir, cleanup
 
     # Git URL
-    if target.startswith(("https://", "git@", "http://")) and (
-        ".git/" in target
-        or target.endswith(".git")
-        or "github.com/" in target
-        or "github.com:" in target
-        or "gitlab.com/" in target
-        or "gitlab.com:" in target
-    ):
+    if _looks_like_git_url(target):
         import subprocess
+
+        from kimo_cli.utils.subprocess_env import get_noninteractive_env
 
         clone_url, subpath, branch = _parse_git_url(target)
 
@@ -162,8 +215,10 @@ def _resolve_source(target: str) -> tuple[Path, Path | None]:
             result = subprocess.run(
                 clone_cmd,
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 timeout=300,  # 5 minutes for git clone
+                env=get_noninteractive_env(),
             )
         except subprocess.TimeoutExpired:
             shutil.rmtree(tmp, ignore_errors=True)

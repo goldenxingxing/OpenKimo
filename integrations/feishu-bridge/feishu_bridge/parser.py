@@ -17,14 +17,23 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .feishu_api import FeishuAPI
 
+logger = logging.getLogger(__name__)
+
 # base64 超过该长度（约 1.9MB 原图）不内联，改存盘。
 _MAX_B64_INLINE = 2_500_000
+
+# 单个附件/图片落盘上限（50MB），超限不写盘。
+_MAX_MEDIA_BYTES = 50 * 1024 * 1024
+# media_dir 保留期（天）：超期的旧文件在下次保存时清理，避免磁盘无限增长。
+_MEDIA_RETENTION_DAYS = 7
 
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
 _AUDIO_SUFFIXES = {".wav", ".mp3", ".opus", ".m4a", ".aac", ".ogg"}
@@ -106,6 +115,14 @@ class MessageParser:
                     await self._handle_image(
                         message_id, str(seg.get("image_key", "")), parts, text_bits
                     )
+                elif tag == "media":
+                    await self._handle_attachment(
+                        message_id,
+                        str(seg.get("file_key", "")),
+                        str(seg.get("file_name", "")) or "video.mp4",
+                        parts,
+                        text_bits,
+                    )
             # 顶层 files 附件（新结构，视频/文件都在这里）——核心修复
             for f in content.get("files") or []:
                 if not isinstance(f, dict):
@@ -151,7 +168,14 @@ class MessageParser:
                     t = str(seg.get("text", ""))
                     line += f"{t}({href})" if href else t
                 elif tag == "at":
-                    line += str(seg.get("name", ""))
+                    # 富文本 post 的 at 段把展示名放在 user_name；name 是纯文本消息用的字段。
+                    mentioned = str(seg.get("user_name") or seg.get("name") or "")
+                    if not mentioned and str(seg.get("user_id", "")).lower() in (
+                        "all",
+                        "@_all",
+                    ):
+                        mentioned = "@all"
+                    line += f"@{mentioned}" if mentioned else ""
             if line.strip():
                 text_bits.append(line)
 
@@ -165,7 +189,13 @@ class MessageParser:
     ) -> None:
         if not image_key:
             return
-        data = await self.api.download_message_resource(message_id, image_key, "image")
+        try:
+            data = await self.api.download_message_resource(message_id, image_key, "image")
+        except Exception as exc:
+            # 传输超时 / 连接错误 / 取 token 失败会抛异常而非返回 None；
+            # 单张图降级，不能让整次解析失败。
+            logger.warning("failed to download image %s: %s", image_key, exc)
+            data = None
         if not data:
             text_bits.append("[图片下载失败]")
             return
@@ -178,6 +208,9 @@ class MessageParser:
                 }
             )
         else:
+            if len(data) > _MAX_MEDIA_BYTES:
+                text_bits.append(f"[图片体积 {len(data)} 字节超过上限，未保存]")
+                return
             ext = _MIME_SUFFIXES.get(_sniff_image_mime(b64), ".jpg")
             path = self._save(data, f"image{ext}")
             text_bits.append(
@@ -194,9 +227,17 @@ class MessageParser:
     ) -> None:
         if not file_key:
             return
-        data = await self.api.download_message_resource(message_id, file_key, "file")
+        try:
+            data = await self.api.download_message_resource(message_id, file_key, "file")
+        except Exception as exc:
+            # 同 _handle_image：下载异常逐附件降级，其余段落继续解析。
+            logger.warning("failed to download attachment %s: %s", file_key, exc)
+            data = None
         if not data:
             text_bits.append(f"[附件 {file_name} 下载失败]")
+            return
+        if len(data) > _MAX_MEDIA_BYTES:
+            text_bits.append(f"[附件 {file_name} 体积 {len(data)} 字节超过上限，未保存]")
             return
         path = self._save(data, file_name)
         suffix = Path(file_name).suffix.lower()
@@ -222,4 +263,19 @@ class MessageParser:
         safe = safe_stem + suffix
         path = self.media_dir / f"{uuid.uuid4().hex[:8]}_{safe}"
         path.write_bytes(data)
+        self._prune_media()
         return str(path)
+
+    def _prune_media(self) -> None:
+        """Drop media files older than the retention window (best effort)."""
+        cutoff = time.time() - _MEDIA_RETENTION_DAYS * 86400
+        try:
+            entries = list(self.media_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                continue
