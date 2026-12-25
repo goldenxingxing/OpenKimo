@@ -8,6 +8,7 @@ answer with a single JSON object — never prose around it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -20,6 +21,7 @@ from kosong.message import Message
 from kosong.tooling.empty import EmptyToolset
 
 from kimo_cli.evolution import library
+from kimo_cli.utils.frontmatter import parse_frontmatter, strip_frontmatter
 from kimo_cli.utils.logging import logger
 
 EDITOR_SYSTEM_PROMPT = """You are the self-evolution editor of an AI agent harness.
@@ -141,6 +143,30 @@ def _validate_editor_payload(
     )
 
 
+def _validate_skill_body(name: str, content: str) -> None:
+    """Reject a SKILL.md the runtime would not load as this very skill.
+
+    The proposal's ``skills/`` directory is exposed to verification via
+    ``KIMO_EVOLUTION_SKILLS_DIR``. A skill that fails to parse is silently
+    skipped at discovery time and one that declares another name is registered
+    elsewhere, so either would be verified without ever taking effect.
+    """
+    try:
+        frontmatter = parse_frontmatter(content)
+    except ValueError as exc:
+        raise ValueError(f"Editor produced skill {name!r} with invalid frontmatter: {exc}") from exc
+    if frontmatter is None:
+        raise ValueError(f"Editor produced skill {name!r} without YAML frontmatter")
+    declared = frontmatter.get("name")
+    if declared != name:
+        raise ValueError(f"Editor produced skill {name!r} whose frontmatter name is {declared!r}")
+    description = frontmatter.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError(f"Editor produced skill {name!r} without a description")
+    if not strip_frontmatter(content).strip():
+        raise ValueError(f"Editor produced skill {name!r} with an empty body")
+
+
 def _parse_editor_output(text: str) -> dict:
     """Extract the first JSON object from the model output, tolerating fences."""
     text = text.strip()
@@ -184,8 +210,10 @@ async def propose(
         raise ValueError("limit must be greater than 0")
     library.require_enabled(config)
 
-    records = _evidence_records()
-    groups = library.task_groups(records, pattern=task_pattern)
+    # The scan reads every session record on disk; keep it off the event loop
+    # that also serves admin API requests.
+    records = await asyncio.to_thread(_evidence_records)
+    groups = await asyncio.to_thread(library.task_groups, records, pattern=task_pattern)
     if not groups:
         raise RuntimeError(
             "No replayable task evidence found"
@@ -238,6 +266,21 @@ async def propose(
     # Validate the payload before anything touches the disk: a rejection here
     # must not leave an empty proposal directory behind.
     system_append, skills = _validate_editor_payload(obj.get("system_append"), obj.get("skills"))
+
+    # Whitespace-only content is no change: normalize before the empty check so
+    # it cannot write a blank file and still burn a verification run.
+    system_append = system_append.strip() if system_append is not None else None
+    if not system_append:
+        system_append = None
+    if skills is not None:
+        validated: dict[str, str] = {}
+        for name, content in skills.items():
+            body = content.strip()
+            if not body:
+                continue
+            _validate_skill_body(name, body)
+            validated[name] = body
+        skills = validated or None
 
     if not system_append and not skills:
         raise RuntimeError(

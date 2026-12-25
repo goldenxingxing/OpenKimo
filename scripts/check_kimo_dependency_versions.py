@@ -27,12 +27,18 @@ def load_project_version(pyproject_path: Path) -> str:
 
 
 def find_pinned_dependency(deps: list[str], name: str) -> str | None:
-    pattern = re.compile(rf"^{re.escape(name)}(?:\[[^\]]+\])?(.+)$")
+    # The trailing lookahead keeps a longer distribution name that merely starts
+    # with `name` (e.g. `kosong-extra==1.0`) from matching.
+    pattern = re.compile(rf"^{re.escape(name)}(?:\[[^\]]+\])?(?![A-Za-z0-9_.-])(.+)$")
     for dep in deps:
+        if not isinstance(dep, str):
+            continue
         match = pattern.match(dep)
         if not match:
             continue
-        spec = match.group(1).strip()
+        # Drop any PEP 508 environment marker (`; python_version >= "3.12"`)
+        # before reading the pinned version.
+        spec = match.group(1).split(";", 1)[0].strip()
         pinned = re.match(r"^==\s*(.+)$", spec)
         if pinned:
             return pinned.group(1)
@@ -57,6 +63,12 @@ def main() -> int:
     if not isinstance(deps, list):
         print(
             f"error: project.dependencies must be a list in {args.root_pyproject}",
+            file=sys.stderr,
+        )
+        return 1
+    if any(not isinstance(dep, str) for dep in deps):
+        print(
+            f"error: project.dependencies must contain only strings in {args.root_pyproject}",
             file=sys.stderr,
         )
         return 1

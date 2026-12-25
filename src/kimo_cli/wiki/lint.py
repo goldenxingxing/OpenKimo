@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -25,6 +26,8 @@ LintCode = Literal[
 _WIKILINK = re.compile(r"\[\[([^\[\]]+)\]\]")
 _CONFLICT = re.compile(r"(?im)^##+\s+Conflict\s*$|^<{7}")
 _CLAIM = re.compile(r"(?m)^(?!\s*#)(?:\s*[-*]\s+)?(.{24,})$")
+_MAX_RELATED_PATHS = 8
+_CLAIM_EXCERPT_LEN = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,13 +88,16 @@ def lint_snapshot(
     for source_path, page in all_pages.items():
         for target in _WIKILINK.findall(page.body):
             target_path = f"{target}.md"
-            if target_path in valid_paths:
+            # A self-link does not connect the page to the rest of the Wiki.
+            if target_path in valid_paths and target_path != source_path:
                 inbound[target_path].add(source_path)
 
     body_hashes: dict[str, list[str]] = defaultdict(list)
     claims: dict[str, list[str]] = defaultdict(list)
     for logical_path, page in sorted(pages.items()):
-        for target in _WIKILINK.findall(page.body):
+        # Report each missing target once per page; repeated mentions carry no
+        # extra information (issues have no line numbers).
+        for target in sorted(set(_WIKILINK.findall(page.body))):
             target_path = f"{target}.md"
             if target_path not in valid_paths:
                 issues.append(
@@ -159,19 +165,38 @@ def _append_duplicates(
     *,
     code: Literal["duplicate_hash", "duplicate_claim"],
 ) -> None:
-    for paths in groups.values():
+    for group_key, paths in groups.items():
         unique = tuple(sorted(set(paths)))
         if len(unique) < 2:
             continue
+        # Name the shared content so findings from different duplicate groups
+        # on the same page stay distinguishable, and cap related_paths so a
+        # large group cannot blow up the serialized report.
+        if code == "duplicate_claim":
+            fingerprint = hashlib.sha256(group_key.encode("utf-8")).hexdigest()[:8]
+            match_hint = f"{fingerprint}: {_excerpt(group_key)}"
+        else:
+            match_hint = group_key[:19]
         for logical_path in unique:
+            others = tuple(path for path in unique if path != logical_path)
             issues.append(
                 LintIssue(
                     code=code,
                     logical_path=logical_path,
-                    detail=f"duplicate content also appears in {len(unique) - 1} page(s)",
-                    related_paths=tuple(path for path in unique if path != logical_path),
+                    detail=(
+                        f"duplicate content also appears in {len(unique) - 1} page(s)"
+                        f" (group {match_hint})"
+                    ),
+                    related_paths=others[:_MAX_RELATED_PATHS],
                 )
             )
+
+
+def _excerpt(text: str, limit: int = _CLAIM_EXCERPT_LEN) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1] + "\u2026"
 
 
 def _append_provenance_issues(
@@ -180,9 +205,15 @@ def _append_provenance_issues(
     sources: list[SourceRef],
     resolve_source: Callable[[SourceRef], Path | None],
 ) -> None:
+    seen: set[tuple[str, str, str]] = set()
     for source in sources:
         if source.kind != "workspace-file":
             continue
+        key = (str(source.workspace_id), source.path or "", source.content_hash)
+        if key in seen:
+            continue
+        seen.add(key)
+        label = f"{source.workspace_id}:{source.path}"
         try:
             resolved = resolve_source(source)
         except (OSError, ValueError):
@@ -192,7 +223,7 @@ def _append_provenance_issues(
                 LintIssue(
                     code="missing_provenance",
                     logical_path=logical_path,
-                    detail=f"workspace source is unavailable: {source.workspace_id}",
+                    detail=f"workspace source is unavailable: {label}",
                 )
             )
             continue
@@ -203,7 +234,7 @@ def _append_provenance_issues(
                 LintIssue(
                     code="missing_provenance",
                     logical_path=logical_path,
-                    detail=f"workspace source cannot be read: {source.workspace_id}",
+                    detail=f"workspace source cannot be read: {label}",
                 )
             )
             continue
@@ -212,6 +243,6 @@ def _append_provenance_issues(
                 LintIssue(
                     code="stale_provenance",
                     logical_path=logical_path,
-                    detail=f"workspace source hash changed: {source.workspace_id}",
+                    detail=f"workspace source hash changed: {label}",
                 )
             )

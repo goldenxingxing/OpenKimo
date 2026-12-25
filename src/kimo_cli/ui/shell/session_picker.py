@@ -77,6 +77,8 @@ class SessionPickerApp:
         self._scope: SessionScope = "current"
         self._sessions: list[Session] = []
         self._reload_version: int = 0
+        self._loading: bool = False
+        self._load_error: str | None = None
 
         self._radio_list = RadioList[str](
             values=[(_EMPTY_SESSION_ID, "Loading...")],
@@ -104,6 +106,8 @@ class SessionPickerApp:
     async def run(self) -> tuple[str, KaosPath] | None:
         """Run the picker and return ``(session_id, work_dir)``, or *None*."""
         await self._load_sessions()
+        self._loading = False
+        self._load_error = None
         self._sync_radio_list()
         result = await self._app.run_async()
         if result is None:
@@ -144,6 +148,12 @@ class SessionPickerApp:
         self._sessions = sessions
 
     def _build_values(self) -> list[tuple[str, str]]:
+        if self._loading:
+            # Never rebuild selectable rows from `_sessions` while a reload is in
+            # flight: it still holds the previous scope's sessions.
+            return [(_EMPTY_SESSION_ID, "Loading...")]
+        if self._load_error is not None:
+            return [(_EMPTY_SESSION_ID, self._load_error)]
         sessions = filter_sessions(self._sessions, self._query)
         if not sessions:
             label = "No matching sessions." if self._query else "No sessions found."
@@ -205,8 +215,17 @@ class SessionPickerApp:
         scope_label = "current directory" if self._scope == "current" else "all directories"
         total = len(self._sessions)
         shown = len(filter_sessions(self._sessions, self._query))
-        selected = self._radio_list._selected_index + 1  # pyright: ignore[reportPrivateUsage]
-        count = f"{shown} of {total}" if shown != total else f"{total}"
+        current_value = self._radio_list.current_value
+        if current_value is None or current_value == _EMPTY_SESSION_ID:
+            selected = 0
+        else:
+            selected = self._radio_list._selected_index + 1  # pyright: ignore[reportPrivateUsage]
+        if self._loading:
+            count = "loading"
+        elif self._load_error is not None:
+            count = "unavailable"
+        else:
+            count = f"{shown} of {total}" if shown != total else f"{total}"
         return [
             ("class:header.title", f" SESSIONS ({selected} selected · {count}) "),
             ("class:header.meta", f" [{scope_label}] "),
@@ -237,6 +256,9 @@ class SessionPickerApp:
         @kb.add("enter", eager=True)
         def _select(event: KeyPressEvent) -> None:
             value = self._radio_list.current_value
+            if value is None or value == _EMPTY_SESSION_ID:
+                # Placeholder rows (loading / empty / error) are not selectable.
+                return
             event.app.exit(result=value)
 
         @kb.add("c-a", eager=True)
@@ -283,7 +305,9 @@ class SessionPickerApp:
     async def _reload_and_refresh(self, app: Application[str | None]) -> None:
         version = self._reload_version
 
-        # Show loading state
+        # Show loading state; filter edits are ignored until this reload settles.
+        self._loading = True
+        self._load_error = None
         self._radio_list.values = [(_EMPTY_SESSION_ID, "Loading...")]
         self._radio_list.current_value = _EMPTY_SESSION_ID
         self._radio_list._selected_index = 0  # pyright: ignore[reportPrivateUsage]
@@ -295,6 +319,11 @@ class SessionPickerApp:
             logger.exception("Failed to reload sessions")
             if version != self._reload_version:
                 return
+            # Drop the previous scope's sessions so they are not offered under
+            # the new scope; show a non-selectable error row instead.
+            self._sessions = []
+            self._loading = False
+            self._load_error = "Failed to load sessions."
             self._sync_radio_list()
             app.invalidate()
             return
@@ -302,6 +331,8 @@ class SessionPickerApp:
         if version != self._reload_version:
             return  # stale reload; a newer toggle already started
 
+        self._loading = False
+        self._load_error = None
         self._sync_radio_list()
         app.invalidate()
 

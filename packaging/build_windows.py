@@ -99,9 +99,7 @@ PY_STANDALONE_URL = (
 # and shipped. Upstream publishes no .sha256 sidecar for this asset; re-derive
 # on a version bump with:
 #   curl -sL "<PY_STANDALONE_URL>" | shasum -a 256
-PY_STANDALONE_SHA256 = (
-    "346dfbcb95171dd6d1275e6f8cb2e656cc15cb054c399ae54db57bfad4b1a60f"
-)
+PY_STANDALONE_SHA256 = "346dfbcb95171dd6d1275e6f8cb2e656cc15cb054c399ae54db57bfad4b1a60f"
 # Pinned busybox-w32 build, shipped as the fallback shell for machines without
 # Git for Windows. The "w64u" variant is the 64-bit Unicode one — without
 # Unicode support busybox mangles non-ASCII paths and output. Checksum is
@@ -124,6 +122,7 @@ LEGACY_BUILTIN_ASSET_SHA256 = [
 
 
 # ---- config ---------------------------------------------------------------
+
 
 @dataclass
 class BuildConfig:
@@ -154,7 +153,9 @@ def _slugify(name: str) -> str:
 def _read_toml(p: Path) -> dict:
     if not p.exists():
         return {}
-    return tomllib.loads(p.read_text())
+    # TOML is always UTF-8; Path.read_text() would use the host locale codec
+    # (cp936/cp1252 on Windows) and mangle non-ASCII values like the copyright.
+    return tomllib.loads(p.read_text(encoding="utf-8"))
 
 
 def _kimo_version() -> str:
@@ -172,32 +173,52 @@ def parse_args(argv: list[str]) -> BuildConfig:
         description="Build OpenKimo Windows installer (.exe).",
     )
     parser.add_argument("--app-name", default=bapp.get("name", "OpenKimo"))
-    parser.add_argument("--version", default=None,
-                        help="Marketing version; defaults to kimo-cli pyproject.")
-    parser.add_argument("--build-number", default=None,
-                        help="Build number; defaults to today's date + serial.")
-    parser.add_argument("--copyright",
-                        default=bapp.get("copyright",
-                                         "© 2026 OpenKimo Contributors. Apache License 2.0."))
+    parser.add_argument(
+        "--version", default=None, help="Marketing version; defaults to kimo-cli pyproject."
+    )
+    parser.add_argument(
+        "--build-number", default=None, help="Build number; defaults to today's date + serial."
+    )
+    parser.add_argument(
+        "--copyright",
+        default=bapp.get("copyright", "© 2026 OpenKimo Contributors. Apache License 2.0."),
+    )
     parser.add_argument("--icon", default=bapp.get("icon", "icon.png"))
     parser.add_argument("--logo", default=bapp.get("logo", bapp.get("icon", "icon.png")))
-    parser.add_argument(
-        "--favicon", default=bapp.get("favicon", bapp.get("icon", "icon.png"))
-    )
+    parser.add_argument("--favicon", default=bapp.get("favicon", bapp.get("icon", "icon.png")))
     parser.add_argument("--brand-name", default=bbrand.get("brand_name"))
     parser.add_argument("--page-title", default=bbrand.get("page_title"))
     parser.add_argument("--py-version", default=bpy.get("version", "3.12"))
-    parser.add_argument("--output-dir", default="../dist-win",
-                        help="Where the .exe installer is written.")
-    parser.add_argument("--skip-frontend", action="store_true",
-                        help="Skip the npm install + npm run build step.")
-    parser.add_argument("--skip-python-runtime", action="store_true",
-                        help="Reuse the already-downloaded/extracted python "
-                             "standalone runtime under runtime-staging/python/.")
-    parser.add_argument("--skip-installer", action="store_true",
-                        help="Skip the Inno Setup invocation; just stage the "
-                             "runtime tree and (on Windows) build the launcher.")
+    parser.add_argument(
+        "--output-dir", default="../dist-win", help="Where the .exe installer is written."
+    )
+    parser.add_argument(
+        "--skip-frontend", action="store_true", help="Skip the npm install + npm run build step."
+    )
+    parser.add_argument(
+        "--skip-python-runtime",
+        action="store_true",
+        help="Reuse the already-downloaded/extracted python "
+        "standalone runtime under runtime-staging/python/.",
+    )
+    parser.add_argument(
+        "--skip-installer",
+        action="store_true",
+        help="Skip the Inno Setup invocation; just stage the "
+        "runtime tree and (on Windows) build the launcher.",
+    )
     args = parser.parse_args(argv)
+
+    # The bundled interpreter is pinned to PY_STANDALONE_VERSION, so a different
+    # --py-version would silently produce an installer with another Python.
+    if args.py_version != PY_STANDALONE_VERSION and not PY_STANDALONE_VERSION.startswith(
+        f"{args.py_version}."
+    ):
+        parser.error(
+            f"--py-version {args.py_version} is not bundled: the pinned runtime is "
+            f"Python {PY_STANDALONE_VERSION}. Bump PY_STANDALONE_VERSION and "
+            f"PY_STANDALONE_SHA256 together to change it."
+        )
 
     app_name = args.app_name.strip()
     slug = _slugify(app_name)
@@ -232,6 +253,7 @@ def parse_args(argv: list[str]) -> BuildConfig:
 
 
 # ---- shell helpers --------------------------------------------------------
+
 
 def _resolve_cmd(cmd: list[str]) -> list[str]:
     # Windows CreateProcess does not consult PATHEXT, so bare names like
@@ -273,6 +295,7 @@ def warn_not_windows(what: str) -> None:
 
 
 # ---- 1. frontend (parity with build.py:build_frontend) -------------------
+
 
 def build_frontend(cfg: BuildConfig) -> None:
     section("Building web frontend (npm run build)")
@@ -320,9 +343,7 @@ def build_frontend(cfg: BuildConfig) -> None:
 
     dist = web_dir / "dist"
     if not dist.exists() or not any(dist.iterdir()):
-        raise RuntimeError(
-            f"npm run build completed but {dist} is empty; check Vite output."
-        )
+        raise RuntimeError(f"npm run build completed but {dist} is empty; check Vite output.")
 
 
 # ---- 2. wheels ------------------------------------------------------------
@@ -367,8 +388,7 @@ def workspace_dirs() -> tuple[Path, ...]:
         ) from exc
     if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
         raise RuntimeError(
-            f"{pyproject} declares a malformed [tool.uv.workspace] members "
-            f"list: {members!r}"
+            f"{pyproject} declares a malformed [tool.uv.workspace] members list: {members!r}"
         )
     if not members:
         raise RuntimeError(
@@ -476,6 +496,7 @@ def build_local_wheels(wheels_dir: Path) -> list[Path]:
 
 # ---- 3. python-build-standalone -----------------------------------------
 
+
 def _download_with_progress(url: str, dest: Path) -> None:
     print(f"  downloading {url}")
     print(f"      -> {dest}")
@@ -519,10 +540,7 @@ def fetch_python_runtime(cache_dir: Path, dest_root: Path) -> Path:
     """
     section(f"Staging python-build-standalone ({PY_STANDALONE_VERSION}+{PY_STANDALONE_TAG})")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    tar_name = (
-        f"cpython-{PY_STANDALONE_VERSION}+{PY_STANDALONE_TAG}"
-        f"-{PY_STANDALONE_TARGET}.tar.gz"
-    )
+    tar_name = f"cpython-{PY_STANDALONE_VERSION}+{PY_STANDALONE_TAG}-{PY_STANDALONE_TARGET}.tar.gz"
     tar_path = cache_dir / tar_name
     if not tar_path.exists():
         _download_with_progress(PY_STANDALONE_URL, tar_path)
@@ -562,6 +580,7 @@ def fetch_python_runtime(cache_dir: Path, dest_root: Path) -> Path:
 
 # ---- 4. site-packages ----------------------------------------------------
 
+
 def install_site_packages(
     python_exe: Path,
     site_packages: Path,
@@ -598,10 +617,12 @@ def install_site_packages(
 
     common_flags = [
         "install",
-        "--target", str(site_packages),
+        "--target",
+        str(site_packages),
         "--no-warn-script-location",
         "--upgrade",
-        "--log", str(pip_log),
+        "--log",
+        str(pip_log),
     ]
     # When on non-Windows, ask pip to fetch Windows wheels where possible.
     # This may still fail for packages that have no Windows wheels published
@@ -609,12 +630,16 @@ def install_site_packages(
     # print a warning so the rest of the staging layout still gets built.
     if not is_windows():
         common_flags += [
-            "--only-binary", ":all:",
-            "--platform", "win_amd64",
-            "--python-version", PY_STANDALONE_VERSION.rsplit(".", 1)[0],
-            "--implementation", "cp",
-            "--abi", "cp" + PY_STANDALONE_VERSION.split(".", 2)[0]
-                       + PY_STANDALONE_VERSION.split(".", 2)[1],
+            "--only-binary",
+            ":all:",
+            "--platform",
+            "win_amd64",
+            "--python-version",
+            PY_STANDALONE_VERSION.rsplit(".", 1)[0],
+            "--implementation",
+            "cp",
+            "--abi",
+            "cp" + PY_STANDALONE_VERSION.split(".", 2)[0] + PY_STANDALONE_VERSION.split(".", 2)[1],
         ]
 
     # Everything goes into ONE pip resolve: the local wheels and the
@@ -646,9 +671,9 @@ def install_site_packages(
 
     # Fatal on Windows, where this tree is the one that ships. The wheels pin
     # each other (kimo-cli wants kosong[contrib]==0.55.0 and pykaos==0.9.0),
-    # so one stale pin makes the resolve unsatisfiable and installs nothing; carrying on from that only
-    # reaches verify_workspace_members(), which would report every member
-    # missing instead of the conflict pip actually printed.
+    # so one stale pin makes the resolve unsatisfiable and installs nothing;
+    # carrying on from that only reaches verify_workspace_members(), which
+    # would report every member missing instead of the conflict pip printed.
     rc = run_ok(pip_cmd_base + common_flags + resolve)
     if rc != 0:
         message = (
@@ -720,6 +745,7 @@ def verify_workspace_members(site_packages: Path) -> None:
 
 # ---- 5. playwright browsers ---------------------------------------------
 
+
 def install_playwright_browsers(
     python_exe: Path,
     site_packages: Path,
@@ -738,9 +764,7 @@ def install_playwright_browsers(
     env = os.environ.copy()
     # Prepend the just-installed site-packages so the Windows python.exe
     # can import playwright without a separate pip install in the runtime.
-    env["PYTHONPATH"] = (
-        f"{site_packages}{os.pathsep}{env.get('PYTHONPATH', '')}"
-    )
+    env["PYTHONPATH"] = f"{site_packages}{os.pathsep}{env.get('PYTHONPATH', '')}"
     env["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
     rc = run_ok([str(python_exe), "-m", "playwright", "install", "chromium"], env=env)
     if rc != 0:
@@ -759,14 +783,14 @@ def install_playwright_browsers(
 
 # ---- 6. icon (PIL) -------------------------------------------------------
 
+
 def generate_ico(src_png: Path, dest_ico: Path) -> None:
     section("Generating OpenKimo.ico (PIL)")
     try:
         from PIL import Image  # type: ignore
     except ImportError as e:
         raise RuntimeError(
-            "Pillow is required to generate the .ico. Install with "
-            "`pip install pillow`."
+            "Pillow is required to generate the .ico. Install with `pip install pillow`."
         ) from e
     if not src_png.exists():
         raise RuntimeError(f"icon source {src_png} does not exist.")
@@ -782,7 +806,9 @@ def generate_ico(src_png: Path, dest_ico: Path) -> None:
 # ---- 7. packaging/ + kimo_cli/ copy --------------------------------------
 
 _IGNORE_PATTERNS = shutil.ignore_patterns(
-    "__pycache__", "*.pyc", ".DS_Store",
+    "__pycache__",
+    "*.pyc",
+    ".DS_Store",
 )
 
 
@@ -885,6 +911,7 @@ def overlay_fresh_frontend(runtime: Path) -> None:
 
 # ---- 8. brand.json -------------------------------------------------------
 
+
 def _data_url(path: Path, max_bytes: int) -> str:
     raw = path.read_bytes()
     if len(raw) > max_bytes:
@@ -918,7 +945,6 @@ def write_brand_json(cfg: BuildConfig, dest: Path) -> None:
 # ---- 9. launcher .exe (native C, MinGW gcc) -----------------------------
 
 
-
 def build_launcher_exe(
     cfg: BuildConfig,
     staging: Path,
@@ -947,8 +973,7 @@ def build_launcher_exe(
         warn_not_windows("MinGW gcc (produces a Windows .exe)")
         # Drop a readable placeholder so reviewers know what's missing.
         final.write_text(
-            "OpenKimo.exe placeholder — built on Windows from "
-            "build_windows.py via MinGW gcc.\n",
+            "OpenKimo.exe placeholder — built on Windows from build_windows.py via MinGW gcc.\n",
             encoding="utf-8",
         )
         return final
@@ -979,6 +1004,7 @@ def build_launcher_exe(
 
 
 # ---- 10. Inno Setup ------------------------------------------------------
+
 
 def find_iscc() -> Path | None:
     candidate = shutil.which("iscc")
@@ -1055,6 +1081,7 @@ def run_inno_setup(
 
 # ---- summary -------------------------------------------------------------
 
+
 def _du(path: Path) -> str:
     """Human-readable size of a file or directory tree."""
     if path.is_file():
@@ -1087,8 +1114,7 @@ def print_summary(
     print(f"  staging:        {staging}  [{_du(staging)}]")
     runtime = staging / "runtime"
     if runtime.exists():
-        for sub in ("python", "site-packages", "kimo_cli", "packaging",
-                    "playwright-browsers"):
+        for sub in ("python", "site-packages", "kimo_cli", "packaging", "playwright-browsers"):
             p = runtime / sub
             if p.exists():
                 print(f"    runtime/{sub:<22} {_du(p)}")
@@ -1099,7 +1125,30 @@ def print_summary(
     print(f"  elapsed:        {time.time() - started_at:.1f} s")
 
 
+def _prepare_staging(staging: Path, *, keep_runtime: bool) -> bool:
+    """Recreate the staging tree, optionally keeping an extracted runtime.
+
+    With ``keep_runtime`` set, a previously extracted ``runtime/python`` is
+    moved aside before the cleanup and put back afterwards, so
+    ``--skip-python-runtime`` can actually reuse it. Returns whether a
+    previous runtime survived.
+    """
+    preserved: Path | None = None
+    if keep_runtime and (staging / "runtime" / "python").exists():
+        preserved = staging.parent / "runtime-preserved-python"
+        if preserved.exists():
+            shutil.rmtree(preserved)
+        shutil.move(str(staging / "runtime" / "python"), str(preserved))
+    if staging.exists():
+        shutil.rmtree(staging)
+    (staging / "runtime").mkdir(parents=True, exist_ok=True)
+    if preserved is not None:
+        shutil.move(str(preserved), str(staging / "runtime" / "python"))
+    return preserved is not None
+
+
 # ---- main ----------------------------------------------------------------
+
 
 def main(argv: list[str]) -> int:
     started_at = time.time()
@@ -1129,10 +1178,8 @@ def main(argv: list[str]) -> int:
 
     # Clean staging from a previous run. The python-standalone half of the
     # cache survives; build_local_wheels() rebuilds the wheels half every run.
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    runtime.mkdir(parents=True)
+    # A runtime kept by --skip-python-runtime is moved aside and restored.
+    reused_runtime = _prepare_staging(staging, keep_runtime=cfg.skip_python_runtime)
 
     # 1. Frontend
     if cfg.skip_frontend:
@@ -1144,10 +1191,10 @@ def main(argv: list[str]) -> int:
     local_wheels = build_local_wheels(cache_wheels)
 
     # 3. Python runtime
-    if cfg.skip_python_runtime and (runtime / "python").exists():
-        # Can't trigger here because we just wiped staging — leave as a doc.
-        print("\n(skip-python-runtime) flag set but staging was wiped; downloading anyway.")
-    fetch_python_runtime(cache_python, runtime)
+    if reused_runtime:
+        print("\n(skip-python-runtime) reusing the staged python runtime.")
+    else:
+        fetch_python_runtime(cache_python, runtime)
     # Path to python.exe inside the staged runtime.
     python_exe = runtime / "python" / "python.exe"
 

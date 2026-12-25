@@ -82,12 +82,13 @@ export function AssistantMessage({
           onApprovalAction,
           canRespondToApproval,
           blocksExpanded,
+          workDir,
           t,
         });
       case "code":
-        return renderCodeMessage(message, t);
+        return renderCodeMessage(message, t, workDir);
       case "thinking":
-        return renderThinkingMessage(message, blocksExpanded, t);
+        return renderThinkingMessage(message, blocksExpanded, t, workDir);
       default:
         return renderAssistantText(message, t, workDir);
     }
@@ -222,6 +223,7 @@ const renderToolMessage = ({
   onApprovalAction,
   canRespondToApproval,
   blocksExpanded,
+  workDir,
   t,
 }: {
   message: LiveMessage;
@@ -229,11 +231,12 @@ const renderToolMessage = ({
   onApprovalAction?: AssistantApprovalHandler;
   canRespondToApproval: boolean;
   blocksExpanded: boolean;
+  workDir?: string | null;
   t: TFunction;
 }) => {
   const toolCall = message.toolCall;
   if (!toolCall) {
-    return renderAssistantText(message, t);
+    return renderAssistantText(message, t, workDir);
   }
 
   // Think tool: render as lightweight reasoning-style block
@@ -242,7 +245,7 @@ const renderToolMessage = ({
   }
 
   const shouldShowOutput = Boolean(
-    toolCall.output ?? toolCall.errorText ?? toolCall.display,
+    toolCall.output || toolCall.errorText || toolCall.message || toolCall.display,
   );
   const approval = toolCall.approval;
   const approvalId = approval?.id;
@@ -446,10 +449,10 @@ const ThinkToolBlock = ({
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const { anchorRef, anchorToggle, measureAnchor } =
     useCollapseScrollAnchor<HTMLDivElement>();
-  const isComplete =
-    toolCall?.state === "output-available" ||
-    toolCall?.state === "output-error" ||
-    toolCall?.state === "output-denied";
+  const isComplete = toolCall?.state === "output-available";
+  const isFailed = toolCall?.state === "output-error";
+  const isDenied = toolCall?.state === "output-denied";
+  const isInterrupted = toolCall?.state === "output-interrupted";
 
   return (
     <MessageContent className={assistantContentClass}>
@@ -467,7 +470,13 @@ const ThinkToolBlock = ({
           <span className="italic">
             {isComplete
               ? t("assistant.thoughtThroughProblem")
-              : t("assistant.thinkingThroughProblem")}
+              : isInterrupted
+                ? t("todo.staleInterrupted")
+                : isDenied
+                  ? t("approval.requestDenied")
+                  : isFailed
+                    ? t("activity.errorFallback")
+                    : t("assistant.thinkingThroughProblem")}
           </span>
           <ChevronRightIcon
             className={cn(
@@ -477,10 +486,8 @@ const ThinkToolBlock = ({
           />
         </button>
         {isOpen && thoughtText && (
-          <div className="mt-1.5 pl-4 border-l-2 border-border text-sm text-muted-foreground italic whitespace-pre-wrap">
-            {thoughtText.length > 500
-              ? `${thoughtText.slice(0, 500)}…`
-              : thoughtText}
+          <div className="mt-1.5 pl-4 border-l-2 border-border text-sm text-muted-foreground italic whitespace-pre-wrap max-h-80 overflow-y-auto">
+            {thoughtText}
           </div>
         )}
       </div>
@@ -501,10 +508,14 @@ const renderThinkToolMessage = (
   );
 };
 
-const renderCodeMessage = (message: LiveMessage, t: TFunction) => {
+const renderCodeMessage = (
+  message: LiveMessage,
+  t: TFunction,
+  workDir?: string | null,
+) => {
   const snippet = message.codeSnippet;
   if (!snippet) {
-    return renderAssistantText(message, t);
+    return renderAssistantText(message, t, workDir);
   }
 
   return (
@@ -537,6 +548,7 @@ const renderThinkingMessage = (
   message: LiveMessage,
   blocksExpanded: boolean,
   t: TFunction,
+  workDir?: string | null,
 ) => {
   const thinkingContent = message.thinking;
   if (!thinkingContent) {
@@ -549,7 +561,7 @@ const renderThinkingMessage = (
         </MessageContent>
       );
     }
-    return renderAssistantText(message, t);
+    return renderAssistantText(message, t, workDir);
   }
 
   return (
