@@ -25,9 +25,12 @@ The actual ``.env`` write happens here in-process via :mod:`dotenv_io`.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +67,49 @@ def _read_toml_default_model(paths: paths_mod.AppPaths) -> str:
         return ""
 
 
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _restore_bytes(path: Path, content: bytes | None) -> None:
+    """Put *path* back to a snapshot taken by ``_read_bytes``."""
+    try:
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    except OSError:
+        log.exception("failed to restore %s", path)
+
+
+def _persist_empty_session_token(env_file: Path) -> None:
+    """Write an explicit ``KIMO_WEB_SESSION_TOKEN=`` assignment.
+
+    ``dotenv_io.write_env`` deletes a line whose new value is ``""`` (how every
+    other key is cleared), but an explicit empty token is meaningful: the live
+    reload only turns auth off when the key is present with an empty value.
+    Appended atomically, like write_env.
+    """
+    text = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "KIMO_WEB_SESSION_TOKEN=\n"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".env.", dir=str(env_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, env_file)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 class Api:
     """Python side of the pywebview JS bridge.
 
@@ -94,9 +140,11 @@ class Api:
             data = dict(dotenv_io.read_editable(self.paths.env_file))
             data["CONFIG_TOML_DEFAULT_MODEL"] = _read_toml_default_model(self.paths)
             return data
-        except Exception:
+        except Exception as e:
+            # Must not look like empty settings: the renderer would build an
+            # empty form and a Save would then wipe the real .env / config.toml.
             log.exception("load_env failed")
-            return {}
+            raise RuntimeError(f"Failed to load settings: {e}") from e
 
     def save_env(self, updates: dict[str, str], restart: bool) -> None:
         """Persist ``updates`` to ``.env`` and close the window.
@@ -121,10 +169,22 @@ class Api:
         # arrives True only for the port, which no reload can deliver, and only
         # after the user was asked.
 
+        env_file = self.paths.env_file
+        toml_path = self.paths.sessions_dir / "config.toml"
+        env_before = _read_bytes(env_file)
+        toml_before = _read_bytes(toml_path)
+        previous_default = (dotenv_io.read_env(env_file).get("LLM_DEFAULT_PROVIDER") or "").strip()
+        # An explicitly empty token disables auth on the live server; write_env
+        # would delete the line instead, so it is re-added as an empty assignment.
+        clear_token = clean.get("KIMO_WEB_SESSION_TOKEN") == ""
+
         try:
-            dotenv_io.write_env(self.paths.env_file, clean)
+            dotenv_io.write_env(env_file, clean)
+            if clear_token:
+                _persist_empty_session_token(env_file)
         except Exception as e:
             log.exception("write_env failed")
+            _restore_bytes(env_file, env_before)
             raise RuntimeError(f"Failed to write .env: {e}") from e
 
         # Mirror macOS: keep config.toml in sync with the multi-provider blob
@@ -144,26 +204,33 @@ class Api:
                     # broad except below swallows it, and the prune this block
                     # exists for never ran. The empty list is the answer here,
                     # not a parse failure.
-                    p for p in json.loads(providers_json or "[]")
+                    p
+                    for p in json.loads(providers_json or "[]")
                     if isinstance(p, dict) and p.get("name")
                 ]
                 keep_names = {str(p["name"]) for p in parsed}
-                # The preserved default may live outside the .env provider
-                # list (e.g. a model the user picked via the web selector);
-                # keep its toml sections so prune can't leave default_model
-                # pointing at a deleted [models.X] entry.
-                default_keep = (clean.get("LLM_DEFAULT_PROVIDER") or "").strip()
-                if default_keep:
-                    keep_names.add(default_keep)
-                toml_path = self.paths.sessions_dir / "config.toml"
+                new_default = (clean.get("LLM_DEFAULT_PROVIDER") or "").strip()
+                # The toml's default_model is authoritative and the web model
+                # selector writes it independently of this form. Keep it in
+                # the prune set so it is never cleared, and only move it when
+                # this form actually changed LLM_DEFAULT_PROVIDER (its value
+                # differs from what .env already held) — resubmitting a stale
+                # snapshot must not revert a choice made after the window
+                # opened.
+                current_default = _read_toml_default_model(self.paths)
+                for name in (new_default, current_default):
+                    if name:
+                        keep_names.add(name)
                 configtoml.prune(toml_path, keep_names, allow_empty=True)
                 configtoml.update_providers(toml_path, parsed)
                 configtoml.update_models(toml_path, parsed)
-                configtoml.set_default_model(
-                    toml_path, clean.get("LLM_DEFAULT_PROVIDER", "")
-                )
-            except Exception:
-                log.exception("config.toml sync failed; continuing")
+                if new_default and new_default != previous_default:
+                    configtoml.set_default_model(toml_path, new_default)
+            except Exception as e:
+                log.exception("config.toml sync failed; rolling back")
+                _restore_bytes(env_file, env_before)
+                _restore_bytes(toml_path, toml_before)
+                raise RuntimeError(f"Failed to update config.toml: {e}") from e
 
         self.exit_code = EXIT_SAVE_RESTART if restart else EXIT_SAVE
         self._destroy_window()

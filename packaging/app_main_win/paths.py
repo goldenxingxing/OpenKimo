@@ -43,6 +43,49 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+_WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"/\\|?*')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_safe_dir_name(name: str) -> bool:
+    """Whether *name* is usable as a single Windows path component."""
+    if not name or name in {".", ".."}:
+        return False
+    if name != name.strip() or name.endswith("."):
+        return False
+    if any(char in _WINDOWS_INVALID_NAME_CHARS or ord(char) < 32 for char in name):
+        return False
+    return name.split(".", 1)[0].lower() not in _WINDOWS_RESERVED_NAMES
+
+
+_PIP_INI_CONTENT = "[install]\nuser = true\n"
+
+
+def ensure_pip_conf(p: AppPaths) -> None:
+    """Create the user ``pip.ini`` (``[install] user = true``) if it is missing.
+
+    The bundled Python has no venv, so ``pip install`` outside one refuses to
+    run without ``--user``; ``pip_conf`` is what ``server._build_env`` exports
+    as ``PIP_CONFIG_FILE``. Written atomically via a sibling temp file, and
+    never overwritten once present so a user's own pip configuration survives.
+    """
+    target = p.pip_conf
+    if target.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(_PIP_INI_CONTENT, encoding="utf-8")
+    os.replace(tmp, target)
+
 
 def _slugify(name: str) -> str:
     s = name.lower().replace(" ", "-")
@@ -81,34 +124,34 @@ def default_documents_work_dir(app_name: str) -> Path:
 @dataclass(frozen=True)
 class AppPaths:
     # ---- install-side (read-only, bundled with the .exe) ---------------
-    install_root: Path          # e.g. %LOCALAPPDATA%\Programs\OpenKimo
-    runtime_root: Path          # install_root / "runtime"
-    bundled_python_root: Path   # runtime / "python"
-    bundled_python_bin: Path    # runtime / "python"   (Scripts/ + python.exe live here on Windows)
-    bundled_python: Path        # runtime / "python" / "python.exe"
-    app_layer_python: Path      # same as bundled_python on Windows (single layer)
-    kimo_cli: Path              # runtime / "kimo_cli" / "kimo_cli"
-    static_dir: Path            # kimo_cli / "web" / "static"
-    brand_json: Path            # install_root / "brand.json"
-    tray_icon: Path             # install_root / "TrayIcon.ico"
+    install_root: Path  # e.g. %LOCALAPPDATA%\Programs\OpenKimo
+    runtime_root: Path  # install_root / "runtime"
+    bundled_python_root: Path  # runtime / "python"
+    bundled_python_bin: Path  # runtime / "python"   (Scripts/ + python.exe live here on Windows)
+    bundled_python: Path  # runtime / "python" / "python.exe"
+    app_layer_python: Path  # same as bundled_python on Windows (single layer)
+    kimo_cli: Path  # runtime / "kimo_cli" / "kimo_cli"
+    static_dir: Path  # kimo_cli / "web" / "static"
+    brand_json: Path  # install_root / "brand.json"
+    tray_icon: Path  # install_root / "TrayIcon.ico"
 
     # ---- user-state (read/write, %APPDATA% / %LOCALAPPDATA%) -----------
-    app_support: Path           # %APPDATA% / <AppName>
-    env_file: Path              # app_support / .env
-    pip_conf: Path              # app_support / pip.ini      (parity, unused)
-    userbase: Path              # app_support / python-userbase (parity, unused)
-    userbase_bin: Path          # userbase / Scripts          (parity, unused)
-    work_dir: Path              # localized Documents / <AppName>
-    sessions_dir: Path          # app_support / sessions
-    output_dir: Path            # app_support / output
-    skill_dir: Path             # app_support / skill (writable overlay)
-    wiki_dir: Path              # app_support / users / default / wiki
-    logs: Path                  # %LOCALAPPDATA% / <AppName> / Logs
-    server_log: Path            # logs / server.log
-    pip_log: Path               # logs / pip.log
+    app_support: Path  # %APPDATA% / <AppName>
+    env_file: Path  # app_support / .env
+    pip_conf: Path  # app_support / pip.ini (PIP_CONFIG_FILE in env_overlay)
+    userbase: Path  # app_support / python-userbase (parity, unused)
+    userbase_bin: Path  # userbase / Scripts          (parity, unused)
+    work_dir: Path  # localized Documents / <AppName>
+    sessions_dir: Path  # app_support / sessions
+    output_dir: Path  # app_support / output
+    skill_dir: Path  # app_support / skill (writable overlay)
+    wiki_dir: Path  # app_support / users / default / wiki
+    logs: Path  # %LOCALAPPDATA% / <AppName> / Logs
+    server_log: Path  # logs / server.log
+    pip_log: Path  # logs / pip.log
 
-    app_name: str               # display name from brand.json
-    slug: str                   # lowercase, hyphenated
+    app_name: str  # display name from brand.json
+    slug: str  # lowercase, hyphenated
 
 
 def _find_install_root() -> Path:
@@ -155,7 +198,9 @@ def _read_brand(install_root: Path) -> tuple[str, dict]:
         if not isinstance(data, dict):
             return "OpenKimo", {}
         name = data.get("app_name")
-        return (name if isinstance(name, str) and name else "OpenKimo"), data
+        if isinstance(name, str) and _is_safe_dir_name(name):
+            return name, data
+        return "OpenKimo", data
     return "OpenKimo", {}
 
 
@@ -191,9 +236,24 @@ def app_paths() -> AppPaths:
     py_exe = py_root / "python.exe"
     kimo_cli = runtime_root / "kimo_cli" / "kimo_cli"
 
+    # Dev fallback: no bundled runtime next to this checkout. Point at the
+    # interpreter running us and at the in-repo kimo_cli source rather than
+    # at paths under a ``runtime/`` directory that does not exist.
+    if not py_exe.exists():
+        py_exe = Path(sys.executable).resolve()
+    if not kimo_cli.is_dir():
+        repo_kimo_cli = install_root / "src" / "kimo_cli"
+        if repo_kimo_cli.is_dir():
+            kimo_cli = repo_kimo_cli
+
     app_support = _user_state_root(app_name)
     logs = _logs_root(app_name)
     userbase = app_support / "python-userbase"
+    # ``pip install --user`` on Windows installs into
+    # ``<PYTHONUSERBASE>/Python<maj><min>/Scripts``; ``userbase_bin`` is the
+    # only PATH entry env_overlay can add, so it has to name that directory.
+    py_tag = f"{sys.version_info.major}{sys.version_info.minor}"
+    userbase_bin = userbase / f"Python{py_tag}" / "Scripts"
 
     return AppPaths(
         install_root=install_root,
@@ -210,7 +270,7 @@ def app_paths() -> AppPaths:
         env_file=app_support / ".env",
         pip_conf=app_support / "pip.ini",
         userbase=userbase,
-        userbase_bin=userbase / "Scripts",
+        userbase_bin=userbase_bin,
         work_dir=default_documents_work_dir(app_name),
         sessions_dir=app_support / "sessions",
         output_dir=app_support / "output",
@@ -228,6 +288,7 @@ def ensure_dirs() -> AppPaths:
     p = app_paths()
     for d in (p.app_support, p.work_dir, p.sessions_dir, p.output_dir, p.wiki_dir, p.logs):
         d.mkdir(parents=True, exist_ok=True)
+    ensure_pip_conf(p)
     return p
 
 
@@ -250,4 +311,11 @@ def env_file_path() -> Path:
     return app_paths().env_file
 
 
-__all__ = ["AppPaths", "app_paths", "ensure_dirs", "load_brand_json", "env_file_path"]
+__all__ = [
+    "AppPaths",
+    "app_paths",
+    "ensure_dirs",
+    "ensure_pip_conf",
+    "load_brand_json",
+    "env_file_path",
+]

@@ -22,6 +22,30 @@ _PROCESS_WAIT_TIMEOUT_S = 5.0
 _STALL_LOG_TAIL_CHARS = 2_000
 
 
+def _output_fileno(output_file: Any) -> int | None:
+    """``fileno()`` of the task output file, or ``None`` once it is closed.
+
+    The heartbeat loop samples output size from this fd; the supervisor closes
+    the file when the process finishes, so a late tick must not fail on it.
+    """
+    if output_file is None:
+        return None
+    try:
+        return output_file.fileno()
+    except (OSError, ValueError):
+        return None
+
+
+def _heartbeat_snapshot_missing(snapshot: Any) -> bool:
+    """Whether ``read_runtime`` returned its blank fallback instead of the record.
+
+    The worker records ``child_pid`` right after spawning, before the heartbeat
+    loop starts, so a snapshot without one is a failed read. Writing it back
+    would erase the pid, status and heartbeat of the running task.
+    """
+    return getattr(snapshot, "child_pid", None) is None
+
+
 @dataclass(frozen=True)
 class _GroupActivity:
     """Activity snapshot of the task's own process group (never host-wide CPU)."""
@@ -243,6 +267,12 @@ async def run_background_task_worker(
             current = store.read_runtime(task_id)
             if current.finished_at is not None:
                 return
+            if _heartbeat_snapshot_missing(current):
+                logger.warning(
+                    "Background runtime for {task} unreadable; skipping heartbeat",
+                    task=task_id,
+                )
+                continue
             now = time.time()
             current.heartbeat_at = now
             current.updated_at = now

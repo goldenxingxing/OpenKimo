@@ -58,21 +58,35 @@ async def generate(
     tool_calls_by_id: dict[str, ToolCall] = {}
     last_tool_call: ToolCall | None = None
     pending_tool_calls: list[ToolCall] = []  # ToolCalls not yet passed to on_tool_call
+    # The tool call most recently created or extended by a delta. On a `length`
+    # cutoff this is the call that was actually truncated (interleaved parallel
+    # calls may finish out of header order).
+    active_tool_call: ToolCall | None = None
 
     async def _dispatch_pending_tool_calls() -> None:
+        nonlocal active_tool_call, last_tool_call
         pending = list(pending_tool_calls)
         pending_tool_calls.clear()
         for tool_call in pending:
+            # A dispatched call is complete: late deltas for it must be dropped
+            # rather than splicing into an object on_tool_call already saw.
+            tool_calls_by_id.pop(tool_call.id, None)
+            if last_tool_call is tool_call:
+                last_tool_call = None
+            if active_tool_call is tool_call:
+                active_tool_call = None
             if on_tool_call:
                 await callback(on_tool_call, tool_call)
 
     logger.trace("Generating with history: {history}", history=history)
     stream = await chat_provider.generate(system_prompt, tools, history)
-    if on_trace_id:
-        # getattr for robustness against third-party StreamedMessage
-        # implementations that predate the trace_id property.
-        await callback(on_trace_id, getattr(stream, "trace_id", None))
     try:
+        if on_trace_id:
+            # Inside the try so an exception or cancellation here still closes
+            # the stream that was just acquired.
+            # getattr for robustness against third-party StreamedMessage
+            # implementations that predate the trace_id property.
+            await callback(on_trace_id, getattr(stream, "trace_id", None))
         async for part in stream:
             logger.trace("Received part: {part}", part=part)
             if on_message_part:
@@ -87,6 +101,7 @@ async def generate(
                 message.tool_calls.append(part)
                 tool_calls_by_id[part.id] = part
                 last_tool_call = part
+                active_tool_call = part
                 pending_tool_calls.append(part)
             elif isinstance(part, ToolCallPart):
                 if pending_part is not None:
@@ -100,6 +115,7 @@ async def generate(
                     target = last_tool_call
                 if target is not None:
                     target.merge_in_place(part)
+                    active_tool_call = target
                 # An orphan ToolCallPart (no matching/earlier ToolCall) is dropped,
                 # as _message_append always did for unmerged ToolCallParts.
             else:
@@ -127,11 +143,18 @@ async def generate(
         _message_append(message, pending_part)
     if pending_tool_calls:
         if finish_reason == "length":
-            # The output token limit cut off generation: the trailing tool call
-            # has incomplete arguments and must not run, while earlier calls
-            # were complete. Leave only the trailing one undispatched, matching
-            # the sequential cutoff contract.
-            undispatched_tool_calls.append(pending_tool_calls.pop())
+            # The output token limit cut off generation: the tool call that was
+            # most recently extended has incomplete arguments and must not run,
+            # while the others were complete. Leave only that one undispatched,
+            # which for sequential streams is the trailing one.
+            held = active_tool_call
+            if held is None or not any(tc is held for tc in pending_tool_calls):
+                held = pending_tool_calls[-1]
+            for index, tc in enumerate(pending_tool_calls):
+                if tc is held:
+                    del pending_tool_calls[index]
+                    break
+            undispatched_tool_calls.append(held)
         await _dispatch_pending_tool_calls()
 
     if not message.content and not message.tool_calls:
@@ -142,8 +165,13 @@ async def generate(
     # exhaustion during reasoning.  The model should always produce visible
     # output after thinking; a think-only response is never intentional.
     has_think = any(isinstance(p, ThinkPart) for p in message.content)
-    has_text = any(isinstance(p, TextPart) and p.text.strip() for p in message.content)
-    if has_think and not has_text and not message.tool_calls:
+    # Any non-think content (text, image/audio/video, third-party ContentPart)
+    # means this is not a think-only response.
+    has_other_content = any(
+        not isinstance(p, ThinkPart) and not (isinstance(p, TextPart) and not p.text.strip())
+        for p in message.content
+    )
+    if has_think and not has_other_content and not message.tool_calls:
         raise APIEmptyResponseError(
             "The API returned a response containing only thinking content "
             "without any text or tool calls. This usually indicates the "

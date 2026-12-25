@@ -151,6 +151,11 @@ def attribute_path(
         key = parts[-2].casefold()
         if not key or key.startswith("."):
             return None
+        if _looks_like_skills_root(parts[:-1], roots):
+            # A SKILL.md sitting directly inside a skills root is the root's own
+            # document (Rule B excludes it by name), not a skill called after
+            # the root directory.
+            return None
         if _looks_like_skills_root(parts[:-2], roots):
             known_roots.add(parts[:-2])
         return key, "skill_md"
@@ -336,7 +341,9 @@ class _Agg:
     def clipped(self, keep_days: set[str]) -> _Agg | None:
         """Return a copy restricted to *keep_days*, or ``None`` if empty."""
         kept = {d: dict(b) for d, b in self.daily.items() if d in keep_days}
-        if not kept or not any(sum(b.values()) for b in kept.values()):
+        # Only invocations (reads + slash commands) justify a row: a day whose
+        # only hits are error/resource counts would render a 0-invocation skill.
+        if not kept or not any(b["read"] + b["slash"] for b in kept.values()):
             return None
         return _Agg(
             daily=kept,

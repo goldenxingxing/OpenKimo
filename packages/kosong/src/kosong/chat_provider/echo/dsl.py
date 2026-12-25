@@ -85,27 +85,53 @@ def _parse_part(kind: str, payload: str, lineno: int, raw_line: str) -> Streamed
             )
 
 
+_USAGE_FIELDS = frozenset(
+    {
+        "input_other",
+        "output",
+        "input_cache_read",
+        "input_cache_creation",
+        "reasoning_output",
+    }
+)
+_USAGE_REQUIRED_FIELDS = ("input_other", "output")
+
+
+def _coerce_int(key: str, value: Any) -> int:
+    if isinstance(value, (bool, float)) or (
+        isinstance(value, str) and not value.strip().lstrip("-").isdigit()
+    ):
+        raise ChatProviderError(f"Usage field '{key}' must be an integer, got {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ChatProviderError(f"Usage field '{key}' must be an integer, got {value!r}") from None
+
+
 def _parse_usage(payload: str) -> TokenUsage:
     mapping = _parse_mapping(payload, context="usage")
+    unknown = sorted(set(mapping) - _USAGE_FIELDS)
+    if unknown:
+        raise ChatProviderError(f"Unknown usage field(s): {', '.join(unknown)}")
+    for required in _USAGE_REQUIRED_FIELDS:
+        if required not in mapping:
+            raise ChatProviderError(f"Usage payload is missing required field '{required}'.")
 
     def _int_value(key: str) -> int:
-        value = mapping.get(key, 0)
-        if isinstance(value, (bool, float)) or (
-            isinstance(value, str) and not value.strip().lstrip("-").isdigit()
-        ):
-            raise ChatProviderError(f"Usage field '{key}' must be an integer, got {value!r}")
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            raise ChatProviderError(
-                f"Usage field '{key}' must be an integer, got {value!r}"
-            ) from None
+        return _coerce_int(key, mapping.get(key, 0))
+
+    def _optional_int_value(key: str) -> int | None:
+        value = mapping.get(key)
+        if value is None:
+            return None
+        return _coerce_int(key, value)
 
     return TokenUsage(
         input_other=_int_value("input_other"),
         output=_int_value("output"),
         input_cache_read=_int_value("input_cache_read"),
         input_cache_creation=_int_value("input_cache_creation"),
+        reasoning_output=_optional_int_value("reasoning_output"),
     )
 
 
@@ -125,9 +151,31 @@ def _parse_url_payload(payload: str, kind: str) -> tuple[str, str | None]:
     return value, None
 
 
+_TOOL_CALL_FIELDS = frozenset({"id", "name", "arguments", "extras", "function"})
+_FUNCTION_FIELDS = frozenset({"name", "arguments", "extras"})
+
+
 def _parse_tool_call(payload: str, lineno: int, raw_line: str) -> ToolCall:
     mapping = _parse_mapping(payload, context="tool_call")
-    function = mapping.get("function") if isinstance(mapping.get("function"), dict) else None
+    unknown = sorted(set(mapping) - _TOOL_CALL_FIELDS)
+    if unknown:
+        raise ChatProviderError(
+            f"Unknown tool_call field(s): {', '.join(unknown)} at line {lineno}: {raw_line!r}"
+        )
+    raw_function = mapping.get("function")
+    if raw_function is not None and not isinstance(raw_function, dict):
+        raise ChatProviderError(
+            f"tool_call.function must be an object at line {lineno}, "
+            f"got {type(raw_function).__name__}"
+        )
+    function: dict[str, Any] | None = cast(dict[str, Any], raw_function) if raw_function else None
+    if function:
+        unknown_fn = sorted(set(function) - _FUNCTION_FIELDS)
+        if unknown_fn:
+            raise ChatProviderError(
+                f"Unknown tool_call.function field(s): {', '.join(unknown_fn)} at line {lineno}: "
+                f"{raw_line!r}"
+            )
 
     tool_call_id = mapping.get("id")
     name = mapping.get("name") or (function.get("name") if function else None)
@@ -190,9 +238,7 @@ def _parse_mapping(raw: str, *, context: str) -> dict[str, Any]:
         raise ChatProviderError(f"{context} payload must be an object, got {loaded!r}")
 
     mapping: dict[str, Any] = {}
-    for token in raw.replace(",", " ").split():
-        if not token:
-            continue
+    for token in _split_shorthand(raw, context):
         if "=" not in token:
             raise ChatProviderError(f"Invalid token '{token}' in {context} payload.")
         key, value = token.split("=", 1)
@@ -201,6 +247,53 @@ def _parse_mapping(raw: str, *, context: str) -> dict[str, Any]:
     if not mapping:
         raise ChatProviderError(f"{context} payload cannot be empty.")
     return mapping
+
+
+def _split_shorthand(raw: str, context: str) -> list[str]:
+    """Split ``key=value`` tokens on commas/whitespace outside quotes and brackets.
+
+    Values holding JSON or quoted strings may contain separators themselves
+    (``arguments={"q": "hi"}``), so those are kept intact.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    depth = 0
+    escaped = False
+    for char in raw:
+        if quote is not None:
+            buf.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+            buf.append(char)
+        elif char in "{[":
+            depth += 1
+            buf.append(char)
+        elif char in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ChatProviderError(f"Unbalanced '{char}' in {context} payload.")
+            buf.append(char)
+        elif depth == 0 and (char == "," or char.isspace()):
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(char)
+    if quote is not None:
+        raise ChatProviderError(f"Unterminated string in {context} payload.")
+    if depth != 0:
+        raise ChatProviderError(f"Unbalanced brackets in {context} payload.")
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def _parse_value(raw: str) -> Any:
@@ -218,6 +311,16 @@ def _parse_value(raw: str) -> Any:
 
 def _strip_quotes(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        if value[0] == '"':
+            # Decode JSON escapes so `text: "say \\"hi\\""` and `\\n` behave as
+            # in JSON; fall back to plain stripping when it is not valid JSON.
+            try:
+                decoded = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(decoded, str):
+                    return decoded
         return value[1:-1]
     return value
 

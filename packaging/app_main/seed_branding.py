@@ -29,7 +29,6 @@ import logging
 import sqlite3
 from pathlib import Path
 
-from . import dotenv_io
 from .paths import AppPaths
 
 log = logging.getLogger(__name__)
@@ -57,16 +56,11 @@ CREATE TABLE IF NOT EXISTS branding (
 def _db_path(p: AppPaths) -> Path:
     """The users.db the web server will actually read.
 
-    Mirrors server._build_env: our sessions_dir default, unless the user's
-    .env overrides KIMO_SHARE_DIR (the .env layer wins there too).
+    Mirrors server._build_env, which force-pins KIMO_SHARE_DIR to
+    p.sessions_dir after layering the user's .env (a legacy .env may still
+    carry a removed Paths setting), so the server always opens this file.
     """
-    share = ""
-    try:
-        share = (dotenv_io.read_env(p.env_file).get("KIMO_SHARE_DIR") or "").strip()
-    except Exception:
-        log.exception(".env unreadable; using default share dir")
-    root = Path(share) if share else p.sessions_dir
-    return root / "users.db"
+    return p.sessions_dir / "users.db"
 
 
 def _load_seed(p: AppPaths) -> dict[str, str] | None:
@@ -82,7 +76,7 @@ def _load_seed(p: AppPaths) -> dict[str, str] | None:
     seed = data.get("branding_seed")
     if not isinstance(seed, dict):
         return None
-    return {k: v for k, v in seed.items() if k in _BRANDING_FIELDS and v}
+    return {k: v for k, v in seed.items() if k in _BRANDING_FIELDS and isinstance(v, str) and v}
 
 
 def _load_legacy_asset_hashes(p: AppPaths) -> frozenset[str]:
@@ -109,9 +103,12 @@ def _data_url_sha256(value: str) -> str | None:
     if not separator or not header.startswith("data:") or not header.endswith(";base64"):
         return None
     try:
-        decoded = base64.b64decode(payload, validate=True)
+        # Whitespace (wrapped base64) is accepted by the web branding API, so
+        # strip it before strict decoding, and the value here is the *stored*
+        # one, not the packaged seed.
+        decoded = base64.b64decode("".join(payload.split()), validate=True)
     except (binascii.Error, ValueError):
-        log.warning("invalid packaged branding Data URL; preserving existing value")
+        log.warning("invalid stored branding Data URL; preserving existing value")
         return None
     return hashlib.sha256(decoded).hexdigest()
 
@@ -153,6 +150,9 @@ def seed_if_needed(p: AppPaths) -> None:
         log.exception("branding seed failed opening %s", db)
         return
     try:
+        # Serialize the read-decide-write against other writers (the running
+        # web server's admin API connects to the same users.db).
+        conn.execute("BEGIN IMMEDIATE")
         existing = dict(conn.execute("SELECT key, value FROM branding").fetchall())
         to_write: dict[str, str] = {}
         for key, value in seed.items():
@@ -191,12 +191,10 @@ def reset_to_packaged(p: AppPaths) -> None:
     seed = _load_seed(p)
     if not seed:
         log.warning(
-            "no usable branding_seed in %s; refusing to wipe branding with "
-            "nothing to restore", p.brand_json,
+            "no usable branding_seed in %s; refusing to wipe branding with nothing to restore",
+            p.brand_json,
         )
-        raise RuntimeError(
-            f"no packaged branding seed in {p.brand_json}; branding left unchanged"
-        )
+        raise RuntimeError(f"no packaged branding seed in {p.brand_json}; branding left unchanged")
     db = _db_path(p)
     try:
         conn = _connect(db)

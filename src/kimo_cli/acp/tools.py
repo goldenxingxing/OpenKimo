@@ -107,6 +107,7 @@ class Terminal(CallableTool2[ShellParams]):
             acp.schema.WaitForTerminalExitResponse | acp.schema.TerminalExitStatus | None
         ) = None
         timed_out = False
+        kill_confirmed = False
 
         try:
             resp = await self._acp_conn.create_terminal(
@@ -153,6 +154,7 @@ class Terminal(CallableTool2[ShellParams]):
                             session_id=self._acp_session_id,
                             terminal_id=terminal_id,
                         )
+                    kill_confirmed = True
 
             output_response: acp.schema.TerminalOutputResponse | None = None
             try:
@@ -185,6 +187,15 @@ class Terminal(CallableTool2[ShellParams]):
             tail = builder.tail()
             tail_md = f"\n{tail}" if tail else ""
             if timed_out:
+                if not kill_confirmed:
+                    # The kill RPC failed or was dropped: the command may still
+                    # be running in the client, and saying "killed" would be a
+                    # lie. Still a failure (the tool could not report a result).
+                    return builder.error(
+                        f"Command timeout ({timeout_label}); kill could not be confirmed, "
+                        f"the command may still be running{truncated_note}",
+                        brief=f"Timed out ({timeout_label}); kill unconfirmed{tail_md}",
+                    )
                 return builder.error(
                     f"Command killed by timeout ({timeout_label}){truncated_note}",
                     brief=f"Killed by timeout ({timeout_label}){tail_md}",
@@ -194,7 +205,15 @@ class Terminal(CallableTool2[ShellParams]):
                     f"Command terminated by signal: {exit_signal}.{truncated_note}",
                     brief=f"Signal: {exit_signal}{tail_md}",
                 )
-            if exit_code not in (None, 0):
+            if exit_code is None:
+                # Neither wait_for_terminal_exit nor the output snapshot gave an
+                # exit status: the command's outcome is unknown, so this cannot
+                # be reported as success.
+                return builder.error(
+                    f"Command finished without an exit status.{truncated_note}",
+                    brief=f"No exit status{tail_md}",
+                )
+            if exit_code != 0:
                 return builder.error(
                     f"Command failed with exit code: {exit_code}.{truncated_note}",
                     brief=f"Failed with exit code: {exit_code}{tail_md}",
@@ -203,7 +222,10 @@ class Terminal(CallableTool2[ShellParams]):
         finally:
             if terminal_id is not None:
                 with suppress(Exception):
-                    await self._acp_conn.release_terminal(
-                        session_id=self._acp_session_id,
-                        terminal_id=terminal_id,
-                    )
+                    # Bounded: a stalled client must not turn result reporting
+                    # into a hang.
+                    async with asyncio.timeout(_POST_TIMEOUT_RPC_SECONDS):
+                        await self._acp_conn.release_terminal(
+                            session_id=self._acp_session_id,
+                            terminal_id=terminal_id,
+                        )
