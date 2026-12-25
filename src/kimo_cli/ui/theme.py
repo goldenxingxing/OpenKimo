@@ -7,7 +7,7 @@ terminal themes only requires changing the active ``ThemeName``.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal
 
@@ -337,7 +337,8 @@ def set_active_theme(theme: ThemeName) -> None:
 
 
 def get_active_theme() -> ThemeName:
-    return _active_theme
+    """The theme in effect: a loaded custom theme's base wins over the preference."""
+    return _base_name()
 
 
 def _base_name() -> ThemeName:
@@ -393,7 +394,7 @@ def get_toolbar_colors() -> ToolbarColors:
     valid = {
         k: v
         for k, v in custom.toolbar.items()
-        if hasattr(base, k) and _is_valid_override("toolbar", v)
+        if k in _field_names(base) and _is_valid_override("toolbar", v)
     }
     return replace(base, **valid)
 
@@ -404,6 +405,13 @@ def get_mcp_prompt_colors() -> MCPPromptColors:
     if custom is None or not custom.mcp:
         return base
     valid = {
-        k: v for k, v in custom.mcp.items() if hasattr(base, k) and _is_valid_override("mcp", v)
+        k: v
+        for k, v in custom.mcp.items()
+        if k in _field_names(base) and _is_valid_override("mcp", v)
     }
     return replace(base, **valid)
+
+
+def _field_names(obj: object) -> frozenset[str]:
+    """Actual dataclass field names, excluding dunders that ``hasattr`` would accept."""
+    return frozenset(f.name for f in fields(obj))  # type: ignore[arg-type]

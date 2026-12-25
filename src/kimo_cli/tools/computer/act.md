@@ -21,7 +21,8 @@ Disciplines
    A batch that reports `effect not verified` still needs the observation to be read.
 3. Keep `delivery_mode="background"` unless the app ignores background input (Electron,
    LibreOffice, some canvas apps) — then set `foreground_fallback=true` or switch the batch to
-   `foreground`, which activates the window and may move the user's pointer.
+   `foreground`, which activates the window and may move the user's pointer. These two
+   options apply to `steps` only: `script` runs without them.
 4. Text input: `type_text` for typing, `set_value` for text fields that support it (more
    reliable), `hotkey` for shortcuts. Paste long text with `ComputerApp(action="clipboard_write")`
    plus a paste hotkey when typing is slow or lossy.

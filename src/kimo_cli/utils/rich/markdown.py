@@ -253,6 +253,15 @@ class BlockQuote(TextElement):
         self.elements.append(child)
         return False
 
+    def on_text(self, context: MarkdownContext, text: TextType) -> None:
+        # Text is rendered from ``self.elements``, so a bare token (e.g. a direct
+        # html_block) must become a child paragraph or it is dropped.
+        paragraph = Paragraph(justify="left")
+        paragraph.on_enter(context)
+        paragraph.on_text(context, text)
+        paragraph.on_leave(context)
+        self.elements.append(paragraph)
+
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         render_options = options.update(width=options.max_width - 4)
         style = self.style.without_color
@@ -436,13 +445,31 @@ class ListItem(TextElement):
         self.elements.append(child)
         return False
 
+    def on_text(self, context: MarkdownContext, text: TextType) -> None:
+        # Rendered from ``self.elements``: wrap bare text in a paragraph instead of
+        # letting TextElement.on_text store it in an unread ``self.text``.
+        paragraph = Paragraph(justify="left")
+        paragraph.on_enter(context)
+        paragraph.on_text(context, text)
+        paragraph.on_leave(context)
+        self.elements.append(paragraph)
+
+    def _prefix_options(self, options: ConsoleOptions, prefix_width: int) -> ConsoleOptions:
+        """Width left for content once the indent and marker are applied."""
+        reserved = LIST_INDENT_WIDTH * self.indent + prefix_width
+        return options.update(width=max(1, options.max_width - reserved))
+
     def render_bullet(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        lines = console.render_lines(self.elements, options, style=self.style)
         indent_padding_len = LIST_INDENT_WIDTH * self.indent
-        indent_text = " " * indent_padding_len
         bullet = Segment("• ")
-        new_line = Segment("\n")
         bullet_width = len(bullet.text)
+        lines = console.render_lines(
+            self.elements,
+            self._prefix_options(options, bullet_width),
+            style=self.style,
+        )
+        indent_text = " " * indent_padding_len
+        new_line = Segment("\n")
         for first, line in loop_first(lines):
             if first:
                 if indent_text:
@@ -465,13 +492,17 @@ class ListItem(TextElement):
     def render_number(
         self, console: Console, options: ConsoleOptions, number: int, last_number: int
     ) -> RenderResult:
-        lines = console.render_lines(self.elements, options, style=self.style)
-        new_line = Segment("\n")
         indent_padding_len = LIST_INDENT_WIDTH * self.indent
-        indent_text = " " * indent_padding_len
         numeral_text = f"{number}. "
         numeral = Segment(numeral_text)
         numeral_width = len(numeral_text)
+        lines = console.render_lines(
+            self.elements,
+            self._prefix_options(options, numeral_width),
+            style=self.style,
+        )
+        new_line = Segment("\n")
+        indent_text = " " * indent_padding_len
         for first, line in loop_first(lines):
             if first:
                 if indent_text:

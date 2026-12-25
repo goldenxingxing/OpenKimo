@@ -116,15 +116,29 @@ async def _keyboard_listener(
     async def _keyboard():
         while True:
             event = await listener.get()
-            await handler(listener, event)
+            try:
+                await handler(listener, event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # One failing handler (pager, prompt, telemetry) must not stop
+                # keyboard input for the rest of the run.
+                logger.exception("Keyboard handler failed; continuing to read keys")
 
     task = asyncio.create_task(_keyboard())
     try:
-        yield
+        try:
+            yield
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Keyboard task failed")
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        # Always stop the listener: it owns the raw-mode terminal thread.
         await listener.stop()
 
 
@@ -809,9 +823,14 @@ class _LiveView:
     def append_tool_call_part(self, part: ToolCallPart) -> None:
         if not part.arguments_part:
             return
-        if self._last_tool_call_block is None:
+        # Parallel calls can interleave chunks; prefer the owning block by id and
+        # fall back to the most recent one only when the provider gave no id.
+        block = self._tool_call_blocks.get(part.tool_call_id) if part.tool_call_id else None
+        if block is None:
+            block = self._last_tool_call_block
+        if block is None:
             return
-        self._last_tool_call_block.append_args_part(part.arguments_part)
+        block.append_args_part(part.arguments_part)
         self.refresh_soon()
 
     def append_tool_result(self, result: ToolResult) -> None:

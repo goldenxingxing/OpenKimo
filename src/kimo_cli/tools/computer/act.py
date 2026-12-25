@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Literal, cast, override
 
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from kimo_cli.soul.agent import Runtime
 from kimo_cli.soul.approval import Approval
 from kimo_cli.tools import SkipThisTool
+from kimo_cli.tools.display import ShellDisplayBlock
 from kimo_cli.tools.utils import load_desc
 
 from . import shared
@@ -37,13 +39,17 @@ class Params(BaseModel):
     delivery_mode: Literal["background", "foreground"] | None = Field(
         default=None,
         description=(
-            "background never moves the pointer or focus; foreground activates the window. "
-            "Omit to use the [computer] delivery_mode setting (default background)."
+            "Steps only (ignored with script). background never moves the pointer or focus; "
+            "foreground activates the window. Omit to use the [computer] delivery_mode "
+            "setting (default background)."
         ),
     )
     foreground_fallback: bool = Field(
         default=False,
-        description="Retry once in foreground when the app ignores background input (Electron).",
+        description=(
+            "Steps only (ignored with script). Retry once in foreground when the app ignores "
+            "background input (Electron)."
+        ),
     )
     delay_ms: int | None = Field(default=None, description="Pause between steps, 0-2000 ms.")
     app: str | None = Field(default=None, description="Default app for steps that name no window.")
@@ -92,13 +98,30 @@ class ComputerAct(CallableTool2[Params]):
             if params.steps
             else f"run_script: {(params.script or '')[:120]}"
         )
-        result = await self._approval.request(self.name, "computer use", f"操作电脑：{summary}")
+        # The summary is a label only: the approval must show everything that runs.
+        display = (
+            [
+                ShellDisplayBlock(
+                    language="json",
+                    command=json.dumps(params.steps, ensure_ascii=False, indent=2),
+                )
+            ]
+            if params.steps
+            else [ShellDisplayBlock(language="javascript", command=params.script or "")]
+        )
+        result = await self._approval.request(
+            self.name, "computer use", f"操作电脑：{summary}", display=display
+        )
         if not result:
             return result.rejection_error()
         return None
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
+        if params.script and (params.delivery_mode is not None or params.foreground_fallback):
+            return shared.fail(
+                "delivery_mode 与 foreground_fallback 仅对 steps 生效，script 模式不支持"
+            )
         if err := await self._maybe_approve(params):
             return err
         try:
@@ -132,7 +155,8 @@ class ComputerAct(CallableTool2[Params]):
         except Exception as e:  # pragma: no cover - defensive
             return shared.fail(f"执行失败：{e}")
 
-        text = shared.clip_tree(shared.result_text(result))
+        # Never hand secure-field values to the model; the driver may not mask them.
+        text = shared.clip_tree(shared.mask_secure_rows(shared.result_text(result)))
         head = f"操作：{summary}\n\n"
         if getattr(result, "is_error", False):
             return shared.fail(head + text, brief="Computer action failed", output=head + text)

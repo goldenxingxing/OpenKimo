@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, runtime_checkable
 
@@ -142,9 +143,13 @@ def should_auto_compact(
         return True
     if max_context_size <= 0:
         return False
+    if token_count >= max_context_size * trigger_ratio:
+        return True
+    # Skip the reservation trigger when the reservation cannot fit in the window:
+    # it would hold for every token count and compact on every step.
     return (
-        token_count >= max_context_size * trigger_ratio
-        or token_count + reserved_context_size >= max_context_size
+        reserved_context_size < max_context_size
+        and token_count + reserved_context_size >= max_context_size
     )
 
 
@@ -348,7 +353,9 @@ def _user_request_text(message: Message) -> str:
         for part in message.content
         if isinstance(part, TextPart)
         and part.text.strip()
-        and not part.text.lstrip().startswith(("<system", "<notification"))
+        and not part.text.lstrip().startswith(
+            ("<system", "<notification", "<active-background-tasks")
+        )
     ).strip()
 
 
@@ -388,7 +395,12 @@ def _carried_details(to_compact: Sequence[Message], to_preserve: Sequence[Messag
     read: dict[str, None] = {}
     modified: dict[str, None] = {}
     carried_request = ""
-    results_by_id = {m.tool_call_id: m for m in to_compact if m.role == "tool" and m.tool_call_id}
+    # Keep every result per tool_call_id in arrival order: providers may reuse an
+    # id across calls, so a dict would pair a call with the wrong result.
+    results_by_id: dict[str, deque[Message]] = defaultdict(deque)
+    for m in to_compact:
+        if m.role == "tool" and m.tool_call_id:
+            results_by_id[m.tool_call_id].append(m)
 
     def _mark(files: dict[str, None], path: str) -> None:
         files.pop(path, None)
@@ -407,7 +419,9 @@ def _carried_details(to_compact: Sequence[Message], to_preserve: Sequence[Messag
                         if line.startswith("- "):
                             _mark(read if kind == "files_read" else modified, line[2:])
         for tool_call in message.tool_calls or ():
-            if _is_failed_tool_result(results_by_id.get(tool_call.id)):
+            queue = results_by_id.get(tool_call.id)
+            result = queue.popleft() if queue else None
+            if _is_failed_tool_result(result):
                 continue
             name = tool_call.function.name
             if name not in _FILE_READ_TOOLS | _FILE_WRITE_TOOLS:

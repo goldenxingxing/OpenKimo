@@ -38,6 +38,19 @@ def _description_for_os(os_kind: str) -> str:
     )
 
 
+def _is_recursive_root_pattern(pattern: str) -> bool:
+    """True when the first meaningful pattern segment is a recursive ``**``.
+
+    Leading ``.`` (and empty) segments are skipped: pathlib normalizes them away, so
+    ``./**/*.py`` runs the same whole-tree search as ``**/*.py``.
+    """
+    for segment in pattern.replace("\\", "/").split("/"):
+        if segment in {"", "."}:
+            continue
+        return segment.startswith("**")
+    return False
+
+
 class Params(BaseModel):
     pattern: str = Field(description=("Glob pattern to match files/directories."))
     directory: str | None = Field(
@@ -65,7 +78,7 @@ class Glob(CallableTool2[Params]):
 
     async def _validate_pattern(self, pattern: str) -> ToolError | None:
         """Validate that the pattern is safe to use."""
-        if pattern.startswith("**"):
+        if _is_recursive_root_pattern(pattern):
             ls_result = await list_directory(self._work_dir)
             return ToolError(
                 output=ls_result,
@@ -183,8 +196,21 @@ class Glob(CallableTool2[Params]):
                     "You may want to use a more specific pattern."
                 )
 
+            outputs: list[str] = []
+            for match_path in matches:
+                try:
+                    relative = match_path.relative_to(dir_path)
+                except ValueError:
+                    # A backend may return normalized paths that are not lexically
+                    # under `dir_path`; fall back to the canonical root instead of
+                    # letting one path abort the whole listing.
+                    try:
+                        relative = match_path.canonical().relative_to(root)
+                    except ValueError:
+                        continue
+                outputs.append(str(relative))
             return ToolOk(
-                output="\n".join(str(p.relative_to(dir_path)) for p in matches),
+                output="\n".join(outputs),
                 message=message,
             )
 

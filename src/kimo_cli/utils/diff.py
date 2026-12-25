@@ -14,6 +14,28 @@ _HUGE_FILE_THRESHOLD = 10000
 """Line count above which diff computation is skipped entirely."""
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split strictly on LF boundaries, keeping each line's terminator.
+
+    ``str.splitlines()`` also breaks on form feed, vertical tab, NEL and the
+    Unicode line/paragraph separators, which are ordinary characters inside a
+    source line; it would invent lines and drop the real terminators. Keeping
+    the terminator also lets a trailing-newline or LF/CRLF change count as a diff.
+    """
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _display_line(line: str) -> str:
+    """Line as shown in a block: without its LF terminator."""
+    return line[:-1] if line.endswith("\n") else line
+
+
 def format_unified_diff(
     old_text: str,
     new_text: str,
@@ -33,8 +55,8 @@ def format_unified_diff(
     Returns:
         A unified diff string.
     """
-    old_lines = old_text.splitlines(keepends=True)
-    new_lines = new_text.splitlines(keepends=True)
+    old_lines = _split_lf_lines(old_text)
+    new_lines = _split_lf_lines(new_text)
 
     # Ensure lines end with newline for proper diff formatting
     if old_lines and not old_lines[-1].endswith("\n"):
@@ -75,8 +97,8 @@ def _build_diff_blocks_sync(
     if old_text == new_text:
         return []
 
-    old_lines = old_text.splitlines()
-    new_lines = new_text.splitlines()
+    old_lines = _split_lf_lines(old_text)
+    new_lines = _split_lf_lines(new_text)
 
     max_lines = max(len(old_lines), len(new_lines))
 
@@ -111,8 +133,8 @@ def _build_diff_blocks_sync(
         blocks.append(
             DiffDisplayBlock(
                 path=path,
-                old_text="\n".join(old_lines[i1:i2]),
-                new_text="\n".join(new_lines[j1:j2]),
+                old_text="\n".join(_display_line(line) for line in old_lines[i1:i2]),
+                new_text="\n".join(_display_line(line) for line in new_lines[j1:j2]),
                 old_start=i1 + 1,
                 new_start=j1 + 1,
             )

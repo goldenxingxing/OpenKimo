@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from urllib.parse import urlparse
 
@@ -12,6 +13,8 @@ from kaos.path import KaosPath
 from kimo_cli.utils.logging import logger
 
 _TIMEOUT = 5.0
+# Bound on reaping a killed git process: a stalled SSH channel must not hang us.
+_CLEANUP_TIMEOUT = 1.0
 _MAX_DIRTY_FILES = 20
 
 
@@ -90,25 +93,48 @@ async def _run_git(args: list[str], cwd: str, timeout: float = _TIMEOUT) -> str 
     """
     proc = None
     try:
-        proc = await kaos.exec("git", "-C", cwd, *args)
-        proc.stdin.close()
-        stdout_bytes = await asyncio.wait_for(proc.stdout.read(-1), timeout=timeout)
-        exit_code = await asyncio.wait_for(proc.wait(), timeout=timeout)
-        if exit_code != 0:
-            return None
-        return stdout_bytes.decode("utf-8", errors="replace").rstrip()
+        # One budget covers spawn, draining and wait: ``kaos.exec`` may be a
+        # network round-trip on SSH backends, and git can block writing to a
+        # full stderr pipe when it is never drained.
+        async with asyncio.timeout(timeout):
+            proc = await kaos.exec("git", "-C", cwd, *args)
+            proc.stdin.close()
+            stdout_bytes, _ = await asyncio.gather(proc.stdout.read(-1), _drain(proc.stderr))
+            exit_code = await proc.wait()
     except TimeoutError:
         logger.debug("git {args} timed out after {t}s", args=args, t=timeout)
-        if proc is not None:
-            await proc.kill()
-            await proc.wait()
+        await _reap(proc)
         return None
+    except asyncio.CancelledError:
+        await _reap(proc)
+        raise
     except Exception:
         logger.debug("git {args} failed", args=args)
-        if proc is not None and proc.returncode is None:
-            await proc.kill()
-            await proc.wait()
+        await _reap(proc)
         return None
+    if exit_code != 0:
+        return None
+    return stdout_bytes.decode("utf-8", errors="replace").rstrip()
+
+
+async def _drain(stream: object) -> None:
+    """Read a stderr stream to EOF so the child never blocks on a full pipe."""
+    with contextlib.suppress(Exception):
+        await stream.read(-1)  # type: ignore[attr-defined]
+
+
+async def _reap(proc: object | None) -> None:
+    """Best-effort kill + bounded wait; cleanup failures must never escape."""
+    if proc is None:
+        return
+    try:
+        if proc.returncode is None:  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                await proc.kill()  # type: ignore[attr-defined]
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=_CLEANUP_TIMEOUT)  # type: ignore[attr-defined]
+    except BaseException:  # noqa: BLE001 - cleanup must not mask the original outcome
+        pass
 
 
 # Well-known public hosts whose remote URLs are safe to surface and
@@ -160,12 +186,21 @@ def _parse_project_name(remote_url: str) -> str | None:
     ``https://gitee.com/owner/repo.git``) formats by taking the
     trailing ``owner/repo`` component regardless of host.
     """
+    if "://" in remote_url:
+        # URL form: take only the path so userinfo, host:port and scheme are
+        # never part of the project name.
+        try:
+            parsed = urlparse(remote_url)
+        except ValueError:
+            return None
+        return _trailing_owner_repo(parsed.path)
     # SSH format: git@host:owner/repo.git
     m = re.search(r":([^/]+/[^/]+?)(?:\.git)?$", remote_url)
     if m:
         return m.group(1)
-    # HTTPS format: https://host/owner/repo.git
-    m = re.search(r"/([^/]+/[^/]+?)(?:\.git)?$", remote_url)
-    if m:
-        return m.group(1)
     return None
+
+
+def _trailing_owner_repo(path: str) -> str | None:
+    m = re.search(r"/([^/]+/[^/]+?)(?:\.git)?$", path)
+    return m.group(1) if m else None
