@@ -44,10 +44,19 @@ class ACPTestClient:
         tool_call: acp.schema.ToolCallUpdate,
         **kwargs: Any,
     ) -> acp.schema.RequestPermissionResponse:
+        # ACP requires `selected` to reference an option_id offered by this request,
+        # so pick a real allow option instead of hardcoding an id the agent never sends.
+        chosen = next((o for o in options if o.kind == "allow_once"), None)
+        if chosen is None:
+            chosen = next((o for o in options if not o.kind.startswith("reject")), None)
+        if chosen is None:
+            return acp.schema.RequestPermissionResponse(
+                outcome=acp.schema.DeniedOutcome(outcome="cancelled")
+            )
         return acp.schema.RequestPermissionResponse(
             outcome=acp.schema.AllowedOutcome(
                 outcome="selected",
-                option_id="allow",
+                option_id=chosen.option_id,
             )
         )
 

@@ -297,7 +297,7 @@ const SubToolCallItem = ({
               {step.errorText}
             </pre>
           )}
-          {step.output && !step.errorText && (
+          {step.output && (
             <pre className="text-xs text-foreground/60 whitespace-pre-wrap max-h-24 overflow-y-auto">
               {step.output.length > 500
                 ? `${step.output.slice(0, 500)}…`

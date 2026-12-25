@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorBoundary as ReactErrorBoundary, type FallbackProps } from "react-error-boundary";
 import { AlertTriangle, RefreshCw, Copy, Check } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -7,6 +7,15 @@ import { Button } from "./ui/button";
 function ErrorFallback({ error, resetErrorBoundary }: FallbackProps) {
   const { t } = useTranslation("errors");
   const [copied, setCopied] = useState(false);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
 
   const copyError = async () => {
     const errorObj = error instanceof Error ? error : new Error(String(error));
@@ -14,7 +23,13 @@ function ErrorFallback({ error, resetErrorBoundary }: FallbackProps) {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current);
+      }
+      resetTimerRef.current = setTimeout(() => {
+        resetTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
       // Clipboard unavailable or permission denied: leave the button unchanged.
     }

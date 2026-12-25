@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type SubagentInfo, getSubagents } from "@/lib/api";
-import { Bot, ChevronDown, Cpu } from "lucide-react";
+import { AlertCircle, Bot, ChevronDown, Cpu } from "lucide-react";
 
 interface AgentScopeBarProps {
   sessionId: string;
@@ -25,17 +25,36 @@ export function AgentScopeBar({
 }: AgentScopeBarProps) {
   const [agents, setAgents] = useState<SubagentInfo[]>([]);
   const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const loadedSessionRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    getSubagents(sessionId, refreshKey > 0)
-      .then((res) => { if (!cancelled) setAgents(res); })
-      .catch(() => { if (!cancelled) setAgents([]); });
+    // Only drop already-loaded agents when switching sessions; a failed refresh
+    // keeps the previous list instead of hiding the whole scope bar.
+    if (loadedSessionRef.current !== sessionId) {
+      loadedSessionRef.current = sessionId;
+      setAgents([]);
+    }
+    setFailed(false);
+    void (async () => {
+      try {
+        const res = await getSubagents(sessionId, refreshKey > 0);
+        if (!cancelled) {
+          setAgents(res);
+          setFailed(false);
+        }
+      } catch {
+        if (!cancelled) setFailed(true);
+      }
+    })();
     return () => { cancelled = true; };
-  }, [sessionId, refreshKey]);
+  }, [sessionId, refreshKey, attempt]);
 
-  // Don't render if no sub-agents
-  if (agents.length === 0) return null;
+  // Keep the bar (and Main Agent) reachable while an error is showing or a
+  // sub-agent is still selected.
+  if (agents.length === 0 && !failed && selectedAgentId === null) return null;
 
   const selectedAgent = selectedAgentId
     ? agents.find((a) => a.agent_id === selectedAgentId)
@@ -97,6 +116,16 @@ export function AgentScopeBar({
         ))}
         {agents.length > 5 && (
           <span className="text-[10px] text-muted-foreground">+{agents.length - 5} more</span>
+        )}
+        {failed && (
+          <button
+            onClick={() => setAttempt((v) => v + 1)}
+            className="flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/10 transition-colors"
+            title="Failed to load sub-agents. Click to retry."
+          >
+            <AlertCircle size={11} />
+            Retry
+          </button>
         )}
       </div>
 

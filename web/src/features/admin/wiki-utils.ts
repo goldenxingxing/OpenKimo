@@ -1,7 +1,8 @@
-// The server's rule is Python's `[\w][\w-]*` with Unicode `\w`. This is the
-// same shape for letters, digits and underscore; the server has the last word.
-const SLUG = /^[\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_-]*$/u;
-const SLUG_BREAK = /[^\p{L}\p{M}\p{N}_-]+/gu;
+// The server's rule is Python's `[\w][\w-]*` with Unicode `\w`. Python's `\w`
+// matches letters, digits and underscore but not combining marks (`\p{M}`), so
+// those are excluded here too; the server has the last word.
+const SLUG = /^[\p{L}\p{N}_][\p{L}\p{N}_-]*$/u;
+const SLUG_BREAK = /[^\p{L}\p{N}_-]+/gu;
 const REPEATED_HYPHENS = /-{2,}/g;
 const EDGE_HYPHENS = /^-+|-+$/g;
 const TAG_SEPARATOR = /[,，]/;
@@ -14,11 +15,16 @@ export function isValidSlug(slug: string): boolean {
 
 /** `Release Train!` → `Release-Train`; CJK is kept as it is. */
 export function suggestSlug(title: string): string {
-  return title
-    .trim()
-    .replace(SLUG_BREAK, "-")
-    .replace(REPEATED_HYPHENS, "-")
-    .replace(EDGE_HYPHENS, "") || "untitled";
+  return (
+    title
+      // Compose decomposed accents (NFD, typical of macOS input) into letters
+      // instead of letting them be replaced by hyphens.
+      .normalize("NFC")
+      .trim()
+      .replace(SLUG_BREAK, "-")
+      .replace(REPEATED_HYPHENS, "-")
+      .replace(EDGE_HYPHENS, "") || "untitled"
+  );
 }
 
 /** Comma-separated, either width of comma; blanks and repeats dropped, order kept. */

@@ -57,9 +57,14 @@ export function nextExpandAll(
   ids: string[],
 ): { expanded: Set<string>; action: "expand" | "collapse" } {
   const allOpen = ids.length > 0 && ids.every((id) => current.has(id));
-  return allOpen
-    ? { expanded: new Set(), action: "collapse" }
-    : { expanded: new Set(ids), action: "expand" };
+  if (allOpen) {
+    return { expanded: new Set(), action: "collapse" };
+  }
+  // Merge rather than replace: categories absent from `ids` (e.g. while the
+  // groups are still loading and `ids` is empty) keep their remembered state.
+  const expanded = new Set(current);
+  for (const id of ids) expanded.add(id);
+  return { expanded, action: "expand" };
 }
 
 function safeStorage(): Pick<Storage, "getItem" | "setItem"> | undefined {

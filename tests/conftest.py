@@ -346,9 +346,9 @@ def task_list_tool(runtime: Runtime) -> Generator[TaskList]:
 
 
 @pytest.fixture
-def task_output_tool(runtime: Runtime) -> TaskOutput:
+def task_output_tool(runtime: Runtime) -> Generator[TaskOutput]:
     with tool_call_context("TaskOutput"):
-        return TaskOutput(runtime)
+        yield TaskOutput(runtime)
 
 
 @pytest.fixture

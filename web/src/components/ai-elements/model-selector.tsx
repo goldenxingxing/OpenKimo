@@ -39,9 +39,14 @@ export const ModelSelectorContent = ({
   className,
   children,
   title = "Model Selector",
+  showCloseButton = false,
   ...props
 }: ModelSelectorContentProps) => (
-  <DialogContent className={cn("p-0", className)} {...props}>
+  <DialogContent
+    className={cn("p-0", className)}
+    showCloseButton={showCloseButton}
+    {...props}
+  >
     <DialogTitle className="sr-only">{title}</DialogTitle>
     <Command className="**:data-[slot=command-input-wrapper]:h-auto">
       {children}

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ChevronDownIcon,
@@ -96,21 +96,28 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
 
   const lastTargetId = useLastOpenTargetId();
 
+  const [isOpening, setIsOpening] = useState(false);
+  const openingRef = useRef(false);
+  const copyingRef = useRef(false);
+
   const lastTarget = useMemo(
     () => menuTargets.find((t) => t.id === lastTargetId) ?? null,
     [menuTargets, lastTargetId],
   );
 
   const handleCopyPath = useCallback(async () => {
-    if (!workDir) {
+    if (!workDir || copyingRef.current) {
       return;
     }
+    copyingRef.current = true;
     try {
       await navigator.clipboard.writeText(workDir);
       toast.success(t("openIn.pathCopied"), { description: workDir });
     } catch (error) {
       console.error("Failed to copy path:", error);
       toast.error(t("openIn.copyFailed"));
+    } finally {
+      copyingRef.current = false;
     }
   }, [workDir, t]);
 
@@ -122,6 +129,12 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
         });
         return;
       }
+      // One launch at a time: rapid clicks must not spawn duplicate windows.
+      if (openingRef.current) {
+        return;
+      }
+      openingRef.current = true;
+      setIsOpening(true);
       try {
         await openViaBackend(target.backendApp, workDir);
         setLastOpenTargetId(target.id);
@@ -133,6 +146,9 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
               ? error.message
               : t("openIn.unexpectedError"),
         });
+      } finally {
+        openingRef.current = false;
+        setIsOpening(false);
       }
     },
     [workDir, t],
@@ -173,7 +189,7 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
               type="button"
               variant="outline"
               size="sm"
-              disabled={!hasWorkDir}
+              disabled={!hasWorkDir || isOpening}
               className="h-8 px-2 text-xs"
               aria-label={t("openIn.openInLabel", { label: lastTarget.label })}
               onClick={() => handleOpenTarget(lastTarget)}
@@ -192,7 +208,7 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
             type="button"
             variant="outline"
             size="sm"
-            disabled={!hasWorkDir}
+            disabled={!hasWorkDir || isOpening}
             className="h-8 px-2 text-xs"
             aria-label={t("openIn.chooseApp")}
           >
@@ -204,6 +220,7 @@ export function OpenInMenu({ workDir, className }: OpenInMenuProps) {
           {menuTargets.map((target) => (
             <DropdownMenuItem
               key={target.id}
+              disabled={isOpening}
               onSelect={() => handleOpenTarget(target)}
               aria-label={
                 target.id === lastTargetId

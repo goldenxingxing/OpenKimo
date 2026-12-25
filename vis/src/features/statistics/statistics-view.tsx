@@ -287,7 +287,7 @@ function ProjectTable({
         </thead>
         <tbody>
           {projects.map((p) => {
-            const segments = p.work_dir.split("/");
+            const segments = p.work_dir.split(/[\\/]+/).filter(Boolean);
             const shortName = segments[segments.length - 1] || p.work_dir;
             return (
               <tr key={p.work_dir} className="border-b last:border-b-0">

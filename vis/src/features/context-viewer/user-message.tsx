@@ -51,8 +51,11 @@ export function UserMessage({ message }: UserMessageProps) {
           </button>
         </div>
 
-        {/* Text content */}
-        <TextContent text={textContent} />
+        {/* Text content: skip the "(empty)" placeholder when attachments already
+            carry the message. */}
+        {(textContent || (images.length === 0 && audios.length === 0 && videos.length === 0)) && (
+          <TextContent text={textContent} />
+        )}
 
         {/* Images */}
         {images.map((img, i) => (

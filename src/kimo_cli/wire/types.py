@@ -449,7 +449,7 @@ class ApprovalRequest(BaseModel):
         Returns:
             ApprovalResponse.Kind: The response to the approval request.
         """
-        return await self._get_future()
+        return await asyncio.shield(self._get_future())
 
     def resolve(self, response: ApprovalResponse.Kind, feedback: str = "") -> None:
         """
@@ -469,7 +469,7 @@ class ApprovalRequest(BaseModel):
     @property
     def resolved(self) -> bool:
         """Whether the request is resolved."""
-        return self._future is not None and self._future.done()
+        return self._future is not None and self._future.done() and not self._future.cancelled()
 
 
 class QuestionOption(BaseModel):
@@ -542,7 +542,7 @@ class QuestionRequest(BaseModel):
         Returns:
             dict[str, str]: Mapping from question text to answer.
         """
-        return await self._get_future()
+        return await asyncio.shield(self._get_future())
 
     def resolve(self, answers: dict[str, str]) -> None:
         """
@@ -562,7 +562,7 @@ class QuestionRequest(BaseModel):
     @property
     def resolved(self) -> bool:
         """Whether the question request is resolved."""
-        return self._future is not None and self._future.done()
+        return self._future is not None and self._future.done() and not self._future.cancelled()
 
 
 class ToolCallRequest(BaseModel):
@@ -601,7 +601,7 @@ class ToolCallRequest(BaseModel):
         Returns:
             ToolReturnValue: The tool execution result.
         """
-        return await self._get_future()
+        return await asyncio.shield(self._get_future())
 
     def resolve(self, result: ToolReturnValue) -> None:
         """
@@ -615,7 +615,7 @@ class ToolCallRequest(BaseModel):
     @property
     def resolved(self) -> bool:
         """Whether the tool call is resolved."""
-        return self._future is not None and self._future.done()
+        return self._future is not None and self._future.done() and not self._future.cancelled()
 
 
 type Event = (
@@ -691,7 +691,7 @@ class HookRequest(BaseModel):
 
     async def wait(self) -> tuple[Action, str]:
         """Wait for client response. Returns (action, reason)."""
-        return await self._get_future()
+        return await asyncio.shield(self._get_future())
 
     def resolve(self, action: Action, reason: str = "") -> None:
         """Resolve with client's decision."""
@@ -701,7 +701,7 @@ class HookRequest(BaseModel):
 
     @property
     def resolved(self) -> bool:
-        return self._future is not None and self._future.done()
+        return self._future is not None and self._future.done() and not self._future.cancelled()
 
 
 type Request = ApprovalRequest | ToolCallRequest | QuestionRequest | HookRequest

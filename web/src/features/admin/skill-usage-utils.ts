@@ -22,7 +22,13 @@ export function indexUsage(
   const index = new Map<string, SkillUsageEntry>();
   if (!report) return index;
   for (const entry of report.skills) {
-    index.set(entry.name.toLowerCase(), entry);
+    const key = entry.name.toLowerCase();
+    const existing = index.get(key);
+    // Duplicate display names collapse onto one key; keep the busiest entry so
+    // a blind overwrite cannot replace a high count with a lower one.
+    if (!existing || entry.count > existing.count) {
+      index.set(key, entry);
+    }
   }
   return index;
 }

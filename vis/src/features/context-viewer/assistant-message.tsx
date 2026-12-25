@@ -148,7 +148,7 @@ function MediaBlock({ part, i }: { part: ContentPart; i: number }) {
       </div>
     );
   }
-  if (part.type === "video_url" && part.video_url) {
+  if (part.type === "video_url" && part.video_url?.url) {
     return (
       <div key={i} className="my-2">
         <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">

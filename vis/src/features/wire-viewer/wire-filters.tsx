@@ -25,7 +25,7 @@ const FILTER_PRESETS: FilterPreset[] = [
   { label: "All Events", types: new Set(), errorsOnly: false },
   { label: "Errors Only", types: new Set(), errorsOnly: true },
   { label: "Tool Calls", types: new Set(["ToolCall", "ToolResult", "ToolCallPart"]), errorsOnly: false },
-  { label: "Thinking", types: new Set(["ThinkPart", "TextPart"]), errorsOnly: false },
+  { label: "Thinking", types: new Set(["ThinkPart"]), errorsOnly: false },
   { label: "Approvals", types: new Set(["ApprovalRequest", "ApprovalResponse"]), errorsOnly: false },
   { label: "Sub-agents", types: new Set(["SubagentEvent"]), errorsOnly: false },
 ];

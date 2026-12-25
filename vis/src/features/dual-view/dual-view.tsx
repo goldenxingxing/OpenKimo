@@ -113,10 +113,17 @@ function getContextSummary(msg: ContextMessage): string {
   }
   if (msg.role === "assistant") {
     if (msg.tool_calls && msg.tool_calls.length > 0) {
-      return msg.tool_calls.map((tc) => `${tc.function.name}()`).join(", ");
+      // Session JSON is unvalidated: tolerate malformed tool call entries.
+      return msg.tool_calls
+        .filter((tc) => tc != null)
+        .map((tc) => `${tc.function?.name ?? "unknown"}()`)
+        .join(", ");
     }
     const parts = normalizeContent(msg.content);
-    const text = parts.map((p) => p.text ?? p.think ?? p.thinking ?? "").join(" ");
+    const text = parts
+      .filter((p) => p != null)
+      .map((p) => p.text ?? p.think ?? p.thinking ?? "")
+      .join(" ");
     return text.slice(0, 100);
   }
   if (msg.role === "user" || msg.role === "system") {

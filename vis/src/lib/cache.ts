@@ -51,6 +51,9 @@ class ApiCache {
         // Only write back if this request still owns the entry; invalidate()
         // or a newer request may have replaced it in the meantime.
         if (this.store.get(key)?.promise === promise) {
+          // Delete first so the refreshed entry moves to the end of the Map's
+          // insertion order, matching its refreshed timestamp.
+          this.store.delete(key);
           this.store.set(key, { data, timestamp: Date.now() });
         }
         this.evictIfNeeded();

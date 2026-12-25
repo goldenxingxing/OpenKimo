@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from kosong.utils.typing import JsonType
 from pydantic import (
@@ -254,10 +254,10 @@ class JSONRPCRequestMessage(_MessageBase):
         raise ValueError("Request message deserialization is not implemented.")
 
 
-type JSONRPCInMessage = (
-    JSONRPCSuccessResponse
-    | JSONRPCErrorResponse
-    | JSONRPCInitializeMessage
+type JSONRPCInResponse = JSONRPCSuccessResponse | JSONRPCErrorResponse
+
+type JSONRPCInRequest = (
+    JSONRPCInitializeMessage
     | JSONRPCPromptMessage
     | JSONRPCSteerMessage
     | JSONRPCReplayMessage
@@ -267,7 +267,35 @@ type JSONRPCInMessage = (
     | JSONRPCSetCompactionRatioMessage
     | JSONRPCCancelMessage
 )
-JSONRPCInMessageAdapter = TypeAdapter[JSONRPCInMessage](JSONRPCInMessage)
+
+type JSONRPCInMessage = JSONRPCInResponse | JSONRPCInRequest
+
+_JSONRPCInRequestAdapter = TypeAdapter(Annotated[JSONRPCInRequest, Field(discriminator="method")])
+_JSONRPCInResponseAdapter = TypeAdapter[JSONRPCInResponse](JSONRPCInResponse)
+_JSONObjectAdapter = TypeAdapter[dict[str, Any]](dict[str, Any])
+
+
+class _JSONRPCInMessageAdapter:
+    """Validate inbound frames by shape instead of smart-union scoring.
+
+    Responses carry no ``method``; requests must carry an explicit ``method`` tag so
+    that a frame can never validate as a request type it does not declare, and a
+    request frame can never be mistaken for a response.
+    """
+
+    def validate_python(self, value: Any) -> JSONRPCInMessage:
+        if isinstance(value, BaseModel):
+            return value  # type: ignore[return-value]
+        payload = _JSONObjectAdapter.validate_python(value)
+        if "method" in payload:
+            return _JSONRPCInRequestAdapter.validate_python(payload)
+        return _JSONRPCInResponseAdapter.validate_python(payload)
+
+    def validate_json(self, value: str | bytes) -> JSONRPCInMessage:
+        return self.validate_python(_JSONObjectAdapter.validate_json(value))
+
+
+JSONRPCInMessageAdapter = _JSONRPCInMessageAdapter()
 JSONRPC_IN_METHODS = {
     "initialize",
     "prompt",

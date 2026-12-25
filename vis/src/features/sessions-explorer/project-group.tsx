@@ -5,7 +5,8 @@ import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
 
 function shortProjectName(workDir: string): string {
   if (!workDir) return "Unknown";
-  const parts = workDir.replace(/\/$/, "").split("/");
+  // Handle both POSIX and Windows separators, plus repeated/trailing slashes.
+  const parts = workDir.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || workDir;
 }
 

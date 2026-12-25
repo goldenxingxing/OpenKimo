@@ -110,7 +110,12 @@ export function fileExtension(filename: string): string {
 }
 
 export function fileKind(filename: string, mediaType?: string): FileKind {
-  const byExtension = EXTENSION_KINDS[fileExtension(filename)];
+  const extension = fileExtension(filename);
+  // Own-property lookup only: names like `report.constructor` or `blob.__proto__`
+  // would otherwise resolve through Object.prototype to a truthy non-FileKind.
+  const byExtension = Object.hasOwn(EXTENSION_KINDS, extension)
+    ? EXTENSION_KINDS[extension]
+    : undefined;
   if (byExtension) {
     return byExtension;
   }

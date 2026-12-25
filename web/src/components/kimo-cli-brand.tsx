@@ -33,9 +33,10 @@ export function KimoCliBrand({
         rel="noopener noreferrer"
         className="flex items-center gap-2 hover:opacity-80 transition-opacity"
       >
+        {/* Decorative: the adjacent brand name text already names the link. */}
         <img
           src={logoSrc}
-          alt={brandName}
+          alt=""
           width={logoPx}
           height={logoPx}
           className={logoSize}

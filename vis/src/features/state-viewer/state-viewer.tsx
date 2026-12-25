@@ -110,6 +110,16 @@ export function StateViewer({ sessionId, refreshKey = 0 }: StateViewerProps) {
   const [state, setState] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadedSessionId, setLoadedSessionId] = useState(sessionId);
+
+  // Adjust state during render when the session changes so the first frame for
+  // the new session never flashes the previous session's state.
+  if (loadedSessionId !== sessionId) {
+    setLoadedSessionId(sessionId);
+    setState(null);
+    setLoading(true);
+    setError(null);
+  }
 
   useEffect(() => {
     let cancelled = false;
