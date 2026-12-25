@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { ComponentProps } from "react";
 import { Suspense, useEffect, useMemo, useState } from "react";
+import { ErrorBoundary } from "react-error-boundary";
 import { useTranslation } from "react-i18next";
 
 export type DisplayItem = {
@@ -155,53 +156,73 @@ type SearchResponseResult = {
  * Renders image_search_by_text results in a grid
  * Shows images from internal search API with hover overlays
  */
+const ImageSearchByTextItem = ({
+  image,
+  index,
+}: {
+  image: ImageSearchByTextResult["images"][number];
+  index: number;
+}) => {
+  const { t } = useTranslation("tools");
+  const src = image.clipThumbnail || image.thumbnail || image.original;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  // Only hide the source that actually failed: a replacement URL at the same
+  // position renders again instead of staying hidden for the component's life.
+  if (failedSrc === src) {
+    return null;
+  }
+
+  return (
+    <a
+      href={image.original}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="group relative overflow-hidden rounded-md border border-border/40 bg-card/20 transition-all hover:border-border hover:bg-card/40"
+    >
+      {/* biome-ignore lint/correctness/useImageSize: Dynamic image with unknown dimensions */}
+      {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event, not interactive */}
+      <img
+        src={src}
+        alt={image.meta?.title || t("display.imageN", { n: index + 1 })}
+        className="aspect-square w-full object-cover"
+        onError={() => setFailedSrc(src)}
+      />
+      {image.meta && (
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
+          {image.meta.title && (
+            <div className="text-xs font-medium text-white line-clamp-2">
+              {image.meta.title}
+            </div>
+          )}
+          {image.meta.source && (
+            <div className="mt-0.5 text-xs text-white/80">
+              {image.meta.source}
+            </div>
+          )}
+        </div>
+      )}
+    </a>
+  );
+};
+
 const ImageSearchByTextResults = ({
   result,
 }: {
   result: ImageSearchByTextResult;
-}) => {
-  const { t } = useTranslation("tools");
-  return (
-    <div className="my-2">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {result.images.map((image, idx) => (
-          <a
-            key={`${result.requestId}-${idx}`}
-            href={image.original}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="group relative overflow-hidden rounded-md border border-border/40 bg-card/20 transition-all hover:border-border hover:bg-card/40"
-          >
-            {/* biome-ignore lint/correctness/useImageSize: Dynamic image with unknown dimensions */}
-            {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event, not interactive */}
-            <img
-              src={image.clipThumbnail || image.thumbnail || image.original}
-              alt={image.meta?.title || t("display.imageN", { n: idx + 1 })}
-              className="aspect-square w-full object-cover"
-              onError={(e) => {
-                (e.currentTarget.parentElement as HTMLElement).style.display = "none";
-              }}
-            />
-            {image.meta && (
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
-                {image.meta.title && (
-                  <div className="text-xs font-medium text-white line-clamp-2">
-                    {image.meta.title}
-                  </div>
-                )}
-                {image.meta.source && (
-                  <div className="mt-0.5 text-xs text-white/80">
-                    {image.meta.source}
-                  </div>
-                )}
-              </div>
-            )}
-          </a>
-        ))}
-      </div>
+}) => (
+  <div className="my-2">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {result.images.map((image, idx) => (
+        <ImageSearchByTextItem
+          key={`${result.requestId}-${idx}`}
+          image={image}
+          index={idx}
+        />
+      ))}
     </div>
-  );
-};
+  </div>
+);
 
 /**
  * Renders image_search_by_image results (Google Lens)
@@ -211,52 +232,58 @@ const ImageSearchByImageResults = ({
   items,
 }: {
   items: ImageSearchByImageResult[];
-}) => (
-  <div className="my-2 space-y-3">
-    {items.map((item) => (
-      <div
-        key={item.link || item.title}
-        className="flex flex-col gap-3 rounded-md border border-border/40 bg-card/20 p-3 hover:bg-card/40 sm:flex-row"
-      >
-        {item.thumbnailUrl && (
-          <a
-            href={item.link}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex-shrink-0"
+}) => {
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({});
+  return (
+    <div className="my-2 space-y-3">
+      {items.map((item, index) => {
+        const thumb = item.thumbnailUrl;
+        return (
+          <div
+            key={`${item.link || item.title}-${index}`}
+            className="flex flex-col gap-3 rounded-md border border-border/40 bg-card/20 p-3 hover:bg-card/40 sm:flex-row"
           >
-            {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event, not interactive */}
-            <img
-              src={item.thumbnailUrl}
-              alt={item.title}
-              width={80}
-              height={80}
-              className="h-32 w-full rounded object-cover sm:h-20 sm:w-20"
-              onError={(e) => {
-                (e.currentTarget.parentElement as HTMLElement).style.display = "none";
-              }}
-            />
-          </a>
-        )}
-        <div className="min-w-0 flex-1">
-          <a
-            href={item.link}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-medium text-foreground hover:text-primary text-sm line-clamp-2"
-          >
-            {item.title}
-          </a>
-          {item.source && (
-            <div className="mt-1 text-xs text-muted-foreground">
-              {item.source}
+            {thumb && !failedThumbs[thumb] && (
+              <a
+                href={item.link}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-shrink-0"
+              >
+                {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event, not interactive */}
+                <img
+                  src={thumb}
+                  alt={item.title}
+                  width={80}
+                  height={80}
+                  className="h-32 w-full rounded object-cover sm:h-20 sm:w-20"
+                  onError={() =>
+                    setFailedThumbs((prev) => ({ ...prev, [thumb]: true }))
+                  }
+                />
+              </a>
+            )}
+            <div className="min-w-0 flex-1">
+              <a
+                href={item.link}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-foreground hover:text-primary text-sm line-clamp-2"
+              >
+                {item.title}
+              </a>
+              {item.source && (
+                <div className="mt-1 text-xs text-muted-foreground">
+                  {item.source}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
-    ))}
-  </div>
-);
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 /**
  * Renders web_search results
@@ -375,20 +402,41 @@ const SearchResponseResults = ({
  */
 type DiffDisplayData = {
   type: "diff";
-  path: string;
+  path?: string;
   old_text: string;
   new_text: string;
   is_summary?: boolean;
 };
 
 /**
- * Type guard for diff display data
+ * Type guard for diff display data.
+ * When `requireType` is set (JSON parsed from arbitrary text), the object must
+ * declare `type: "diff"` so unrelated objects with old_text/new_text are not
+ * mistaken for a diff.
  */
-function isDiffDisplayData(data: unknown): data is DiffDisplayData {
+function isDiffDisplayData(
+  data: unknown,
+  requireType = false,
+): data is DiffDisplayData {
   if (typeof data !== "object" || data === null) {
     return false;
   }
   const record = data as Record<string, unknown>;
+  if (requireType && record.type !== "diff") {
+    return false;
+  }
+  if (record.type !== undefined && record.type !== "diff") {
+    return false;
+  }
+  if (record.path !== undefined && typeof record.path !== "string") {
+    return false;
+  }
+  if (
+    record.is_summary !== undefined &&
+    typeof record.is_summary !== "boolean"
+  ) {
+    return false;
+  }
   return (
     "old_text" in record &&
     "new_text" in record &&
@@ -523,16 +571,20 @@ const DiffSummaryContent = ({ data }: { data: DiffDisplayData }) => {
 };
 
 const DiffContent = ({ data }: { data: DiffDisplayData }) => {
-  const { t } = useTranslation("tools");
+  const { t } = useTranslation(["tools", "errors", "common"]);
   const [file, setFile] = useState<File | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const { old_text: oldText, new_text: newText, path: filePath } = data;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey re-runs the load on retry
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
+    setLoadError(false);
     setFile(null);
 
     const loadDiff = async (): Promise<void> => {
@@ -547,6 +599,7 @@ const DiffContent = ({ data }: { data: DiffDisplayData }) => {
     loadDiff().catch((error: unknown) => {
       console.error("[DiffContent] Failed to load diff:", error);
       if (!cancelled) {
+        setLoadError(true);
         setIsLoading(false);
       }
     });
@@ -554,7 +607,7 @@ const DiffContent = ({ data }: { data: DiffDisplayData }) => {
     return () => {
       cancelled = true;
     };
-  }, [newText, oldText]);
+  }, [newText, oldText, reloadKey]);
 
   // Calculate added/removed line counts and create truncated hunks
   const { addedLines, removedLines, totalLines, truncatedHunks } = useMemo(() => {
@@ -610,6 +663,22 @@ const DiffContent = ({ data }: { data: DiffDisplayData }) => {
     return (
       <div className="my-2 rounded-md border border-border/40 bg-card/20 px-4 py-6 text-center text-sm text-muted-foreground">
         {t("display.loadingDiff")}
+      </div>
+    );
+  }
+
+  if (loadError) {
+    // A failed load is not the same as "no changes": say so and offer a retry.
+    return (
+      <div className="my-2 flex items-center justify-between gap-2 rounded-md border border-border/40 bg-card/20 px-3 py-2 text-xs text-muted-foreground">
+        <span className="truncate">{t("errors:generic")}</span>
+        <button
+          type="button"
+          className="shrink-0 cursor-pointer text-primary hover:underline"
+          onClick={() => setReloadKey((n) => n + 1)}
+        >
+          {t("common:actions.retry")}
+        </button>
       </div>
     );
   }
@@ -676,20 +745,41 @@ const DiffContent = ({ data }: { data: DiffDisplayData }) => {
         </div>
       )}
 
-      {/* Diff content */}
-      <Suspense
-        fallback={
-          <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-            {t("display.loadingDiff")}
+      {/* Diff content — a rejected lazy import throws during render, which
+          Suspense does not catch, so keep a local boundary around it. */}
+      <ErrorBoundary
+        resetKeys={[oldText, newText]}
+        fallbackRender={({ resetErrorBoundary }) => (
+          <div className="space-y-2 px-4 py-6 text-center text-sm text-muted-foreground">
+            <div>{t("errors:generic")}</div>
+            <button
+              type="button"
+              className="cursor-pointer text-xs text-primary hover:underline"
+              onClick={() => resetErrorBoundary()}
+            >
+              {t("common:actions.retry")}
+            </button>
           </div>
-        }
+        )}
       >
-        <Diff hunks={displayHunks} type={file.type}>
-          {displayHunks.map((hunk) => (
-            <Hunk key={hunk.content} hunk={hunk} />
-          ))}
-        </Diff>
-      </Suspense>
+        <Suspense
+          fallback={
+            <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+              {t("display.loadingDiff")}
+            </div>
+          }
+        >
+          <Diff
+            hunks={displayHunks}
+            type={file.type}
+            fileName={filePath || undefined}
+          >
+            {displayHunks.map((hunk) => (
+              <Hunk key={hunk.content} hunk={hunk} />
+            ))}
+          </Diff>
+        </Suspense>
+      </ErrorBoundary>
 
       {/* Show more indicator when collapsed */}
       {!isExpanded && hasMoreLines && (
@@ -740,7 +830,9 @@ const ImageBlobResource = ({
   uri?: string;
 }) => {
   const { t } = useTranslation("tools");
-  const [error, setError] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const src = `data:${mimeType};base64,${blob}`;
+  const error = failedSrc === src;
   return (
     <div className="my-2">
       {uri && (
@@ -756,10 +848,10 @@ const ImageBlobResource = ({
         /* biome-ignore lint/correctness/useImageSize: Dynamic image with unknown dimensions */
         /* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event */
         <img
-          src={`data:${mimeType};base64,${blob}`}
+          src={src}
           alt={filename}
           className="h-auto max-w-full overflow-hidden rounded-md border border-border/40"
-          onError={() => setError(true)}
+          onError={() => setFailedSrc(src)}
         />
       )}
     </div>
@@ -833,7 +925,61 @@ function isWebSearchResult(data: unknown): data is WebSearchResult {
   }
 
   const chunkRecord = chunk as Record<string, unknown>;
-  return "chunks" in chunkRecord && Array.isArray(chunkRecord.chunks);
+  if (!Array.isArray(chunkRecord.chunks)) {
+    return false;
+  }
+  return chunkRecord.chunks.every((entry) => {
+    if (typeof entry !== "object" || entry === null) {
+      return false;
+    }
+    const chunkItem = entry as Record<string, unknown>;
+    if (
+      typeof chunkItem.url !== "string" ||
+      typeof chunkItem.title !== "string" ||
+      typeof chunkItem.text !== "string"
+    ) {
+      return false;
+    }
+    if (
+      chunkItem.siteName !== undefined &&
+      typeof chunkItem.siteName !== "string"
+    ) {
+      return false;
+    }
+    if (chunkItem.date !== undefined && typeof chunkItem.date !== "string") {
+      return false;
+    }
+    if (chunkItem.labels !== undefined) {
+      if (!Array.isArray(chunkItem.labels)) {
+        return false;
+      }
+      for (const label of chunkItem.labels) {
+        if (typeof label !== "object" || label === null) {
+          return false;
+        }
+        const labelRecord = label as Record<string, unknown>;
+        if (
+          typeof labelRecord.type !== "string" ||
+          typeof labelRecord.text !== "string"
+        ) {
+          return false;
+        }
+        if (
+          labelRecord.hover !== undefined &&
+          typeof labelRecord.hover !== "string"
+        ) {
+          return false;
+        }
+        if (
+          labelRecord.icon !== undefined &&
+          typeof labelRecord.icon !== "string"
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
 }
 
 /**
@@ -847,9 +993,45 @@ function isImageSearchByTextResult(
   }
 
   const record = data as Record<string, unknown>;
-  return (
-    "requestId" in record && "images" in record && Array.isArray(record.images)
-  );
+  if (!("requestId" in record && "images" in record)) {
+    return false;
+  }
+  if (!Array.isArray(record.images)) {
+    return false;
+  }
+  return record.images.every((entry) => {
+    if (typeof entry !== "object" || entry === null) {
+      return false;
+    }
+    const image = entry as Record<string, unknown>;
+    if (typeof image.original !== "string") {
+      return false;
+    }
+    if (
+      image.thumbnail !== undefined &&
+      typeof image.thumbnail !== "string"
+    ) {
+      return false;
+    }
+    if (
+      image.clipThumbnail !== undefined &&
+      typeof image.clipThumbnail !== "string"
+    ) {
+      return false;
+    }
+    if (image.meta !== undefined) {
+      if (typeof image.meta !== "object" || image.meta === null) {
+        return false;
+      }
+      const meta = image.meta as Record<string, unknown>;
+      for (const field of ["title", "source", "sourceUrl"]) {
+        if (meta[field] !== undefined && typeof meta[field] !== "string") {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
 }
 
 /**
@@ -905,7 +1087,35 @@ function isSearchResponseResult(data: unknown): data is SearchResponseResult {
   }
 
   const chunkRecord = chunkResult as Record<string, unknown>;
-  return "chunks" in chunkRecord && Array.isArray(chunkRecord.chunks);
+  if (!Array.isArray(chunkRecord.chunks)) {
+    return false;
+  }
+  return chunkRecord.chunks.every((entry) => {
+    if (typeof entry !== "object" || entry === null) {
+      return false;
+    }
+    const chunkItem = entry as Record<string, unknown>;
+    if (typeof chunkItem.id !== "string") {
+      return false;
+    }
+    if (chunkItem.text !== undefined && typeof chunkItem.text !== "string") {
+      return false;
+    }
+    if (typeof chunkItem.page !== "object" || chunkItem.page === null) {
+      return false;
+    }
+    const page = chunkItem.page as Record<string, unknown>;
+    if (typeof page.url !== "string" || typeof page.title !== "string") {
+      return false;
+    }
+    if (page.siteIcon !== undefined && typeof page.siteIcon !== "string") {
+      return false;
+    }
+    if (page.siteName !== undefined && typeof page.siteName !== "string") {
+      return false;
+    }
+    return true;
+  });
 }
 
 /**
@@ -943,7 +1153,7 @@ const TextContent = ({ content }: { content: MCPTextData }) => {
       return <ImageSearchByImageResults items={parsed} />;
     }
 
-    if (isDiffDisplayData(parsed)) {
+    if (isDiffDisplayData(parsed, true)) {
       return parsed.is_summary
         ? <DiffSummaryContent data={parsed} />
         : <DiffContent data={parsed} />;
@@ -960,8 +1170,17 @@ const TextContent = ({ content }: { content: MCPTextData }) => {
  */
 const ResourceContent = ({ content }: { content: MCPResourceData }) => {
   const { t } = useTranslation("tools");
-  const { uri, mimeType, blob, text } =
-    content.resource ?? ({} as MCPResourceData["resource"]);
+  const resource =
+    typeof content.resource === "object" && content.resource !== null
+      ? content.resource
+      : ({} as MCPResourceData["resource"]);
+  // Optional chaining only guards null/undefined; non-string values would throw
+  // when startsWith/split are called, so narrow every field to a string first.
+  const uri = typeof resource.uri === "string" ? resource.uri : undefined;
+  const mimeType =
+    typeof resource.mimeType === "string" ? resource.mimeType : undefined;
+  const blob = typeof resource.blob === "string" ? resource.blob : undefined;
+  const text = typeof resource.text === "string" ? resource.text : undefined;
 
   // Handle image resources
   if (mimeType?.startsWith("image/")) {
@@ -1001,8 +1220,10 @@ const ResourceContent = ({ content }: { content: MCPResourceData }) => {
  */
 const ImageContent = ({ content }: { content: MCPImageData }) => {
   const { t } = useTranslation("tools");
-  const [error, setError] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const mimeType = content.mimeType || "image/png";
+  const src = `data:${mimeType};base64,${content.data}`;
+  const error = failedSrc === src;
   return (
     <div className="my-2">
       {error ? (
@@ -1013,10 +1234,10 @@ const ImageContent = ({ content }: { content: MCPImageData }) => {
         /* biome-ignore lint/correctness/useImageSize: Dynamic image with unknown dimensions */
         /* biome-ignore lint/a11y/noNoninteractiveElementInteractions: onError is a lifecycle event */
         <img
-          src={`data:${mimeType};base64,${content.data}`}
+          src={src}
           alt={t("display.generatedOutput")}
           className="h-auto max-w-full overflow-hidden rounded-md border border-border/40"
-          onError={() => setError(true)}
+          onError={() => setFailedSrc(src)}
         />
       )}
     </div>
@@ -1051,6 +1272,12 @@ function isImageData(data: unknown): data is MCPImageData {
  * Renders MCP content (resources, text, search results, images, etc.)
  */
 const MCPContentResource = ({ data }: { data: unknown }) => {
+  // `data` comes from arbitrary tool JSON; null/undefined/primitives have no
+  // MCP content shape and must not be dereferenced.
+  if (typeof data !== "object" || data === null) {
+    return null;
+  }
+
   // Handle nested data structure (e.g., from ipython tool)
   // Format: { data: { type: "image", data: "base64..." } }
   if (isNestedData(data)) {
@@ -1062,9 +1289,12 @@ const MCPContentResource = ({ data }: { data: unknown }) => {
     return <ImageContent content={data} />;
   }
 
-  const content = data as MCPContentData;
+  const content = data as Partial<MCPContentData>;
 
   if (content.type === "text") {
+    if (typeof content.text !== "string") {
+      return <JSONContent data={data} />;
+    }
     return <TextContent content={content as MCPTextData} />;
   }
 
@@ -1152,7 +1382,8 @@ const TodoContent = ({ data }: { data: TodoDisplayData }) => (
 /** Renders a direct image URL with error fallback */
 const DirectImage = ({ src }: { src: string }) => {
   const { t } = useTranslation("tools");
-  const [error, setError] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const error = failedSrc === src;
   return (
     <div className="my-2">
       {error ? (
@@ -1166,7 +1397,7 @@ const DirectImage = ({ src }: { src: string }) => {
           src={src}
           alt={t("display.generatedContent")}
           className="h-auto max-w-full overflow-hidden rounded-md border border-border/40"
-          onError={() => setError(true)}
+          onError={() => setFailedSrc(src)}
         />
       )}
     </div>

@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type WireEvent } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import {
   ChevronRight,
   ChevronDown,
@@ -36,13 +37,31 @@ interface WireEventCardProps {
 
 /** Check if an event represents an error condition */
 export function isErrorEvent(event: WireEvent): boolean {
+  const p = event.payload ?? {};
   if (event.type === "ToolResult") {
-    const rv = event.payload.return_value as Record<string, unknown> | undefined;
+    const rv = p.return_value as Record<string, unknown> | undefined;
     return rv?.is_error === true;
   }
   if (event.type === "StepInterrupted") return true;
   if (event.type === "ApprovalResponse") {
-    return event.payload.response === "reject";
+    return p.response === "reject";
+  }
+  if (event.type === "TurnEnd") return p.interrupt_reason === "error";
+  if (event.type === "CompactionEnd") return p.success === false;
+  if (event.type === "Notification") return p.severity === "error";
+  if (event.type === "BtwEnd") {
+    return typeof p.error === "string" && p.error.length > 0;
+  }
+  if (event.type === "SubagentEvent") {
+    const inner = p.event as Record<string, unknown> | undefined;
+    if (inner && typeof inner.type === "string") {
+      return isErrorEvent({
+        index: 0,
+        timestamp: 0,
+        type: inner.type,
+        payload: (inner.payload as Record<string, unknown>) ?? {},
+      });
+    }
   }
   return false;
 }
@@ -105,6 +124,26 @@ function getTypeColor(type: string): string {
   );
 }
 
+/** Wire media/text parts arrive as a `ContentPart` envelope with the concrete
+ *  kind in `payload.type`; resolve it so colors and labels match the part. */
+const CONTENT_PART_SUBTYPES: Record<string, string> = {
+  text: "TextPart",
+  think: "ThinkPart",
+  image_url: "ImageURLPart",
+  audio_url: "AudioURLPart",
+  video_url: "VideoURLPart",
+};
+
+export function effectiveEventType(event: WireEvent): string {
+  if (event.type === "ContentPart") {
+    const sub = event.payload?.type;
+    if (typeof sub === "string" && CONTENT_PART_SUBTYPES[sub]) {
+      return CONTENT_PART_SUBTYPES[sub];
+    }
+  }
+  return event.type;
+}
+
 export function formatTimestamp(ts: number): string {
   const date = new Date(ts * 1000);
   return date.toLocaleTimeString(undefined, {
@@ -112,6 +151,7 @@ export function formatTimestamp(ts: number): string {
     minute: "2-digit",
     second: "2-digit",
     fractionalSecondDigits: 3,
+    hourCycle: "h23",
   });
 }
 
@@ -141,19 +181,26 @@ function truncate(s: string, max: number): string {
   return s.length > max ? s.slice(0, max) + "…" : s;
 }
 
-function summarizeUserInput(input: unknown): string {
+export function summarizeUserInput(input: unknown): string {
   if (typeof input === "string") return truncate(input, 120);
-  if (Array.isArray(input) && input.length > 0) {
-    const first = input[0];
-    return truncate(
-      String(first && typeof first === "object" ? (first as Record<string, unknown>).text ?? "" : first ?? ""),
-      120,
-    );
+  if (Array.isArray(input)) {
+    // Media parts (image/audio/video) carry no text; take the text parts instead
+    // of only inspecting the first element.
+    const texts: string[] = [];
+    for (const part of input) {
+      if (typeof part === "string") {
+        if (part.length > 0) texts.push(part);
+      } else if (part && typeof part === "object") {
+        const text = (part as Record<string, unknown>).text;
+        if (typeof text === "string" && text.length > 0) texts.push(text);
+      }
+    }
+    return truncate(texts.join(" "), 120);
   }
   return "";
 }
 
-function getSummary(event: WireEvent): string {
+export function getSummary(event: WireEvent): string {
   const p = event.payload;
   switch (event.type) {
     case "TurnBegin":
@@ -177,33 +224,43 @@ function getSummary(event: WireEvent): string {
             ? JSON.parse(fn.arguments)
             : fn.arguments;
         const args = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
+        const str = (v: unknown): string =>
+          typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "";
         if (name === "ReadFile" || name === "ReadMediaFile" || name === "PlanModeReadFile") {
-          detail = ` ${args.path}`;
-          if (args.line_offset || args.n_lines) detail += ` [${args.line_offset ?? 1}:${(args.n_lines as number) ?? ""}]`;
+          detail = ` ${str(args.path)}`;
+          if (args.line_offset || args.n_lines) {
+            detail += ` [offset ${str(args.line_offset) || "1"}, ${str(args.n_lines) || "all"} lines]`;
+          }
         } else if (name === "WriteFile") {
-          detail = ` ${args.path}`;
+          detail = ` ${str(args.path)}`;
         } else if (name === "StrReplaceFile") {
-          detail = ` ${args.path}`;
+          detail = ` ${str(args.path)}`;
         } else if (name === "Shell") {
-          const cmd = String(args.command ?? "");
+          const cmd = str(args.command);
           detail = ` ${truncate(cmd, 80)}`;
           if (args.run_in_background) detail += " [bg]";
         } else if (name === "Glob") {
-          detail = ` ${args.pattern}`;
-          if (args.directory) detail += ` in ${args.directory}`;
+          detail = ` ${str(args.pattern)}`;
+          if (args.directory) detail += ` in ${str(args.directory)}`;
         } else if (name === "Grep") {
-          detail = ` /${args.pattern}/`;
-          if (args.path) detail += ` in ${args.path}`;
+          detail = ` /${str(args.pattern)}/`;
+          if (args.path) detail += ` in ${str(args.path)}`;
         } else if (name === "Agent") {
-          detail = ` ${truncate(String(args.description ?? ""), 60)}`;
-          if (args.subagent_type) detail += ` [${args.subagent_type}]`;
+          detail = ` ${truncate(str(args.description), 60)}`;
+          if (args.subagent_type) detail += ` [${str(args.subagent_type)}]`;
         } else if (name === "SearchWeb" || name === "FetchURL") {
-          detail = ` ${truncate(String(args.query ?? args.url ?? ""), 80)}`;
+          detail = ` ${truncate(str(args.query) || str(args.url), 80)}`;
         } else if (name === "SetTodoList") {
-          const items = args.items as Array<Record<string, unknown>> | undefined;
-          detail = items ? ` (${items.length} items)` : "";
+          const todos = args.todos;
+          detail = Array.isArray(todos) ? ` (${todos.length} items)` : "";
         } else if (name === "AskUserQuestion") {
-          detail = ` ${truncate(String(args.question ?? ""), 60)}`;
+          const questions = args.questions;
+          const first = Array.isArray(questions) ? questions[0] : undefined;
+          const question =
+            first && typeof first === "object"
+              ? str((first as Record<string, unknown>).question ?? (first as Record<string, unknown>).text)
+              : str(first);
+          detail = question ? ` ${truncate(question, 60)}` : "";
         }
       } catch {
         // arguments parse failed, just show function name
@@ -216,14 +273,17 @@ function getSummary(event: WireEvent): string {
       const rv = p.return_value as Record<string, unknown> | undefined;
       if (rv) {
         const isErr = rv.is_error ? "[error] " : "";
-        // Prefer message (human-readable) over raw output for the summary
+        // Prefer the actual result content (output) over the model-facing message,
+        // which is often a generic status such as "Command executed successfully."
         const message = rv.message as string | undefined;
         const output = rv.output;
+        if (typeof output === "string" && output.length > 0) {
+          return `${isErr}${truncate(output, 120)}`;
+        }
+        if (Array.isArray(output)) return `${isErr}${output.length} part(s)`;
         if (message && message.length > 0) {
           return `${isErr}${truncate(message, 120)}`;
         }
-        if (typeof output === "string") return `${isErr}${truncate(output, 120)}`;
-        if (Array.isArray(output)) return `${isErr}${output.length} part(s)`;
         return isErr || "result";
       }
       return `tool_call_id: ${p.tool_call_id}`;
@@ -310,6 +370,46 @@ function getSummary(event: WireEvent): string {
       const idSuffix = agentId ? ` (${agentId.slice(0, 6)})` : "";
       return `${prefix}${idSuffix}${detail}`;
     }
+    case "TurnEnd": {
+      const reason = p.interrupt_reason;
+      return typeof reason === "string" && reason.length > 0 ? `interrupted: ${reason}` : "";
+    }
+    case "UserReply":
+      return truncate(String(p.text ?? ""), 120);
+    case "CompactionEnd": {
+      if (p.success === false) {
+        const note = typeof p.note === "string" && p.note.length > 0 ? `: ${truncate(p.note, 80)}` : "";
+        return `failed${note}`;
+      }
+      return typeof p.note === "string" && p.note.length > 0 ? truncate(p.note, 100) : "succeeded";
+    }
+    case "BtwBegin":
+      return truncate(String(p.question ?? ""), 120);
+    case "BtwEnd": {
+      if (typeof p.error === "string" && p.error.length > 0) return `error: ${truncate(p.error, 100)}`;
+      return truncate(String(p.response ?? ""), 120);
+    }
+    case "StepRetry": {
+      const max = Number(p.max_attempts ?? 0);
+      const attempt = max > 0 ? `${p.next_attempt}/${max}` : `${p.next_attempt} (unlimited)`;
+      return `attempt ${attempt} after ${String(p.error_type ?? "error")}`;
+    }
+    case "CompactionRetry": {
+      const max = Number(p.max_attempts ?? 0);
+      const attempt = max > 0 ? `${p.next_attempt}/${max}` : `${p.next_attempt} (unlimited)`;
+      return `attempt ${attempt} after ${String(p.error_type ?? "error")}`;
+    }
+    case "ContentPart": {
+      const sub = String(p.type ?? "");
+      if (sub === "text") return truncate(String(p.text ?? ""), 120);
+      if (sub === "think") return truncate(String(p.think ?? p.thinking ?? ""), 120);
+      const media = p[sub] as Record<string, unknown> | undefined;
+      const url = typeof media?.url === "string" ? media.url : "";
+      const mime = typeof p.mime_type === "string" ? p.mime_type : typeof p.media_type === "string" ? p.media_type : "";
+      const source = url.startsWith("data:") ? "(inline data)" : truncate(url, 80);
+      const parts = [mime, source].filter(Boolean);
+      return parts.length > 0 ? `${sub || "part"}: ${parts.join(" ")}` : sub || "part";
+    }
     default:
       return "";
   }
@@ -337,10 +437,19 @@ export function WireEventCard({
   const isNested = nestLevel > 0;
   const isError = isErrorEvent(event);
   const isToolEvent = event.type === "ToolCall" || event.type === "ToolResult";
+  const displayType = effectiveEventType(event);
 
   return (
     <div
-      className={`border-b py-1.5 ${isTurnBoundary ? "bg-muted/30" : ""} ${isNested ? "border-l-2 border-l-purple-400/50 dark:border-l-purple-500/40" : ""} ${isError ? "bg-red-500/8 border-l-2 border-l-red-500/70" : ""} ${searchMatch ? "bg-yellow-500/10" : ""} ${selected ? "ring-1 ring-primary/50 bg-primary/5" : ""}`}
+      className={cn(
+        "border-b py-1.5",
+        isTurnBoundary && "bg-muted/30",
+        searchMatch && "bg-yellow-500/10",
+        selected && "bg-primary/5 ring-1 ring-primary/50",
+        // Error state wins over the nested purple accent and any highlight bg.
+        isNested && !isError && "border-l-2 border-l-purple-400/50 dark:border-l-purple-500/40",
+        isError && "border-l-2 border-l-red-500/70 bg-red-500/8",
+      )}
       style={{ paddingLeft: `${16 + nestLevel * 20}px`, paddingRight: 16 }}
     >
       {/* Time gap indicator — color-coded for slow operations */}
@@ -352,92 +461,94 @@ export function WireEventCard({
         </div>
       )}
 
-      <button
-        onClick={onToggle}
-        className="flex w-full items-start gap-2 text-left"
-      >
-        {/* Expand icon */}
-        <span className="mt-0.5 text-muted-foreground">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </span>
-
-        {/* Timestamp */}
-        <span className="mt-0.5 shrink-0 font-mono text-[11px] text-muted-foreground w-[90px]">
-          {formatTimestamp(event.timestamp)}
-        </span>
-
-        {/* Error icon */}
-        {isError && (
-          <AlertCircle size={13} className="mt-0.5 shrink-0 text-red-500" />
-        )}
-
-        {/* Type badge */}
-        <span
-          className={`mt-0.5 shrink-0 rounded border px-1.5 py-0 text-[11px] font-medium ${isError ? "bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30" : getTypeColor(event.type)}`}
+      <div className="flex items-start gap-2">
+        <button
+          type="button"
+          onClick={onToggle}
+          className="flex min-w-0 flex-1 items-start gap-2 text-left"
         >
-          {event.type}
-        </span>
-
-        {/* Linked tool info for nested events */}
-        {isNested && linkedToolName && (
-          <span className="mt-0.5 flex items-center gap-0.5 shrink-0">
-            <Link size={9} className="text-purple-500/60" />
-            <span className="text-[10px] font-mono text-purple-600 dark:text-purple-400">
-              {linkedToolName}
-            </span>
+          {/* Expand icon */}
+          <span className="mt-0.5 text-muted-foreground">
+            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </span>
-        )}
 
-        {/* Tool call ID */}
-        {linkedToolCallId && (
-          <span className="mt-0.5 shrink-0 text-[9px] font-mono text-muted-foreground bg-purple-500/10 px-1 py-0 rounded">
-            {linkedToolCallId.slice(0, 12)}
+          {/* Timestamp */}
+          <span className="mt-0.5 shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground w-[90px]">
+            {formatTimestamp(event.timestamp)}
           </span>
-        )}
 
-        {/* Summary */}
-        {summary && (
-          <span className="mt-0.5 truncate text-xs text-muted-foreground">
-            {summary}
-          </span>
-        )}
+          {/* Error icon */}
+          {isError && (
+            <AlertCircle size={13} className="mt-0.5 shrink-0 text-red-500" />
+          )}
 
-        {/* Detail button for ToolCall/ToolResult */}
-        {isToolEvent && onSelect && (
+          {/* Type badge */}
           <span
-            role="button"
-            tabIndex={0}
+            className={`mt-0.5 shrink-0 rounded border px-1.5 py-0 text-[11px] font-medium ${isError ? "bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30" : getTypeColor(displayType)}`}
+          >
+            {displayType}
+          </span>
+
+          {/* Linked tool info for nested events */}
+          {isNested && linkedToolName && (
+            <span className="mt-0.5 flex items-center gap-0.5 shrink-0">
+              <Link size={9} className="text-purple-500/60" />
+              <span className="text-[10px] font-mono text-purple-600 dark:text-purple-400">
+                {linkedToolName}
+              </span>
+            </span>
+          )}
+
+          {/* Tool call ID */}
+          {linkedToolCallId && (
+            <span className="mt-0.5 shrink-0 text-[9px] font-mono text-muted-foreground bg-purple-500/10 px-1 py-0 rounded">
+              {linkedToolCallId.slice(0, 12)}
+            </span>
+          )}
+
+          {/* Summary */}
+          {summary && (
+            <span className="mt-0.5 truncate text-xs text-muted-foreground">
+              {summary}
+            </span>
+          )}
+
+          {/* Time delta — highlight slow operations */}
+          {timeDelta && event.timestamp - (prevEvent?.timestamp ?? 0) <= 1 && (
+            <span className={`mt-0.5 ml-auto shrink-0 text-[10px] ${timeDeltaColor(event.timestamp - (prevEvent?.timestamp ?? 0))}`}>
+              {timeDelta}
+            </span>
+          )}
+        </button>
+
+        {/* Detail control: a sibling button, not an interactive descendant of the toggle */}
+        {isToolEvent && onSelect && (
+          <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               onSelect();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") { e.stopPropagation(); onSelect(); }
             }}
             className="mt-0.5 shrink-0 text-[10px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
             title="Show tool call details"
           >
             detail
-          </span>
+          </button>
         )}
+      </div>
 
-        {/* Time delta — highlight slow operations */}
-        {timeDelta && event.timestamp - (prevEvent?.timestamp ?? 0) <= 1 && (
-          <span className={`mt-0.5 ml-auto shrink-0 text-[10px] ${timeDeltaColor(event.timestamp - (prevEvent?.timestamp ?? 0))}`}>
-            {timeDelta}
-          </span>
-        )}
-      </button>
-
-      {/* Expanded payload */}
+      {/* Expanded payload — keyed by event.index so local state never leaks between rows */}
       {expanded && event.type === "SubagentEvent" && (
-        <SubagentContent payload={event.payload} depth={nestLevel + 1} />
+        <SubagentContent key={event.index} payload={event.payload} depth={nestLevel + 1} />
       )}
       {expanded && event.type === "ApprovalRequest" && (
-        <ApprovalRequestContent payload={event.payload} />
+        <ApprovalRequestContent key={event.index} payload={event.payload} />
       )}
-      {expanded && event.type !== "SubagentEvent" && event.type !== "ApprovalRequest" && (
-        <ExpandedPayload payload={event.payload} />
+      {expanded && event.type === "ToolResult" && (
+        <ToolResultContent key={event.index} payload={event.payload} />
+      )}
+      {expanded && event.type !== "SubagentEvent" && event.type !== "ApprovalRequest" && event.type !== "ToolResult" && (
+        <ExpandedPayload key={event.index} payload={event.payload} />
       )}
     </div>
   );
@@ -446,13 +557,25 @@ export function WireEventCard({
 function ExpandedPayload({ payload }: { payload: Record<string, unknown> }) {
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(true);
-  const text = JSON.stringify(payload, null, 2);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const text = useMemo(() => JSON.stringify(payload, null, 2), [payload]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    },
+    [],
+  );
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 2000);
     } catch {
       // Clipboard may be unavailable (e.g. non-secure context); ignore.
     }
@@ -460,18 +583,22 @@ function ExpandedPayload({ payload }: { payload: Record<string, unknown> }) {
 
   return (
     <div className="mt-2 ml-6 mb-2 rounded-md border bg-card relative group/payload">
-      <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover/payload:opacity-100 transition-opacity z-10">
+      <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover/payload:opacity-100 group-focus-within/payload:opacity-100 focus-within:opacity-100 transition-opacity z-10">
         <button
+          type="button"
           onClick={() => setWrap(!wrap)}
-          className={`rounded p-1 hover:bg-muted ${wrap ? "text-foreground bg-muted/60" : "text-muted-foreground"}`}
+          className={`rounded p-1 hover:bg-muted focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-primary ${wrap ? "text-foreground bg-muted/60" : "text-muted-foreground"}`}
           title={wrap ? "No wrap" : "Wrap lines"}
+          aria-label={wrap ? "No wrap" : "Wrap lines"}
         >
           <WrapText size={14} />
         </button>
         <button
+          type="button"
           onClick={handleCopy}
-          className="rounded p-1 hover:bg-muted text-muted-foreground hover:text-foreground"
+          className="rounded p-1 hover:bg-muted text-muted-foreground hover:text-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-primary"
           title="Copy JSON"
+          aria-label="Copy JSON"
         >
           {copied ? <Check size={14} /> : <Copy size={14} />}
         </button>
@@ -479,6 +606,41 @@ function ExpandedPayload({ payload }: { payload: Record<string, unknown> }) {
       <pre className={`overflow-auto text-xs font-mono leading-relaxed text-card-foreground max-h-[500px] p-3 ${wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"}`}>
         {text}
       </pre>
+    </div>
+  );
+}
+
+/** Expanded ToolResult: render the backend display blocks carried in return_value.display */
+function ToolResultContent({ payload }: { payload: Record<string, unknown> }) {
+  const [showRaw, setShowRaw] = useState(false);
+  const rv = payload.return_value as Record<string, unknown> | undefined;
+  const rawDisplay = rv?.display;
+  const display = Array.isArray(rawDisplay)
+    ? (rawDisplay as unknown[]).filter(
+        (block): block is Record<string, unknown> =>
+          typeof block === "object" && block !== null,
+      )
+    : [];
+
+  if (display.length === 0) {
+    return <ExpandedPayload payload={payload} />;
+  }
+
+  return (
+    <div className="mt-2 ml-6 mb-2 space-y-2">
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => setShowRaw((v) => !v)}
+          className="text-[9px] text-muted-foreground hover:text-foreground"
+        >
+          {showRaw ? "hide raw" : "raw"}
+        </button>
+      </div>
+      {showRaw && <ExpandedPayload payload={payload} />}
+      {display.map((block, i) => (
+        <DisplayBlockRenderer key={i} block={block} />
+      ))}
     </div>
   );
 }
@@ -573,7 +735,7 @@ function InnerEventContent({ type, payload }: { type: string; payload: Record<st
   if (type === "TextPart" && payload.text) {
     return (
       <div className="mt-1 text-xs text-muted-foreground whitespace-pre-wrap max-h-32 overflow-auto">
-        {String(payload.text).slice(0, 500)}
+        {String(payload.text)}
       </div>
     );
   }
@@ -698,20 +860,98 @@ function DisplayBlockRenderer({ block }: { block: Record<string, unknown> }) {
   );
 }
 
+/** A single line of a real line-level diff. */
+export type DiffLine = {
+  kind: "same" | "add" | "del";
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+};
+
+const MAX_DIFF_CELLS = 400_000;
+
+/** Line-level diff: unchanged context is "same"; only real edits are add/del. */
+export function computeDiffLines(
+  oldText: string,
+  newText: string,
+  oldStart = 1,
+  newStart = 1,
+): DiffLine[] {
+  const a = oldText.length > 0 ? oldText.split("\n") : [];
+  const b = newText.length > 0 ? newText.split("\n") : [];
+  const n = a.length;
+  const m = b.length;
+  const out: DiffLine[] = [];
+  if (n * m > MAX_DIFF_CELLS) {
+    // Too large for an LCS table — fall back to plain delete/add listing.
+    a.forEach((text, i) => {
+      out.push({ kind: "del", text, oldLine: oldStart + i });
+    });
+    b.forEach((text, j) => {
+      out.push({ kind: "add", text, newLine: newStart + j });
+    });
+    return out;
+  }
+  const width = m + 1;
+  const lcs = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[i * width + j] =
+        a[i] === b[j]
+          ? lcs[(i + 1) * width + j + 1] + 1
+          : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({
+        kind: "same",
+        text: a[i],
+        oldLine: oldStart + i,
+        newLine: newStart + j,
+      });
+      i++;
+      j++;
+    } else if (lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
+      out.push({ kind: "del", text: a[i], oldLine: oldStart + i });
+      i++;
+    } else {
+      out.push({ kind: "add", text: b[j], newLine: newStart + j });
+      j++;
+    }
+  }
+  while (i < n) {
+    out.push({ kind: "del", text: a[i], oldLine: oldStart + i });
+    i++;
+  }
+  while (j < m) {
+    out.push({ kind: "add", text: b[j], newLine: newStart + j });
+    j++;
+  }
+  return out;
+}
+
 /** Diff display block — shows file diff with add/remove coloring */
 function DiffBlock({ block }: { block: Record<string, unknown> }) {
   const [expanded, setExpanded] = useState(true);
   const path = String(block.path ?? "");
   const oldText = String(block.old_text ?? "");
   const newText = String(block.new_text ?? "");
+  const isSummary = block.is_summary === true;
+  const oldStart = Number(block.old_start ?? 1) || 1;
+  const newStart = Number(block.new_start ?? 1) || 1;
 
-  // Simple line-by-line diff visualization
-  const oldLines = oldText.split("\n");
-  const newLines = newText.split("\n");
+  const lines = useMemo(
+    () => (isSummary ? [] : computeDiffLines(oldText, newText, oldStart, newStart)),
+    [isSummary, oldText, newText, oldStart, newStart],
+  );
 
   return (
     <div className="rounded border bg-card overflow-hidden">
       <button
+        type="button"
         onClick={() => setExpanded((v) => !v)}
         className="flex items-center gap-1.5 w-full px-3 py-1.5 text-left hover:bg-muted/50 text-[11px]"
       >
@@ -719,26 +959,39 @@ function DiffBlock({ block }: { block: Record<string, unknown> }) {
         <span className="font-mono truncate">{path}</span>
         {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
       </button>
-      {expanded && (
+      {expanded && isSummary && (
+        <div className="border-t px-3 py-2 text-[10px] text-muted-foreground whitespace-pre-wrap">
+          {oldText}
+          {oldText && newText ? "\n" : ""}
+          {newText}
+        </div>
+      )}
+      {expanded && !isSummary && (
         <div className="border-t max-h-64 overflow-auto">
-          {oldLines.length > 0 && oldText && (
-            <div>
-              {oldLines.map((line, i) => (
-                <div key={`old-${i}`} className="px-3 py-0 bg-red-500/10 text-red-700 dark:text-red-300 font-mono text-[10px] leading-5">
-                  <span className="select-none text-red-500/60 mr-2">-</span>{line}
-                </div>
-              ))}
-            </div>
-          )}
-          {newLines.length > 0 && newText && (
-            <div>
-              {newLines.map((line, i) => (
-                <div key={`new-${i}`} className="px-3 py-0 bg-green-500/10 text-green-700 dark:text-green-300 font-mono text-[10px] leading-5">
-                  <span className="select-none text-green-500/60 mr-2">+</span>{line}
-                </div>
-              ))}
-            </div>
-          )}
+          <div className="px-3 py-0 text-[10px] font-mono text-muted-foreground bg-muted/30">
+            {`@@ -${oldStart} +${newStart} @@`}
+          </div>
+          {lines.map((line, i) => {
+            const color =
+              line.kind === "add"
+                ? "bg-green-500/10 text-green-700 dark:text-green-300"
+                : line.kind === "del"
+                  ? "bg-red-500/10 text-red-700 dark:text-red-300"
+                  : "text-muted-foreground";
+            const marker = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+            return (
+              <div
+                key={`${line.kind}-${i}`}
+                className={`px-3 py-0 whitespace-pre font-mono text-[10px] leading-5 ${color}`}
+              >
+                <span className="select-none inline-block w-7 text-right mr-2 opacity-50">
+                  {line.kind === "add" ? line.newLine : line.oldLine}
+                </span>
+                <span className="select-none opacity-60 mr-2">{marker}</span>
+                {line.text}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
