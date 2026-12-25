@@ -10,14 +10,19 @@ import {
   summarizeApproval,
   type ApprovalSummary,
 } from "@/features/chat/approval-summary";
+import { usePendingQuestion } from "./question-dialog";
 
 type ApprovalDialogProps = {
   messages: LiveMessage[];
+  /**
+   * Send the answer. Resolve with `false` (or reject) when it was not recorded,
+   * so the dialog keeps the approval answerable instead of latching it shut.
+   */
   onApprovalResponse?: (
     requestId: string,
     decision: ApprovalResponseDecision,
     reason?: string,
-  ) => Promise<void>;
+  ) => Promise<unknown>;
   pendingApprovalMap: Record<string, boolean>;
   canRespondToApproval: boolean;
 };
@@ -195,9 +200,19 @@ export function ApprovalDialog({
   canRespondToApproval,
 }: ApprovalDialogProps) {
   const { t } = useTranslation(["chat"]);
-  const [feedbackMode, setFeedbackMode] = useState(false);
-  const [feedbackText, setFeedbackText] = useState("");
   const feedbackInputRef = useRef<HTMLTextAreaElement>(null);
+  // The feedback draft belongs to one approval. Stamping it with the approval
+  // id keeps it pure — no ref mutation or setState during render — and stops a
+  // draft from leaking into the next approval.
+  const [feedback, setFeedback] = useState<{
+    owner: string | undefined;
+    open: boolean;
+    text: string;
+  }>({ owner: undefined, open: false, text: "" });
+  const [submitError, setSubmitError] = useState<{
+    owner: string | undefined;
+    message: string;
+  } | null>(null);
 
   // from messages, extract the pending approval request
   const pendingApproval = useMemo(() => {
@@ -218,64 +233,130 @@ export function ApprovalDialog({
     return null;
   }, [messages]);
 
-  // Reset feedback state when the pending approval changes
   const currentApprovalId = pendingApproval?.approval?.id;
-  const prevApprovalIdRef = useRef(currentApprovalId);
-  if (prevApprovalIdRef.current !== currentApprovalId) {
-    prevApprovalIdRef.current = currentApprovalId;
-    // Always clear stale feedback text, not just when feedbackMode is active.
-    // Otherwise old text leaks into the next approval's feedback input.
-    if (feedbackMode || feedbackText) {
-      setFeedbackMode(false);
-      setFeedbackText("");
-    }
-  }
+  // A pending question binds its own number keys on window; see the shortcut
+  // effect below.
+  const questionPending = usePendingQuestion(messages) !== null;
 
-  // Approvals answered by this component already, so a keypress cannot answer
-  // one twice. pendingApprovalMap is cleared in a finally and respondToApproval
-  // resolves as soon as the frame is on the socket, so the disabled state never
-  // latches: with two approvals queued — parallel tool calls, or a subagent —
-  // two quick presses of "1" approved both, the second before it had ever been
-  // rendered for anyone to read.
-  const answeredRef = useRef<Set<string>>(new Set());
-
-  const handleResponse = useCallback(
-    async (decision: ApprovalResponseDecision, reason?: string) => {
-      if (!(pendingApproval && onApprovalResponse)) return;
-
-      const { approval } = pendingApproval;
-      if (!approval.id) return;
-      if (answeredRef.current.has(approval.id)) return;
-      answeredRef.current.add(approval.id);
-
-      try {
-        await onApprovalResponse(approval.id, decision, reason);
-      } catch (error) {
-        console.error("[ApprovalDialog] Failed to respond", error);
-        // Let the reader try again; nothing was recorded.
-        answeredRef.current.delete(approval.id);
-      }
+  const ownFeedback = feedback.owner === currentApprovalId ? feedback : null;
+  const feedbackMode = ownFeedback?.open ?? false;
+  const feedbackText = ownFeedback?.text ?? "";
+  const updateFeedback = useCallback(
+    (
+      next: (prev: { open: boolean; text: string }) => {
+        open: boolean;
+        text: string;
+      },
+    ) => {
+      setFeedback((prev) => {
+        const base =
+          prev.owner === currentApprovalId
+            ? prev
+            : { owner: currentApprovalId, open: false, text: "" };
+        return { owner: currentApprovalId, ...next(base) };
+      });
     },
-    [pendingApproval, onApprovalResponse],
+    [currentApprovalId],
   );
 
-  const handleFeedbackSubmit = useCallback(() => {
-    const trimmed = feedbackText.trim();
-    if (!trimmed) return;
-    setFeedbackMode(false);
-    setFeedbackText("");
-    handleResponse("reject", trimmed);
-  }, [feedbackText, handleResponse]);
+  // Approvals this component has already had recorded, so a keypress cannot
+  // answer one twice. pendingApprovalMap is cleared in a finally and
+  // respondToApproval resolves as soon as the frame is on the socket, so the
+  // disabled state never latches on that alone: with two approvals queued —
+  // parallel tool calls, or a subagent — two quick presses of "1" approved
+  // both, the second before it had ever been rendered for anyone to read.
+  //
+  // The ref is only the synchronous re-entrancy guard inside handlers; what
+  // disables the buttons is React state, and an answer that could not be sent
+  // releases the latch so it can be tried again.
+  const answeredRef = useRef<Set<string>>(new Set());
+  const [answeredIds, setAnsweredIds] = useState<Set<string>>(new Set());
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
 
   // Compute disable state before early return (hooks must run unconditionally)
-  const approvalId = pendingApproval?.approval?.id;
+  const approvalId = currentApprovalId;
   const approvalPending = approvalId
     ? pendingApprovalMap[approvalId] === true
     : false;
   const disableActions =
     !(canRespondToApproval && onApprovalResponse) ||
     approvalPending ||
-    (approvalId !== undefined && answeredRef.current.has(approvalId));
+    submittingId === approvalId ||
+    (approvalId !== undefined && answeredIds.has(approvalId));
+
+  const handleResponse = useCallback(
+    async (
+      decision: ApprovalResponseDecision,
+      reason?: string,
+    ): Promise<boolean> => {
+      if (!(pendingApproval && onApprovalResponse)) return false;
+
+      const { approval } = pendingApproval;
+      if (!approval.id) return false;
+      if (!canRespondToApproval || approvalPending) return false;
+      if (answeredRef.current.has(approval.id)) return false;
+      answeredRef.current.add(approval.id);
+      setSubmittingId(approval.id);
+      setSubmitError(null);
+
+      try {
+        const recorded = await onApprovalResponse(approval.id, decision, reason);
+        if (recorded === false) {
+          throw new Error("approval response was not recorded");
+        }
+        setAnsweredIds((prev) => {
+          if (prev.has(approval.id)) return prev;
+          const next = new Set(prev);
+          next.add(approval.id);
+          return next;
+        });
+        return true;
+      } catch (error) {
+        console.error("[ApprovalDialog] Failed to respond", error);
+        // Let the reader try again; nothing is shown as recorded.
+        answeredRef.current.delete(approval.id);
+        setSubmitError({
+          owner: approval.id,
+          message: t("chat:approval.submitFailed"),
+        });
+        return false;
+      } finally {
+        setSubmittingId((prev) => (prev === approval.id ? null : prev));
+      }
+    },
+    [pendingApproval, onApprovalResponse, canRespondToApproval, approvalPending, t],
+  );
+
+  const handleFeedbackSubmit = useCallback(async () => {
+    // Enter inside the textarea calls this directly, so the guard has to live
+    // here as well as on the button.
+    if (disableActions) return;
+    const trimmed = feedbackText.trim();
+    if (!trimmed) return;
+    const sent = await handleResponse("reject", trimmed);
+    // Only a recorded answer clears the draft; on failure it stays to retry.
+    if (sent) {
+      updateFeedback(() => ({ open: false, text: "" }));
+    }
+  }, [disableActions, feedbackText, handleResponse, updateFeedback]);
+
+  const setFeedbackMode = useCallback(
+    (open: boolean) => {
+      updateFeedback((prev) =>
+        open ? { ...prev, open: true } : { open: false, text: "" },
+      );
+    },
+    [updateFeedback],
+  );
+  const setFeedbackText = useCallback(
+    (text: string) => updateFeedback((prev) => ({ ...prev, text })),
+    [updateFeedback],
+  );
+
+  const visibleError =
+    submitError && submitError.owner === currentApprovalId
+      ? submitError.message
+      : null;
 
   // Focus the feedback input when feedback mode is activated
   useEffect(() => {
@@ -292,12 +373,18 @@ export function ApprovalDialog({
     if (!pendingApproval || disableActions) return;
     // When in feedback mode, don't handle number shortcuts
     if (feedbackMode) return;
+    // A pending question binds the same number keys on window and the two
+    // dialogs can be on screen together; the question owns them then, rather
+    // than whichever listener happened to register first.
+    if (questionPending) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       if (event.repeat) return;
       if (event.isComposing) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      // An open modal overlay owns the keyboard.
+      if (document.querySelector('[aria-modal="true"]')) return;
 
       // Skip when any input element is focused
       const el = document.activeElement;
@@ -327,7 +414,14 @@ export function ApprovalDialog({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [pendingApproval, disableActions, handleResponse, feedbackMode]);
+  }, [
+    pendingApproval,
+    disableActions,
+    handleResponse,
+    feedbackMode,
+    questionPending,
+    setFeedbackMode,
+  ]);
 
   // if no pending approval request, do not render anything
   if (!pendingApproval) return null;
@@ -372,15 +466,16 @@ export function ApprovalDialog({
       <div
         role="alert"
         className={cn(
-          "relative w-full border border-border/60 shadow-xs",
+          "relative flex w-full max-h-[70vh] flex-col border border-border/60 shadow-xs",
           "border-l border-l-blue-400/50",
-          "rounded-lg px-4 py-3",
+          "rounded-lg",
           "transition-all duration-200",
-          "max-h-[70vh]",
           "overflow-hidden",
         )}
       >
-        <div className="flex flex-col gap-2.5">
+        {/* Scrollable body: on short viewports the action row below must stay
+            reachable rather than being clipped by the card's max height. */}
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-4 py-3">
           {/* Header */}
           <div className="flex items-center gap-2">
             <div className="size-2 rounded-full bg-blue-400 animate-pulse flex-shrink-0" />
@@ -506,33 +601,24 @@ export function ApprovalDialog({
                 {t("chat:approval.summary.rawDetails")}
               </summary>
               <div className="mt-2 max-h-40 overflow-auto">
-              {otherDisplay.map((item) => {
-                const displayKeyBase =
-                  typeof item.data === "string" ||
-                  typeof item.data === "number" ||
-                  typeof item.data === "boolean"
-                    ? `${item.type}:${item.data}`
-                    : item.data === null || item.data === undefined
-                      ? `${item.type}:null`
-                      : (() => {
-                          try {
-                            return `${item.type}:${JSON.stringify(item.data)}`;
-                          } catch {
-                            return `${item.type}:unserializable`;
-                          }
-                        })();
-                const displayKey = `${toolCall.toolCallId ?? toolCall.title}:${displayKeyBase}`;
-
-                return (
-                  <div key={displayKey} className="font-mono text-xs">
+                {otherDisplay.map((item, index) => (
+                  // Each approval's display list is fixed, so the index
+                  // disambiguates repeated and flattened blocks that carry no
+                  // distinguishing data.
+                  <div
+                    key={`${toolCall.toolCallId ?? toolCall.title ?? "display"}:${index}`}
+                    className="font-mono text-xs whitespace-pre-wrap break-words"
+                  >
                     {JSON.stringify(item, null, 2)}
                   </div>
-                );
-              })}
+                ))}
               </div>
             </details>
           )}
+        </div>
 
+        {/* Footer: pinned below the scroll region so the controls stay visible. */}
+        <div className="flex shrink-0 flex-col gap-2 border-t border-border/60 px-4 py-3">
           {/* Action buttons */}
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -601,6 +687,13 @@ export function ApprovalDialog({
             </Button>
           </div>
 
+          {/* A response that could not be sent keeps its draft and says so. */}
+          {visibleError && (
+            <div role="alert" className="text-xs text-destructive">
+              {visibleError}
+            </div>
+          )}
+
           {/* Feedback input */}
           {feedbackMode && (
             <div className="flex flex-col gap-1.5">
@@ -638,7 +731,7 @@ export function ApprovalDialog({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!feedbackText.trim()}
+                  disabled={disableActions || !feedbackText.trim()}
                   onClick={handleFeedbackSubmit}
                   className="text-xs"
                 >

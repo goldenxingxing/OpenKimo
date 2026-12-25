@@ -11,6 +11,11 @@ Kept as a module rather than importing ``carryover`` at each call site, so that
 provides its memory. Changing the provider is an edit in this package.
 """
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from carryover.entry import MemoryEntry
 from carryover.search import (
     FTS_MIN_QUERY_LEN as FTS_MIN_QUERY_LEN,
 )
@@ -20,9 +25,30 @@ from carryover.search import (
 from carryover.search import (
     SearchHit as SearchHit,
 )
+from carryover.search import (
+    _needles as _carryover_needles,
+)
+from carryover.search import (
+    _scan as _carryover_scan,
+)
+
+
+def scan_entries(query: str, entries: Sequence[MemoryEntry], *, limit: int = 8) -> list[SearchHit]:
+    """In-memory substring scan over *entries*, without touching the on-disk index.
+
+    For scopes that must not be persisted (session memory): the FTS index is a
+    cache of ``persistent.jsonl``, so anything handed to it would be written
+    into that database and could resurface for another session.
+    """
+    query = (query or "").strip()
+    if not query or not entries:
+        return []
+    return _carryover_scan(_carryover_needles(query) or [query], entries, limit=limit)
+
 
 __all__ = [
     "FTS_MIN_QUERY_LEN",
     "MemorySearchIndex",
     "SearchHit",
+    "scan_entries",
 ]

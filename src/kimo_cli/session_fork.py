@@ -6,10 +6,13 @@ for both the Web API and CLI slash commands (/undo, /fork).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
+import os
 import re
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -37,9 +40,11 @@ _COMPACTION_SNAPSHOT_TAGS = (
     "code_state",
 )
 
+# The backreference keeps the closing tag paired with the opening one so a
+# missing closing tag does not swallow unrelated blocks in between.
 _COMPACTION_SNAPSHOT_TAGS_RE = "|".join(_COMPACTION_SNAPSHOT_TAGS)
 _COMPACTION_SNAPSHOT_RE = re.compile(
-    rf"<(?:{_COMPACTION_SNAPSHOT_TAGS_RE})>.*?</(?:{_COMPACTION_SNAPSHOT_TAGS_RE})>",
+    rf"<(?P<tag>{_COMPACTION_SNAPSHOT_TAGS_RE})>.*?</(?P=tag)>",
     re.DOTALL,
 )
 
@@ -58,9 +63,12 @@ def _strip_compaction_snapshot_line(line: str) -> str:
     """Strip compaction-snapshot blocks from one context.jsonl line, if it is a
     compaction summary user message; otherwise return it unchanged."""
     try:
-        record: dict[str, Any] = json.loads(line)
+        parsed = json.loads(line, strict=False)
     except json.JSONDecodeError:
         return line
+    if not isinstance(parsed, dict):
+        return line
+    record: dict[str, Any] = parsed
     if record.get("role") != "user":
         return line
     content = record.get("content")
@@ -78,7 +86,11 @@ def _strip_compaction_snapshot_line(line: str) -> str:
         if not (isinstance(part, dict) and part.get("type") == "text"):
             kept.append(part)
             continue
-        stripped = _strip_compaction_snapshot_text(part.get("text", ""))
+        text = part.get("text")
+        if not isinstance(text, str):
+            kept.append(part)
+            continue
+        stripped = _strip_compaction_snapshot_text(text)
         if stripped.strip():
             part = dict(part)
             part["text"] = stripped
@@ -121,29 +133,40 @@ def enumerate_turns(wire_path: Path) -> list[TurnInfo]:
                 continue
 
             try:
-                record: dict[str, Any] = json.loads(stripped)
+                parsed = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(parsed, dict):
+                continue
+            record: dict[str, Any] = parsed
 
             if record.get("type") == "metadata":
                 continue
 
-            message: dict[str, Any] = record.get("message", {})
+            message = record.get("message")
+            if not isinstance(message, dict):
+                continue
             msg_type: str | None = message.get("type")
 
             if msg_type == "TurnBegin":
                 current_turn += 1
-                user_input = message.get("payload", {}).get("user_input", "")
+                payload = message.get("payload")
+                user_input = payload.get("user_input", "") if isinstance(payload, dict) else ""
                 text = _extract_user_text(user_input)
                 turns.append(TurnInfo(index=current_turn, user_text=text))
 
     return turns
 
 
-def _extract_user_text(user_input: str | list[Any]) -> str:
-    """Extract plain text from a TurnBegin user_input (string or content parts)."""
+def _extract_user_text(user_input: Any) -> str:
+    """Extract plain text from a TurnBegin user_input (string or content parts).
+
+    Tolerates malformed values (``None``, numbers, objects): returns ``""``.
+    """
     if isinstance(user_input, str):
         return user_input
+    if not isinstance(user_input, list):
+        return ""
 
     parts: list[str] = []
     for part in user_input:
@@ -190,17 +213,20 @@ def truncate_wire_at_turn(wire_path: Path, turn_index: int) -> list[str]:
                 continue
 
             try:
-                record: dict[str, Any] = json.loads(stripped)
+                parsed = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(parsed, dict):
+                continue
+            record: dict[str, Any] = parsed
 
             # Always keep metadata header
             if record.get("type") == "metadata":
                 lines.append(stripped)
                 continue
 
-            message: dict[str, Any] = record.get("message", {})
-            msg_type: str | None = message.get("type")
+            message = record.get("message")
+            msg_type: str | None = message.get("type") if isinstance(message, dict) else None
 
             if msg_type == "TurnBegin":
                 current_turn += 1
@@ -247,10 +273,19 @@ def _wire_turn_inputs(wire_path: Path) -> list[str]:
             line = json.loads(raw_line)
         except json.JSONDecodeError:
             continue
-        message = line.get("message", {})
+        if not isinstance(line, dict):
+            continue
+        message = line.get("message")
         if isinstance(message, dict) and message.get("type") == "TurnBegin":
-            inputs.append(_extract_user_text(message.get("payload", {}).get("user_input", "")))
+            payload = message.get("payload")
+            user_input = payload.get("user_input", "") if isinstance(payload, dict) else ""
+            inputs.append(_extract_user_text(user_input))
     return inputs
+
+
+def _is_real_turn_input(text: str) -> bool:
+    """Whether a wire TurnBegin input is a real user message (not a slash command)."""
+    return bool(text.strip()) and not text.lstrip().startswith("/")
 
 
 def truncate_context_at_turn(
@@ -274,51 +309,92 @@ def truncate_context_at_turn(
             raise ValueError(
                 f"turn_index {turn_index} out of range (have {len(turn_inputs)} turns)"
             )
-        real_inputs = [
-            text for text in turn_inputs if text.strip() and not text.lstrip().startswith("/")
-        ]
+        real_inputs = [text for text in turn_inputs if _is_real_turn_input(text)]
         selected_inputs = [
-            text
-            for text in turn_inputs[: turn_index + 1]
-            if text.strip() and not text.lstrip().startswith("/")
+            text for text in turn_inputs[: turn_index + 1] if _is_real_turn_input(text)
         ]
         next_inputs = real_inputs[len(selected_inputs) :]
-        if not next_inputs:
-            return lines
+        later_slash_turns = [
+            text
+            for text in turn_inputs[turn_index + 1 :]
+            if text.strip() and not _is_real_turn_input(text)
+        ]
 
         def _matches_turn(line: str, user_input: str) -> bool:
             try:
-                record: dict[str, Any] = json.loads(line)
+                record = json.loads(line, strict=False)
             except json.JSONDecodeError:
                 return False
-            return (
-                record.get("role") == "user"
-                and not _is_checkpoint_user_message(record)
-                and _extract_user_text(record.get("content", "")) == user_input
-            )
+            if not isinstance(record, dict):
+                return False
+            if record.get("role") != "user" or _is_checkpoint_user_message(record):
+                return False
+            content = record.get("content")
+            if not isinstance(content, (str, list)):
+                return False
+            return _extract_user_text(content) == user_input
 
         # Advance past selected real turns in order so repeated user text cannot
         # anchor the cut to an earlier occurrence. Synthetic context-only user
-        # records are simply skipped by this alignment.
+        # records are simply skipped by this alignment. Selected turns that are
+        # missing (folded into a compaction summary) leave ``last_selected_index``
+        # as None, which is fine only when the fork point is the very last turn.
         search_start = 0
+        last_selected_index: int | None = -1 if not selected_inputs else None
         for selected_input in selected_inputs:
+            last_selected_index = None
             for index in range(search_start, len(lines)):
                 if _matches_turn(lines[index], selected_input):
                     search_start = index + 1
+                    last_selected_index = index
                     break
 
-        next_user_input = next_inputs[0]
-        for index in range(search_start, len(lines)):
-            if _matches_turn(lines[index], next_user_input):
-                return lines[:index]
-        return lines
+        # Fail closed when the next boundary cannot be located: returning the
+        # whole context would hand the model turns that the wire says were undone
+        # (typical when context.jsonl was compacted after ``turn_index``).
+        candidate: list[str]
+        if next_inputs:
+            next_user_input = next_inputs[0]
+            cut_index: int | None = None
+            for index in range(search_start, len(lines)):
+                if _matches_turn(lines[index], next_user_input):
+                    cut_index = index
+                    break
+            if cut_index is None:
+                raise ValueError(
+                    f"Cannot align context with wire turn {turn_index}: the next turn's "
+                    "user message is missing from context.jsonl (the context was likely "
+                    "compacted). Refusing to fork a desynchronized session."
+                )
+            if last_selected_index is None:
+                raise ValueError(
+                    f"Cannot align context with wire turn {turn_index}: the turn's own "
+                    "user message is missing from context.jsonl (the context was likely "
+                    "compacted at or after this turn). Refusing to fork a desynchronized "
+                    "session."
+                )
+            candidate = lines[:cut_index]
+        else:
+            # Forking at the last real turn keeps the trailing context, unless a
+            # later slash turn may have written its own context messages (skill
+            # slash commands do), in which case the boundary is unknown.
+            if later_slash_turns:
+                raise ValueError(
+                    f"Cannot bound context at wire turn {turn_index}: later slash turns "
+                    "may have written context messages. Refusing to fork a desynchronized "
+                    "session."
+                )
+            candidate = lines
+        return candidate
 
     result = []
     current_turn = -1
     for line in lines:
         try:
-            record = json.loads(line)
+            record = json.loads(line, strict=False)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
             continue
         if record.get("role") == "user" and not _is_checkpoint_user_message(record):
             current_turn += 1
@@ -354,12 +430,53 @@ async def fork_session(
         The new session ID.
 
     Raises:
-        ValueError: If turn_index is out of range.
+        ValueError: If turn_index is out of range, the source session is missing its
+            wire.jsonl/context.jsonl, or the context cannot be aligned with the wire
+            (e.g. it was compacted after the fork point).
     """
     from kimo_cli.session import Session as KimoCLISession
 
+    # Blocking reads/truncation run off the event loop (this coroutine is awaited
+    # directly on the FastAPI loop). Raises ValueError before any session is
+    # created, so a desynchronized fork never leaves a directory behind.
+    wire_lines, context_lines = await asyncio.to_thread(
+        _collect_fork_lines, source_session_dir, turn_index
+    )
+
+    new_session = await KimoCLISession.create(work_dir=work_dir)
+    new_session_dir = new_session.dir
+
+    try:
+        await asyncio.to_thread(
+            _materialize_fork,
+            source_session_dir,
+            new_session_dir,
+            wire_lines,
+            context_lines,
+            title_prefix,
+            source_title,
+        )
+    except BaseException:
+        # Never leave a half-written, title-less session directory behind.
+        shutil.rmtree(new_session_dir, ignore_errors=True)
+        raise
+
+    return new_session.id
+
+
+def _collect_fork_lines(
+    source_session_dir: Path, turn_index: int | None
+) -> tuple[list[str], list[str]]:
+    """Read (and truncate) the wire/context lines of the source session.
+
+    Raises:
+        ValueError: If either source file is missing, or the truncation fails.
+    """
     wire_path = source_session_dir / "wire.jsonl"
     context_path = source_session_dir / "context.jsonl"
+    for required in (wire_path, context_path):
+        if not required.is_file():
+            raise ValueError(f"source session is missing {required.name}")
 
     if turn_index is not None:
         truncated_wire_lines = truncate_wire_at_turn(wire_path, turn_index)
@@ -370,27 +487,49 @@ async def fork_session(
         # Copy all content
         truncated_wire_lines = _read_all_lines(wire_path)
         truncated_context_lines = _read_all_lines(context_path)
+    return truncated_wire_lines, truncated_context_lines
 
-    new_session = await KimoCLISession.create(work_dir=work_dir)
-    new_session_dir = new_session.dir
 
+def _write_lines_atomic(path: Path, lines: list[str]) -> None:
+    """Write lines to a unique temp file, fsync it, then atomically replace ``path``."""
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _materialize_fork(
+    source_session_dir: Path,
+    new_session_dir: Path,
+    truncated_wire_lines: list[str],
+    truncated_context_lines: list[str],
+    title_prefix: str,
+    source_title: str | None,
+) -> None:
+    """Write the forked session's files and state (blocking; run in a worker thread)."""
     # Copy referenced video files
     _copy_referenced_videos(source_session_dir, new_session_dir, truncated_wire_lines)
 
     # Write truncated wire.jsonl
     new_wire_path = new_session_dir / "wire.jsonl"
-    with open(new_wire_path, "w", encoding="utf-8") as f:
-        for line in truncated_wire_lines:
-            f.write(line + "\n")
+    _write_lines_atomic(new_wire_path, truncated_wire_lines)
 
     # Write truncated context.jsonl (overwrites the empty file from create()).
     # Compaction summaries carried over from the source are stripped of their
     # in-flight-state blocks (current_focus/active_issues/...): those describe
     # the source session's unfinished work, which a fork must not inherit.
     new_context_path = new_session_dir / "context.jsonl"
-    with open(new_context_path, "w", encoding="utf-8") as f:
-        for line in truncated_context_lines:
-            f.write(_strip_compaction_snapshot_line(line) + "\n")
+    _write_lines_atomic(
+        new_context_path,
+        [_strip_compaction_snapshot_line(line) for line in truncated_context_lines],
+    )
 
     # Set title and inherit ownership (without owner_id the forked session is
     # filtered out of the session list for authenticated users — looks "killed")
@@ -406,8 +545,6 @@ async def fork_session(
     new_state.wire_mtime = new_wire_path.stat().st_mtime
     new_state.owner_id = src_state.owner_id
     save_session_state(new_state, new_session_dir)
-
-    return new_session.id
 
 
 def _read_all_lines(path: Path) -> list[str]:

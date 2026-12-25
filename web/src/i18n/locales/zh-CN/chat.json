@@ -45,6 +45,7 @@
     "submitFeedback": "提交反馈",
     "feedbackPlaceholder": "告诉模型应该怎么做……",
     "feedbackHint": "回车提交 · Shift+回车换行 · Esc 取消",
+    "submitFailed": "响应提交失败，请检查连接后重试。",
     "manualRequiredBy": "{{sender}} 需要人工审批",
     "actionLabel": "操作：",
     "confirming": "确认中…",

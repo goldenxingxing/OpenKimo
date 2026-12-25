@@ -1,4 +1,6 @@
+import asyncio
 import json
+from itertools import zip_longest
 from pathlib import Path
 from typing import Literal, cast, override
 
@@ -20,7 +22,7 @@ from kimo_cli.memory import (
 from kimo_cli.memory.candidates import CANDIDATES_FILENAME, CandidateFile
 from kimo_cli.memory.consolidate import BEHAVIOURAL_BUDGET_CHARS, LONG_ENTRY_CHARS
 from kimo_cli.memory.entry import BEHAVIOURAL_KINDS
-from kimo_cli.memory.search import MemorySearchIndex
+from kimo_cli.memory.search import MemorySearchIndex, SearchHit, scan_entries
 from kimo_cli.memory.storage import (
     AmbiguousHandleError,
     resolve_handle,
@@ -31,6 +33,9 @@ from kimo_cli.soul.agent import Runtime
 from kimo_cli.tools.utils import load_desc
 
 NAME = "Memory"
+
+#: How many search hits a single `search` call returns.
+_SEARCH_LIMIT = 8
 
 
 def _validate_key(value: str | None) -> str | None:
@@ -238,23 +243,35 @@ def _infer_op(fields: dict[str, object]) -> str:
     with an error that says what to send.
     """
     has = fields.__contains__
-    if has("query"):
-        return "search"
-    if has("content"):
-        if has("replacing"):
-            return "consolidate"
-        if has("id"):
-            return "update"
-        if has("kind"):
-            return "add"
     # `handle` alone is get, retire, restore or affirm; reading is the one
     # that cannot do damage when the guess is wrong.
+    #
+    # Ambiguous shapes (`content` beside both `id` and `kind`, `replacing`
+    # beside `kind`, ...) fit more than one operation: guessing would turn a
+    # read into a delete or an add into an update, so they are refused too.
+    candidates: list[str] = []
+    if has("query"):
+        candidates.append("search")
+    if has("content"):
+        if has("replacing"):
+            candidates.append("consolidate")
+        if has("id"):
+            candidates.append("update")
+        if has("kind"):
+            candidates.append("add")
     if has("handle") and len(fields) == 1:
-        return "get"
+        candidates.append("get")
+    if len(candidates) == 1:
+        return candidates[0]
+    reason = (
+        f"fits more than one operation ({', '.join(candidates)})"
+        if candidates
+        else "fits no single operation"
+    )
     raise ValueError(
         "`operation` needs an `op` field naming the operation, e.g. "
         '{"operation": {"op": "add", "kind": ..., "scope": ..., "content": ...}}. '
-        f"Got keys {sorted(str(key) for key in fields)}. Operations: "
+        f"Got keys {sorted(str(key) for key in fields)}, which {reason}. Operations: "
         + ", ".join(sorted(_OP_NAMES))
     )
 
@@ -343,7 +360,11 @@ def _preview(content: str) -> str:
     return content if len(content) <= 200 else content[:200] + "..."
 
 
-def _add_payload(result: UpsertResult, op: AddOp) -> dict[str, object]:
+def _add_payload(
+    result: UpsertResult,
+    op: AddOp,
+    advisories: tuple[tuple[str, str, float], ...] | None = None,
+) -> dict[str, object]:
     """The tool result.
 
     ``id``/``scope``/``kind`` are unchanged so anything reading those keeps
@@ -362,7 +383,10 @@ def _add_payload(result: UpsertResult, op: AddOp) -> dict[str, object]:
         payload["merged_into"] = result.entry.id
         payload["similarity"] = round(result.score, 3)
         if result.replaced_content is not None:
-            payload["replaced"] = _preview(result.replaced_content)
+            # In full, not previewed: this is the only copy of the wording the
+            # merge just overwrote, and the note tells the model to restore it
+            # from here if the merge was wrong.
+            payload["replaced"] = result.replaced_content
     # Behavioural entries are carried into every later conversation, so their
     # length is a standing cost rather than a one-off one — and it is invisible
     # from the write side, which is where the decision is made. Measured on a
@@ -377,10 +401,12 @@ def _add_payload(result: UpsertResult, op: AddOp) -> dict[str, object]:
             "keep the procedure in a file and record the pointer and the trigger."
         )
 
-    if result.advisories:
+    if advisories is None:
+        advisories = result.advisories
+    if advisories:
         payload["possible_duplicates"] = [
             {"id": entry_id, "similarity": round(score, 3), "content": _preview(content)}
-            for entry_id, content, score in result.advisories
+            for entry_id, content, score in advisories
         ]
     return payload
 
@@ -400,8 +426,10 @@ def _describe_add(op: AddOp, verdict: DuplicateVerdict, existing: list[MemoryEnt
         f" — {verdict.score:.0%} match"
     )
     if target is None:
-        return f"{head}\n  new:      {_preview(op.content)}"
-    return f"{head}\n  existing: {_preview(target.content)}\n  new:      {_preview(op.content)}"
+        return f"{head}\n  new:      {op.content}"
+    # Full texts, not previews: the older entry is about to be destroyed and
+    # this prompt is the only place a human can stop it.
+    return f"{head}\n  existing: {target.content}\n  new:      {op.content}"
 
 
 def _add_brief(result: UpsertResult, op: AddOp) -> str:
@@ -446,15 +474,15 @@ class Memory(CallableTool2[Params]):
         if isinstance(op, AddOp):
             return await self._add(op)
         if isinstance(op, GetOp):
-            return self._get(op)
+            return await asyncio.to_thread(self._get, op)
         if isinstance(op, SearchOp):
-            return self._search(op)
+            return await asyncio.to_thread(self._search, op)
         if isinstance(op, PromoteOp):
             return await self._promote(op)
         if isinstance(op, DismissOp):
-            return self._dismiss(op)
+            return await asyncio.to_thread(self._dismiss, op)
         if isinstance(op, ListOp):
-            return self._list(op)
+            return await asyncio.to_thread(self._list, op)
         if isinstance(op, RetireOp | RestoreOp):
             return await self._set_retired(op)
         if isinstance(op, AffirmOp):
@@ -507,8 +535,8 @@ class Memory(CallableTool2[Params]):
         # overwrite. The write below re-classifies under the lock and pins the
         # target, so a file that changes in between degrades to a create rather
         # than merging into an entry the user was never shown.
-        existing = read_entries(self._persistent_file)
-        verdict = classify_entry(op.content, op.kind, existing)
+        existing = await asyncio.to_thread(read_entries, self._persistent_file)
+        verdict = await asyncio.to_thread(classify_entry, op.content, op.kind, existing)
         rejection = await self._request_persistent_approval(
             "merge" if verdict.action == "merge" else "add",
             _describe_add(op, verdict, existing),
@@ -516,12 +544,23 @@ class Memory(CallableTool2[Params]):
         if rejection is not None:
             return rejection
 
-        result = upsert_entry(
+        # Merge only when a merge was approved: if the store changed while the
+        # prompt was open, the re-classification inside upsert_entry must not
+        # silently fold this write into an entry the user was never shown.
+        # The advisories seen before the prompt are then the ones reported,
+        # since a non-dedup write computes none of its own.
+        approved_merge = verdict.action == "merge" and verdict.target_id is not None
+        result = await asyncio.to_thread(
+            upsert_entry,
             self._persistent_file,
             MemoryEntry(kind=op.kind, scope="persistent", content=op.content, key=op.key),
-            expect_target_id=verdict.target_id if verdict.action == "merge" else None,
+            dedup=approved_merge,
+            expect_target_id=verdict.target_id if approved_merge else None,
         )
-        return _ok(output=json.dumps(_add_payload(result, op)), brief=_add_brief(result, op))
+        return _ok(
+            output=json.dumps(_add_payload(result, op, result.advisories or verdict.advisories)),
+            brief=_add_brief(result, op),
+        )
 
     def _get(self, op: GetOp) -> ToolReturnValue:
         """Return one entry in full, addressed by key or id.
@@ -570,7 +609,7 @@ class Memory(CallableTool2[Params]):
         off the queue only once the write succeeds, so a refusal leaves it
         there to be raised again rather than silently discarding it.
         """
-        pending = self._candidate_file.read()
+        pending = await asyncio.to_thread(self._candidate_file.read)
         wanted = op.id.strip().lower()
         candidate = next((c for c in pending if c.id.lower() == wanted), None)
         if candidate is None:
@@ -582,8 +621,10 @@ class Memory(CallableTool2[Params]):
                 brief="Not found",
             )
 
-        existing = read_entries(self._persistent_file)
-        verdict = classify_entry(candidate.content, candidate.kind, existing)
+        existing = await asyncio.to_thread(read_entries, self._persistent_file)
+        verdict = await asyncio.to_thread(
+            classify_entry, candidate.content, candidate.kind, existing
+        )
         is_merge = verdict.action == "merge" and verdict.target_id is not None
         add_op = AddOp(
             op="add",
@@ -602,7 +643,26 @@ class Memory(CallableTool2[Params]):
         if rejection is not None:
             return rejection
 
-        result = upsert_entry(
+        # The queue can change while the approval prompt is open: re-read it and
+        # write only the exact suggestion that was approved.
+        current = await asyncio.to_thread(self._candidate_file.read)
+        still_queued = next((c for c in current if c.id.lower() == wanted), None)
+        if (
+            still_queued is None
+            or still_queued.content != candidate.content
+            or still_queued.kind != candidate.kind
+            or still_queued.key != candidate.key
+        ):
+            return ToolError(
+                message=(
+                    f"Suggested memory {op.id!r} changed or was removed while waiting for "
+                    "approval; nothing was written. Re-read the suggestions list and retry."
+                ),
+                brief="Not found",
+            )
+
+        result = await asyncio.to_thread(
+            upsert_entry,
             self._persistent_file,
             MemoryEntry(
                 kind=candidate.kind,
@@ -613,12 +673,18 @@ class Memory(CallableTool2[Params]):
             dedup=is_merge,
             expect_target_id=verdict.target_id if is_merge else None,
         )
-        self._candidate_file.take(candidate.id)
+        taken = await asyncio.to_thread(self._candidate_file.take, candidate.id)
+        payload: dict[str, object] = {
+            "id": result.entry.id,
+            "key": result.entry.key,
+            "promoted": True,
+        }
+        if taken is None:
+            # Another caller took the same suggestion while this one was
+            # writing; the entry is stored, but say the queue item was not ours.
+            payload["queue"] = "already_taken"
         return _ok(
-            output=json.dumps(
-                {"id": result.entry.id, "key": result.entry.key, "promoted": True},
-                ensure_ascii=False,
-            ),
+            output=json.dumps(payload, ensure_ascii=False),
             brief=f"Kept {result.entry.handle}",
         )
 
@@ -639,11 +705,22 @@ class Memory(CallableTool2[Params]):
         recognise something already anticipated and not enough to find
         something half-remembered. This covers the second case.
         """
-        entries = list(self._runtime.session.state.session_memory) + read_entries(
-            self._persistent_file
-        )
+        session_entries = list(self._runtime.session.state.session_memory)
+        persistent_entries = read_entries(self._persistent_file)
         index = MemorySearchIndex(self._search_db, self._persistent_file)
-        hits = index.search(op.query, entries)
+        # Only the persistent store goes through the on-disk FTS index; session
+        # memory is scanned in memory so that it is never persisted into that
+        # database (where it would outlive the session and resurface later).
+        persistent_hits: list[SearchHit] = index.search(op.query, persistent_entries)
+        session_hits = scan_entries(op.query, session_entries, limit=_SEARCH_LIMIT)
+        hits: list[SearchHit] = []
+        seen: set[str] = set()
+        for pair in zip_longest(session_hits, persistent_hits):
+            for hit in pair:
+                if hit is not None and hit.entry_id not in seen:
+                    seen.add(hit.entry_id)
+                    hits.append(hit)
+        hits = hits[:_SEARCH_LIMIT]
         if not hits:
             return _ok(
                 output=json.dumps({"query": op.query, "hits": []}, ensure_ascii=False),
@@ -680,8 +757,8 @@ class Memory(CallableTool2[Params]):
     async def _update(self, op: UpdateOp) -> ToolReturnValue:
         # The index shows keys and id prefixes; resolve whatever the caller
         # passed to a real id before comparing or writing.
-        candidates = list(self._runtime.session.state.session_memory) + read_entries(
-            self._persistent_file
+        candidates = list(self._runtime.session.state.session_memory) + await asyncio.to_thread(
+            read_entries, self._persistent_file
         )
         try:
             resolved = resolve_handle(candidates, op.id)
@@ -707,7 +784,9 @@ class Memory(CallableTool2[Params]):
         if rejection is not None:
             return rejection
         try:
-            updated = update_entry(self._persistent_file, target_id, op.content)
+            updated = await asyncio.to_thread(
+                update_entry, self._persistent_file, target_id, op.content
+            )
         except AmbiguousHandleError as exc:
             return ToolError(message=str(exc), brief="Ambiguous handle")
         if updated is None:
@@ -725,15 +804,30 @@ class Memory(CallableTool2[Params]):
         consolidating onto the wrong set is worse than not consolidating. What
         is this application's is asking first and saying what happened.
         """
-        entries = read_entries(self._persistent_file)
+        entries = await asyncio.to_thread(read_entries, self._persistent_file)
         replaced_lines: list[str] = []
+        unresolved: list[str] = []
         for handle in op.replacing:
             try:
                 target = resolve_handle(entries, handle)
-            except AmbiguousHandleError:
-                target = None
-            preview = _preview(target.content) if target is not None else "(unresolved handle)"
-            replaced_lines.append(f"  - {handle}: {preview}")
+            except AmbiguousHandleError as exc:
+                return ToolError(message=str(exc), brief="Ambiguous handle")
+            if target is None:
+                unresolved.append(handle)
+                continue
+            # In full: these entries are about to be retired.
+            replaced_lines.append(f"  - {handle}: {target.content}")
+        if unresolved:
+            # Asked before approving, not after: the prompt would be showing
+            # "(unresolved handle)" for something the user cannot judge, and
+            # the write would fail anyway.
+            return ToolError(
+                message=(
+                    f"These handles do not resolve: {unresolved}; nothing was changed. "
+                    "Use `list` to see the current handles."
+                ),
+                brief="Not found",
+            )
         description = (
             f"Merge {len(op.replacing)} persistent memory entries into one?\n\n"
             "Entries being retired:\n"
@@ -748,12 +842,16 @@ class Memory(CallableTool2[Params]):
             return rejection
 
         store = Store(self._persistent_file.parent)
-        result = execute(
-            store,
-            ConsolidateOperation(
-                op="consolidate", content=op.content, replacing=op.replacing, key=op.key
-            ),
-        )
+        try:
+            result = await asyncio.to_thread(
+                execute,
+                store,
+                ConsolidateOperation(
+                    op="consolidate", content=op.content, replacing=op.replacing, key=op.key
+                ),
+            )
+        except AmbiguousHandleError as exc:
+            return ToolError(message=str(exc), brief="Ambiguous handle")
         if not result.found:
             return ToolError(
                 message=f"One of {op.replacing} does not resolve; nothing was changed.",
@@ -778,7 +876,7 @@ class Memory(CallableTool2[Params]):
         answer is a loop with nothing at the end of it.
         """
         try:
-            entry = set_affirmed(self._persistent_file, op.handle)
+            entry = await asyncio.to_thread(set_affirmed, self._persistent_file, op.handle)
         except AmbiguousHandleError as exc:
             return ToolError(message=str(exc), brief="Ambiguous handle")
         if entry is None:
@@ -806,7 +904,9 @@ class Memory(CallableTool2[Params]):
         if rejection is not None:
             return rejection
         try:
-            entry = set_retired(self._persistent_file, op.handle, retired=retiring)
+            entry = await asyncio.to_thread(
+                set_retired, self._persistent_file, op.handle, retired=retiring
+            )
         except AmbiguousHandleError as exc:
             return ToolError(message=str(exc), brief="Ambiguous handle")
         if entry is None:
@@ -819,8 +919,8 @@ class Memory(CallableTool2[Params]):
         )
 
     async def _delete(self, op: DeleteOp) -> ToolReturnValue:
-        candidates = list(self._runtime.session.state.session_memory) + read_entries(
-            self._persistent_file
+        candidates = list(self._runtime.session.state.session_memory) + await asyncio.to_thread(
+            read_entries, self._persistent_file
         )
         try:
             resolved = resolve_handle(candidates, op.id)
@@ -845,7 +945,7 @@ class Memory(CallableTool2[Params]):
         if rejection is not None:
             return rejection
         try:
-            deleted = delete_entry(self._persistent_file, target_id)
+            deleted = await asyncio.to_thread(delete_entry, self._persistent_file, target_id)
         except AmbiguousHandleError as exc:
             return ToolError(message=str(exc), brief="Ambiguous handle")
         if deleted:
