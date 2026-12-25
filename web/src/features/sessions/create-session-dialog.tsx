@@ -62,6 +62,10 @@ const AGENT_DEBOUNCE_MS = 250;
 
 const HOME_DIR_REGEX = /^(\/Users\/[^/]+|\/home\/[^/]+)/;
 const TRAILING_SLASH_REGEX = /\/$/;
+const CUSTOM_VALUE_PREFIX = "__custom__";
+
+const normalizeDir = (dir: string): string =>
+  dir.trim().replace(TRAILING_SLASH_REGEX, "");
 
 type CreateSessionDialogProps = {
   open: boolean;
@@ -127,6 +131,19 @@ export function CreateSessionDialog({
   const [agentName, setAgentName] = useState<string | null>(null);
   //: Which agent fetch is the current one; see the effect below.
   const agentRequestRef = useRef(0);
+  // Bumped when the dialog closes so a late agent response cannot repopulate
+  // the cache that the close effect just cleared.
+  const agentCacheGenerationRef = useRef(0);
+  // Directory the current `agents` list belongs to ("" = user-global).
+  const agentScopeRef = useRef<string | null>(null);
+  // Bumped when the dialog closes; continuations of a create request started
+  // in an earlier dialog session must not act on the current one.
+  const dialogSessionRef = useRef(0);
+  // Owns the in-flight create guard; only the owning attempt clears it.
+  const createAttemptRef = useRef(0);
+  // Set once the reader moves the highlight themselves, so a late startup-dir
+  // response does not yank it back.
+  const highlightTouchedRef = useRef(false);
   const [agents, setAgents] = useState<DiscoveredAgent[]>([]);
   const agentCacheRef = useRef<Map<string, DiscoveredAgent[]>>(new Map());
   const agentFetchTimerRef = useRef<number | null>(null);
@@ -140,6 +157,11 @@ export function CreateSessionDialog({
       return;
     }
 
+    // A response that lands after this run was torn down (dialog closed, or a
+    // newer open run started) must not touch state or the module cache.
+    let cancelled = false;
+    highlightTouchedRef.current = false;
+
     // Initialize from cache if available, still refresh in background
     if (cachedWorkDirs) {
       setWorkDirs(cachedWorkDirs);
@@ -147,11 +169,13 @@ export function CreateSessionDialog({
       setIsLoading(true);
     }
 
-    // Startup dir resolves fast — show it immediately and highlight it
+    // Startup dir resolves fast — show it immediately and highlight it, unless
+    // the reader has already moved the highlight elsewhere.
     fetchStartupDir()
       .then((startup) => {
-        if (startup) {
-          setStartupDir(startup);
+        if (cancelled || !startup) return;
+        setStartupDir(startup);
+        if (!highlightTouchedRef.current) {
           setCommandValue(startup);
         }
       })
@@ -162,16 +186,24 @@ export function CreateSessionDialog({
     // Work dirs may take longer — update cache when done
     fetchWorkDirs()
       .then((dirs) => {
+        if (cancelled) return;
         cachedWorkDirs = dirs;
         setWorkDirs(dirs);
       })
-      .catch((error) => {
+      .catch((error: unknown) => {
+        if (cancelled) return;
         console.error("Failed to fetch directories:", error);
-        toast.error((error as Error).message);
+        toast.error(error instanceof Error ? error.message : String(error));
       })
       .finally(() => {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [open, fetchWorkDirs, fetchStartupDir]);
 
   // Reset component state when dialog closes (cache persists at module level)
@@ -193,6 +225,10 @@ export function CreateSessionDialog({
       // Invalidate in-flight agent fetches so a late answer cannot repopulate
       // the list (and the cache) after the dialog closed.
       agentRequestRef.current += 1;
+      agentCacheGenerationRef.current += 1;
+      agentScopeRef.current = null;
+      dialogSessionRef.current += 1;
+      createAttemptRef.current += 1;
       if (agentFetchTimerRef.current !== null) {
         window.clearTimeout(agentFetchTimerRef.current);
         agentFetchTimerRef.current = null;
@@ -212,12 +248,14 @@ export function CreateSessionDialog({
     // belonging to a different directory than the highlighted one.
     const requestId = agentRequestRef.current + 1;
     agentRequestRef.current = requestId;
+    const cacheGeneration = agentCacheGenerationRef.current;
 
     const fetchAgents = async (workDir: string | null) => {
       const cacheKey = workDir ?? "";
       const cached = agentCacheRef.current.get(cacheKey);
       if (cached) {
         if (requestId === agentRequestRef.current) {
+          agentScopeRef.current = workDir;
           setAgents(cached);
           setAgentName((current) =>
             current && !cached.some((agent) => agent.name === current)
@@ -235,13 +273,18 @@ export function CreateSessionDialog({
           : `${basePath}/api/agents/discovered`;
         const response = await fetch(url, { headers: getAuthHeader() });
         if (!response.ok) {
-          return;
+          throw new Error(`Failed to load agents (HTTP ${response.status})`);
         }
         const data: DiscoveredAgent[] = await response.json();
-        agentCacheRef.current.set(cacheKey, data);
+        // Only the dialog session that started this fetch may cache it; a
+        // response landing after close must not repopulate the cleared cache.
+        if (cacheGeneration === agentCacheGenerationRef.current) {
+          agentCacheRef.current.set(cacheKey, data);
+        }
         if (requestId !== agentRequestRef.current) {
           return;
         }
+        agentScopeRef.current = workDir;
         setAgents(data);
         // A pick that the new directory does not offer is not a pick. Left
         // alone, highlighting /b after choosing a project-scoped agent under
@@ -251,23 +294,40 @@ export function CreateSessionDialog({
         );
       } catch (err) {
         console.error("Failed to fetch discovered agents:", err);
+        if (requestId === agentRequestRef.current) {
+          // A failed lookup must not leave the previous directory's pick in
+          // place: it would be submitted with this directory.
+          agentScopeRef.current = workDir;
+          setAgents([]);
+          setAgentName(null);
+        }
       }
     };
 
-    // commandValue is the highlighted/selected path in the Command list. Treat
-    // the dialog-open / no-highlight case as a user-global fetch.
-    const candidate = commandValue.trim();
+    // commandValue is the highlighted/selected path in the Command list. The
+    // custom-path item carries a `__custom__` prefix, so strip it to discover
+    // project agents for the typed directory too. Treat the dialog-open /
+    // no-highlight case as a user-global fetch.
+    const rawCommandValue = commandValue.trim();
+    const candidate = rawCommandValue.startsWith(CUSTOM_VALUE_PREFIX)
+      ? rawCommandValue.slice(CUSTOM_VALUE_PREFIX.length).trim()
+      : rawCommandValue;
     const isPath = candidate.startsWith("/") || candidate.startsWith("~");
 
     if (!isPath) {
+      agentScopeRef.current = "";
       setAgents([]);
+      setAgentName(null);
       fetchAgents(null);
       return;
     }
 
-    // Clear the previous directory's agents immediately: during the debounce
-    // + fetch window the old list would otherwise be selectable for a new path.
+    // Clear the previous directory's list and pick immediately: during the
+    // debounce + fetch window the old list would otherwise be selectable — and
+    // the old pick submittable — for a new path.
+    agentScopeRef.current = candidate;
     setAgents([]);
+    setAgentName(null);
 
     // Debounce work-dir-dependent refetches as the highlight changes.
     if (agentFetchTimerRef.current !== null) {
@@ -286,15 +346,40 @@ export function CreateSessionDialog({
     };
   }, [open, commandValue]);
 
+  // The agent pick only applies to the directory its list was discovered for.
+  // A user-global list applies to any directory.
+  const agentForDir = useCallback(
+    (dir: string): string | null => {
+      if (!agentName) return null;
+      const scope = agentScopeRef.current;
+      if (scope === null || scope === "") {
+        return agentName;
+      }
+      return normalizeDir(scope) === normalizeDir(dir) ? agentName : null;
+    },
+    [agentName],
+  );
+
   const handleSelect = useCallback(
     async (dir: string) => {
       if (isCreatingRef.current) return;
       isCreatingRef.current = true;
       setIsCreating(true);
+      const dialogSession = dialogSessionRef.current;
+      const attemptId = createAttemptRef.current + 1;
+      createAttemptRef.current = attemptId;
+      // Continuations of this request may only act while it still owns the
+      // dialog session and the create guard.
+      const isCurrent = () =>
+        dialogSessionRef.current === dialogSession &&
+        createAttemptRef.current === attemptId;
       try {
-        await onConfirm(dir, undefined, thinking, agentName);
-        onOpenChange(false);
+        await onConfirm(dir, undefined, thinking, agentForDir(dir));
+        if (isCurrent()) {
+          onOpenChange(false);
+        }
       } catch (err) {
+        if (!isCurrent()) return;
         if (
           err instanceof Error &&
           "isDirectoryNotFound" in err &&
@@ -310,11 +395,13 @@ export function CreateSessionDialog({
           });
         }
       } finally {
-        setIsCreating(false);
-        isCreatingRef.current = false;
+        if (isCurrent()) {
+          setIsCreating(false);
+          isCreatingRef.current = false;
+        }
       }
     },
-    [onConfirm, onOpenChange, thinking, agentName, t],
+    [onConfirm, onOpenChange, thinking, agentForDir, t],
   );
 
   const handleInputSubmit = useCallback(() => {
@@ -324,26 +411,39 @@ export function CreateSessionDialog({
   }, [inputValue, handleSelect]);
 
   const handleConfirmCreateDir = useCallback(async () => {
-    if (!pendingPath) {
+    if (!pendingPath || isCreatingRef.current) {
       return;
     }
 
+    const dir = pendingPath;
     setShowConfirmCreate(false);
     setIsCreating(true);
     isCreatingRef.current = true;
+    const dialogSession = dialogSessionRef.current;
+    const attemptId = createAttemptRef.current + 1;
+    createAttemptRef.current = attemptId;
+    const isCurrent = () =>
+      dialogSessionRef.current === dialogSession &&
+      createAttemptRef.current === attemptId;
     try {
-      await onConfirm(pendingPath, true, thinking, agentName);
-      onOpenChange(false);
+      await onConfirm(dir, true, thinking, agentForDir(dir));
+      if (isCurrent()) {
+        onOpenChange(false);
+      }
     } catch (err) {
-      toast.error(t("sessions:create.failed"), {
-        description: err instanceof Error ? err.message : undefined,
-      });
+      if (isCurrent()) {
+        toast.error(t("sessions:create.failed"), {
+          description: err instanceof Error ? err.message : undefined,
+        });
+      }
     } finally {
-      setIsCreating(false);
-      isCreatingRef.current = false;
-      setPendingPath("");
+      if (isCurrent()) {
+        setIsCreating(false);
+        isCreatingRef.current = false;
+      }
+      setPendingPath((current) => (current === dir ? "" : current));
     }
-  }, [pendingPath, onConfirm, onOpenChange, thinking, agentName, t]);
+  }, [pendingPath, onConfirm, onOpenChange, thinking, agentForDir, t]);
 
   const handleCancelCreateDir = useCallback(() => {
     setShowConfirmCreate(false);
@@ -353,7 +453,16 @@ export function CreateSessionDialog({
   // Tab completion: fill input with first matching item's value
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.key !== "Tab" || !commandListRef.current) return;
+      if (
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        highlightTouchedRef.current = true;
+      }
+      // Shift+Tab moves focus backwards out of the input; never swallow it.
+      if (e.key !== "Tab" || e.shiftKey || !commandListRef.current) return;
 
       // Find the currently selected (highlighted) item
       const selectedItem = commandListRef.current.querySelector<HTMLElement>(
@@ -362,12 +471,16 @@ export function CreateSessionDialog({
       if (!selectedItem) return;
 
       const value = selectedItem.getAttribute("data-value");
-      if (!value || value.startsWith("__custom__")) return;
+      if (!value || value.startsWith(CUSTOM_VALUE_PREFIX)) return;
+
+      // Only intercept Tab when completion actually changes the input; once the
+      // input already equals the highlighted value, let Tab move focus on.
+      if (value === inputValue) return;
 
       e.preventDefault();
       setInputValue(value);
     },
-    [],
+    [inputValue],
   );
 
   // Check if the current input matches any existing work dir
@@ -401,10 +514,18 @@ export function CreateSessionDialog({
           <CommandInput
             placeholder={t("sessions:create.placeholder")}
             value={inputValue}
-            onValueChange={setInputValue}
+            onValueChange={(value) => {
+              highlightTouchedRef.current = true;
+              setInputValue(value);
+            }}
             onKeyDown={handleKeyDown}
           />
-          <CommandList ref={commandListRef}>
+          <CommandList
+            ref={commandListRef}
+            onMouseMove={() => {
+              highlightTouchedRef.current = true;
+            }}
+          >
             <CommandEmpty>
               {trimmedInput
                 ? t("sessions:create.emptyNoMatch")
@@ -418,7 +539,7 @@ export function CreateSessionDialog({
                 <CommandGroup heading={t("sessions:create.groupCustom")}>
                   <CommandItem
                     className="group"
-                    value={`__custom__${trimmedInput}`}
+                    value={`${CUSTOM_VALUE_PREFIX}${trimmedInput}`}
                     onSelect={handleInputSubmit}
                     disabled={isCreating}
                   >

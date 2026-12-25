@@ -1,6 +1,6 @@
 import { cn } from "@/lib/utils";
 import type { ComponentProps, ReactNode } from "react";
-import { isValidElement, useEffect, useRef, useState } from "react";
+import { createContext, isValidElement, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { FolderOpen } from "lucide-react";
@@ -67,6 +67,14 @@ function useHoverReveal(delayMs: number = HOVER_REVEAL_DELAY_MS) {
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setOpen(true), delayMs);
   };
+  // Keyboard focus has no dwell to wait for; reveal the menu right away.
+  const reveal = () => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setOpen(true);
+  };
   const stop = () => {
     if (timer.current !== null) {
       window.clearTimeout(timer.current);
@@ -75,7 +83,7 @@ function useHoverReveal(delayMs: number = HOVER_REVEAL_DELAY_MS) {
     setOpen(false);
   };
 
-  return { open, start, stop, close: stop };
+  return { open, start, reveal, stop, close: stop };
 }
 
 /** Small menu that appears under a path link after a hover delay. */
@@ -143,66 +151,168 @@ export const safeRemarkPlugins: StreamdownProps["remarkPlugins"] = [
   defaultRemarkPlugins.cjkFriendlyGfmStrikethrough,
 ];
 
+// HTML-like spans remark would parse as raw HTML: open/closing tags, comments
+// and declarations. Deliberately narrower than `<[a-zA-Z/!?]...>` so CommonMark
+// autolinks (`<https://…>`, `<a@b.c>`) and prose comparisons are left alone.
+const HTML_LIKE_SPAN =
+  /<(?:(?:\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?\/?)>|(?:!--[^<>]*-->)|(?:![A-Z][^<>]*>)|(?:\?[^<>]*\?>))/g;
+
+const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+const isEscaped = (text: string, index: number): boolean => {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+};
+
+/** End index (exclusive) of a fenced code block opening at `start`, or -1. */
+const findFenceEnd = (text: string, start: number): number => {
+  let lineEnd = text.indexOf("\n", start);
+  if (lineEnd === -1) lineEnd = text.length;
+  const openMatch = FENCE_OPEN.exec(text.slice(start, lineEnd));
+  if (!openMatch) return -1;
+  const marker = openMatch[2];
+  const fenceChar = marker[0];
+  // A backtick fence's info string may not contain a backtick.
+  if (fenceChar === "`" && openMatch[3].includes("`")) return -1;
+  let pos = lineEnd + 1;
+  while (pos < text.length) {
+    let nextEnd = text.indexOf("\n", pos);
+    if (nextEnd === -1) nextEnd = text.length;
+    const closeMatch = FENCE_CLOSE.exec(text.slice(pos, nextEnd));
+    if (
+      closeMatch &&
+      closeMatch[1][0] === fenceChar &&
+      closeMatch[1].length >= marker.length
+    ) {
+      return nextEnd;
+    }
+    pos = nextEnd + 1;
+  }
+  // Unclosed fence (normal while a code block is still streaming): it runs to
+  // the end of the input.
+  return text.length;
+};
+
+/** End index (exclusive) of an inline code span opening at `start`, or -1. */
+const findInlineCodeEnd = (text: string, start: number): number => {
+  let run = 0;
+  while (text[start + run] === "`") run += 1;
+  let pos = start + run;
+  while (pos < text.length) {
+    const next = text.indexOf("`", pos);
+    if (next === -1) return -1;
+    let closeRun = 0;
+    while (text[next + closeRun] === "`") closeRun += 1;
+    if (closeRun === run) return next + closeRun;
+    pos = next + closeRun;
+  }
+  return -1;
+};
+
+/** End index (exclusive) of inline math opening at `start`, or -1. */
+const findInlineMathEnd = (text: string, start: number): number => {
+  for (let pos = start + 1; pos < text.length; pos += 1) {
+    const ch = text[pos];
+    if (ch === "\n") {
+      // Inline math does not cross a blank line.
+      let next = pos + 1;
+      while (text[next] === " " || text[next] === "\t") next += 1;
+      if (next >= text.length || text[next] === "\n") return -1;
+      continue;
+    }
+    if (ch !== "$" || isEscaped(text, pos)) continue;
+    if (pos === start + 1) return -1;
+    return pos + 1;
+  }
+  return -1;
+};
+
+/**
+ * Regions of `text` that must be kept verbatim: fenced and inline code, and
+ * math. Scanned with an explicit fence state so unclosed (streaming) fences,
+ * indented fences, multi-backtick spans and escaped dollars are handled the
+ * way the markdown parser handles them.
+ */
+const findProtectedRegions = (text: string): { start: number; end: number }[] => {
+  const regions: { start: number; end: number }[] = [];
+  let i = 0;
+  let lineStart = true;
+  while (i < text.length) {
+    const ch = text[i];
+    if (lineStart && (ch === "`" || ch === "~")) {
+      const fenceEnd = findFenceEnd(text, i);
+      if (fenceEnd !== -1) {
+        regions.push({ start: i, end: fenceEnd });
+        i = fenceEnd;
+        lineStart = i === text.length || text[i - 1] === "\n";
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const codeEnd = findInlineCodeEnd(text, i);
+      if (codeEnd !== -1) {
+        regions.push({ start: i, end: codeEnd });
+        i = codeEnd;
+        lineStart = false;
+        continue;
+      }
+    }
+    if (ch === "$" && !isEscaped(text, i)) {
+      if (text[i + 1] === "$") {
+        const close = text.indexOf("$$", i + 2);
+        if (close !== -1) {
+          regions.push({ start: i, end: close + 2 });
+          i = close + 2;
+          lineStart = false;
+          continue;
+        }
+      } else {
+        const mathEnd = findInlineMathEnd(text, i);
+        if (mathEnd !== -1) {
+          regions.push({ start: i, end: mathEnd });
+          i = mathEnd;
+          lineStart = false;
+          continue;
+        }
+      }
+    }
+    lineStart = ch === "\n";
+    i += 1;
+  }
+  return regions;
+};
+
 /**
  * Escape HTML-like tags outside of code blocks to prevent XSS and preserve
  * markdown structure. HTML tags like <script>, <img>, etc. break markdown
  * parsing (especially numbered lists) because remark treats them as HTML nodes.
  *
  * This function:
- * 1. Preserves content inside code blocks (```...``` and `...`)
+ * 1. Preserves content inside fenced and inline code
  * 2. Preserves content inside math delimiters ($...$ and $$...$$)
- * 3. Escapes both < and > in HTML-like tags elsewhere
+ * 3. Escapes tag-like spans (open/close tags, comments) elsewhere
  */
 export const escapeHtmlOutsideCodeBlocks = (text: string): string => {
-  // Match regions that should NOT be escaped:
-  // 1. Fenced code blocks: ``` at line start, optional language, content, then \n```
-  // 2. Inline code: `..` (single backticks, no newlines inside)
-  // 3. Display math: $$...$$ (can span multiple lines)
-  // 4. Inline math: $...$ (no newlines, non-empty, no leading/trailing space)
-  const codeBlockRegex =
-    /(^|\n)(```|~~~)[^\n]*\n[\s\S]*?\n\2|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$(?!\s)[^$\n]+(?<!\s)\$/g;
-  const codeBlocks: { start: number; end: number }[] = [];
-
-  // Find all valid code blocks
-  let match;
-  while ((match = codeBlockRegex.exec(text)) !== null) {
-    // Adjust start position if match includes leading newline
-    const startsWithNewline = match[0].startsWith("\n");
-    const start = startsWithNewline ? match.index + 1 : match.index;
-    codeBlocks.push({ start, end: match.index + match[0].length });
-  }
-
   // Escape content outside code blocks to prevent markdown from misinterpreting it.
-  const escapeForMarkdown = (str: string): string => {
-    // 1. Escape HTML-like tags with fullwidth Unicode equivalents (＜ and ＞)
-    //    which look nearly identical but won't be parsed as HTML tags.
-    let result = str.replace(/<(?=[a-zA-Z/!?])/g, "＜");
-    // Exclude line-start > (blockquotes) and arrows (-> and =>)
-    result = result.replace(/(?<!^)(?<![-=])>/gm, "＞");
+  const escapeForMarkdown = (str: string): string =>
+    // Only tag-like spans are rewritten: a bare `<` (autolinks, `a < b`) or `>`
+    // (blockquotes, arrows, `x > y`) is valid markdown and stays as-is.
+    str.replace(HTML_LIKE_SPAN, (span) => `＜${span.slice(1, -1)}＞`);
 
-    // 2. Prevent indented code blocks: insert zero-width space after newline
-    //    before 4+ spaces. This breaks the CommonMark indented code block pattern.
-    result = result.replace(/\n([ ]{4,})/g, "\n\u200B$1");
-
-    return result;
-  };
-
-  // Process text, escaping content outside code blocks
   const result: string[] = [];
   let lastEnd = 0;
 
-  for (const block of codeBlocks) {
-    // Process text before this code block
-    const before = text.slice(lastEnd, block.start);
-    result.push(escapeForMarkdown(before));
-    // Keep code block unchanged
-    result.push(text.slice(block.start, block.end));
-    lastEnd = block.end;
+  for (const region of findProtectedRegions(text)) {
+    result.push(escapeForMarkdown(text.slice(lastEnd, region.start)));
+    result.push(text.slice(region.start, region.end));
+    lastEnd = region.end;
   }
 
-  // Process remaining text after last code block
-  const after = text.slice(lastEnd);
-  result.push(escapeForMarkdown(after));
+  result.push(escapeForMarkdown(text.slice(lastEnd)));
 
   return result.join("");
 };
@@ -261,6 +371,8 @@ type StreamdownCodeProps = ComponentProps<"code"> & {
   };
 };
 
+type AnchorProps = ComponentProps<"a"> & { node?: unknown };
+
 /**
  * A path mention rendered as a clickable link inside the message text.
  * Plain click opens it (default app; a directory opens in Finder);
@@ -269,8 +381,10 @@ type StreamdownCodeProps = ComponentProps<"code"> & {
 function OpenPathAnchor({
   href,
   children,
+  className,
+  node: _node,
   ...props
-}: ComponentProps<"a">) {
+}: AnchorProps) {
   const { t } = useTranslation("chat");
   const openMentioned = useOpenMentionedPath();
   const workDir = usePathWorkDir();
@@ -291,12 +405,12 @@ function OpenPathAnchor({
         : href;
     return (
       <a
-        className={cn("wrap-anywhere font-medium text-primary underline", props.className)}
+        {...props}
+        className={cn("wrap-anywhere font-medium text-primary underline", className)}
         data-streamdown="link"
         href={safeHref}
         rel="noreferrer"
         target="_blank"
-        {...props}
       >
         {children}
       </a>
@@ -313,8 +427,21 @@ function OpenPathAnchor({
       className="relative inline-block"
       onMouseEnter={hover.start}
       onMouseLeave={hover.stop}
+      onFocus={hover.reveal}
+      onBlur={(event) => {
+        // Keep the menu open while focus moves into it.
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          hover.stop();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          hover.close();
+        }
+      }}
     >
       <a
+        {...props}
         href="#"
         title={t("pathMentions.clickHint", { path })}
         data-open-path="true"
@@ -324,11 +451,10 @@ function OpenPathAnchor({
           hover.close();
           open(event);
         }}
-        {...props}
         className={cn(
           "cursor-pointer underline decoration-dotted underline-offset-2",
           "hover:text-primary",
-          props.className,
+          className,
         )}
       >
         {children}
@@ -358,7 +484,7 @@ function InlinePathCode({
   }
   const path = resolveMentionedPath(text, workDir);
 
-  const open = (event: MouseEvent<HTMLSpanElement>) => {
+  const open = (event: MouseEvent<HTMLElement>) => {
     event.preventDefault();
     void openMentioned(path, event);
   };
@@ -376,8 +502,21 @@ function InlinePathCode({
         className="relative inline-block"
         onMouseEnter={hover.start}
         onMouseLeave={hover.stop}
+        onFocus={hover.reveal}
+        onBlur={(event) => {
+          // Keep the menu open while focus moves into it.
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            hover.stop();
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            hover.close();
+          }
+        }}
       >
-        <span
+        <button
+          type="button"
           className="cursor-pointer underline decoration-dotted underline-offset-2 hover:text-primary"
           title={t("pathMentions.clickHint", { path })}
           aria-haspopup="menu"
@@ -388,7 +527,7 @@ function InlinePathCode({
           }}
         >
           {children}
-        </span>
+        </button>
         <PathHoverMenu
           open={hover.open}
           onClose={hover.close}
@@ -399,14 +538,21 @@ function InlinePathCode({
   );
 }
 
+// Block code is always wrapped in a <pre> by mdast-util-to-hast; inline code
+// never is. Position lines cannot tell them apart (a single-line indented block
+// and a multi-line inline span both look ambiguous), so the pre override marks
+// its children structurally.
+const BlockCodeContext = createContext(false);
+
 const StreamdownCode = ({
   className,
   children,
-  node,
+  node: _node,
   ...props
 }: StreamdownCodeProps) => {
   const workDir = usePathWorkDir();
-  const isInline = node?.position?.start?.line === node?.position?.end?.line;
+  const inPre = useContext(BlockCodeContext);
+  const isInline = !inPre;
 
   if (isInline) {
     // A backticked path is the most common way an agent cites a file; offer
@@ -446,7 +592,9 @@ const StreamdownCode = ({
   );
 };
 
-const StreamdownPre = ({ children }: ComponentProps<"pre">) => children;
+const StreamdownPre = ({ children }: ComponentProps<"pre">) => (
+  <BlockCodeContext.Provider value={true}>{children}</BlockCodeContext.Provider>
+);
 
 export const streamdownComponents: StreamdownProps["components"] = {
   a: OpenPathAnchor,

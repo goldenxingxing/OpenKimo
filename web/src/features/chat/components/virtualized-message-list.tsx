@@ -122,15 +122,16 @@ const SCROLL_NAVIGATION_KEYS = new Set([
  * those must not swallow the reader's scroll of the conversation viewport.
  */
 const SCROLLABLE_OVERFLOW_Y = new Set(["auto", "scroll", "overlay"]);
-const OVERFLOW_Y_CACHE = new WeakMap<HTMLElement, string>();
+/**
+ * Hit zone (px) along the scroller's right edge used to recognise overlay
+ * scrollbars, whose layout width (offsetWidth - clientWidth) is 0.
+ */
+const OVERLAY_SCROLLBAR_HIT_PX = 10;
 
 function scrollableOverflowY(node: HTMLElement): boolean {
-  let overflowY = OVERFLOW_Y_CACHE.get(node);
-  if (overflowY === undefined) {
-    overflowY = getComputedStyle(node).overflowY;
-    OVERFLOW_Y_CACHE.set(node, overflowY);
-  }
-  return SCROLLABLE_OVERFLOW_Y.has(overflowY);
+  // Read the computed style every time: the same node toggles overflow-hidden /
+  // overflow-auto when a collapsible block expands, so a cache would go stale.
+  return SCROLLABLE_OVERFLOW_Y.has(getComputedStyle(node).overflowY);
 }
 
 /**
@@ -425,6 +426,10 @@ function VirtualizedMessageListComponent(
       catchUpRef.current = nextCatchUp(catchUpRef.current, {
         type: "list-rebuilt",
       });
+      // Re-arming catch-up means the reader is being brought back to the
+      // newest message; a stale "reader is away" flag would otherwise make
+      // followOutput refuse while the height handler force-scrolls.
+      readerAwayRef.current = false;
     }
   }, [filteredMessages]);
 
@@ -596,7 +601,9 @@ function VirtualizedMessageListComponent(
     // range without any message changing — that is the settle-phase anomaly,
     // so re-check the geometry whenever the list height changes.
     runListGeometryDiagnostic();
-    if (!catchUpRef.current) return;
+    // Same precedence as decideFollowOutput: a reader who left the bottom wins
+    // over catch-up, so a height change never yanks them back down.
+    if (!catchUpRef.current || readerAwayRef.current) return;
     const count = filteredMessagesRef.current.length;
     if (count === 0) return;
     const scroller = scrollerRef.current;
@@ -741,11 +748,14 @@ function VirtualizedMessageListComponent(
         if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (!SCROLL_NAVIGATION_KEYS.has(event.key)) return;
         if (isInteractiveKeyTarget(event.target)) return;
-        if (
+        // Shift+Space scrolls UP a page but keeps `key === " "`, so it belongs
+        // with the upward keys rather than the downward branch.
+        const isUpwardKey =
           event.key === "ArrowUp" ||
           event.key === "PageUp" ||
-          event.key === "Home"
-        ) {
+          event.key === "Home" ||
+          (event.key === " " && event.shiftKey);
+        if (isUpwardKey) {
           takeControl();
           markAway();
         } else {
@@ -763,9 +773,13 @@ function VirtualizedMessageListComponent(
         // padding or blank content area. Only the native scrollbar track is
         // reader intent; message content and empty space must keep following.
         if (event.target !== element) return;
+        const rect = element.getBoundingClientRect();
         const scrollbarWidth = element.offsetWidth - element.clientWidth;
-        const trackStart = element.getBoundingClientRect().right - scrollbarWidth;
-        if (scrollbarWidth <= 0 || event.clientX < trackStart) return;
+        // Overlay scrollbars (macOS default) reserve no layout width, so fall
+        // back to a narrow strip along the scroller's right edge.
+        const hitWidth =
+          scrollbarWidth > 0 ? scrollbarWidth : OVERLAY_SCROLLBAR_HIT_PX;
+        if (event.clientX < rect.right - hitWidth) return;
         takeControl();
         markAway();
       };

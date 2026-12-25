@@ -334,6 +334,18 @@ export const useFileMentions = ({
     setActiveIndex(flatOptions.length === 0 ? 0 : flatOptions.length - 1);
   }, [activeIndex, flatOptions.length]);
 
+  // Narrowing the query (or moving the trigger) resets the highlight to the
+  // best match instead of keeping a stale index. Placed after the clamp effect
+  // so 0 is the last queued update.
+  const rangeStart = range?.start;
+  const rangeQuery = range?.query;
+  useEffect(() => {
+    if (rangeStart === undefined && rangeQuery === undefined) {
+      return;
+    }
+    setActiveIndex(0);
+  }, [rangeStart, rangeQuery]);
+
   useEffect(() => {
     setWorkspaceFiles([]);
     setDirectoryFiles([]);
@@ -494,10 +506,7 @@ export const useFileMentions = ({
   );
 
   const closeMenu = useCallback(() => {
-    setRange((previous) => {
-      dismissedRangeRef.current = previous;
-      return null;
-    });
+    setRange(null);
     setActiveIndex(0);
   }, []);
 
@@ -513,7 +522,13 @@ export const useFileMentions = ({
 
       const mentionText = `@${target.insertValue}`;
       const before = text.slice(0, range.start);
-      const after = text.slice(range.end);
+      // Extend the replaced span to the end of the token so completing in the
+      // middle of `@partial` does not leave the old suffix behind.
+      let replaceEnd = range.end;
+      while (replaceEnd < text.length && !STOP_CHARS.test(text[replaceEnd])) {
+        replaceEnd += 1;
+      }
+      const after = text.slice(replaceEnd);
       const needsSpace =
         after.length === 0 || NON_WHITESPACE_START.test(after) ? " " : "";
       const nextValue = `${before}${mentionText}${needsSpace}${after}`;
@@ -547,6 +562,12 @@ export const useFileMentions = ({
         return;
       }
 
+      // While an IME is composing, keys belong to the IME (commit candidates,
+      // navigate candidates, cancel composition).
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+        return;
+      }
+
       if (event.key === "ArrowDown") {
         if (flatOptions.length === 0) {
           return;
@@ -573,6 +594,13 @@ export const useFileMentions = ({
         if (flatOptions.length === 0) {
           return;
         }
+        // Leave modified Enter (Shift/Cmd/Ctrl/Alt) to the textarea shortcuts.
+        if (
+          event.key === "Enter" &&
+          (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey)
+        ) {
+          return;
+        }
         event.preventDefault();
         selectOption();
         return;
@@ -580,6 +608,9 @@ export const useFileMentions = ({
 
       if (event.key === "Escape") {
         event.preventDefault();
+        // Escape is the action that dismisses this range: remember it so the
+        // matching keyup does not immediately re-open the menu.
+        dismissedRangeRef.current = range;
         closeMenu();
       }
     },

@@ -4,6 +4,7 @@ import { isErrorEvent } from "./wire-event-card";
 import {
   ChevronDown,
   ChevronRight,
+  ArrowRight,
   AlertCircle,
   RefreshCw,
   PanelLeftClose,
@@ -21,11 +22,14 @@ interface SubagentNode {
   eventIndex: number;
   taskToolCallId: string;
   agentType?: string;
+  hasError: boolean;
   innerEvents: { type: string; summary: string; eventIndex: number }[];
 }
 
 interface StepNode {
   eventIndex: number;
+  /** Last event index belonging to this step, for visible-range highlighting. */
+  endIndex: number;
   stepNumber: number;
   toolCalls: ToolCallNode[];
   subagents: SubagentNode[];
@@ -34,11 +38,29 @@ interface StepNode {
 
 interface TurnNode {
   eventIndex: number;
+  /** Last event index belonging to this turn, for visible-range highlighting. */
+  endIndex: number;
   turnNumber: number;
   userInput: string;
   steps: StepNode[];
   hasCompaction: boolean;
   hasError: boolean;
+}
+
+/** First non-empty text part of a multimodal `user_input` payload. */
+function firstUserInputText(parts: unknown[]): string {
+  for (const part of parts) {
+    const text =
+      typeof part === "string"
+        ? part
+        : part && typeof part === "object"
+          ? (part as Record<string, unknown>).text
+          : undefined;
+    if (typeof text === "string" && text.length > 0) {
+      return text;
+    }
+  }
+  return "";
 }
 
 function buildTree(events: WireEvent[]): TurnNode[] {
@@ -48,22 +70,27 @@ function buildTree(events: WireEvent[]): TurnNode[] {
   const subagentMap = new Map<string, SubagentNode>();
   let currentTurn: TurnNode | null = null;
   let currentStep: StepNode | null = null;
+  let lastEventIndex = -1;
 
   for (const event of events) {
     if (event.type === "TurnBegin") {
+      if (currentTurn) {
+        currentTurn.endIndex = lastEventIndex;
+      }
+      if (currentStep) {
+        currentStep.endIndex = lastEventIndex;
+      }
       const p = event.payload;
       let input = "";
       if (typeof p.user_input === "string") {
         input = p.user_input.slice(0, 60);
-      } else if (Array.isArray(p.user_input) && p.user_input.length > 0) {
-        const first = p.user_input[0];
-        input = String(
-          first && typeof first === "object" ? (first as Record<string, unknown>).text ?? "" : first ?? ""
-        ).slice(0, 60);
+      } else if (Array.isArray(p.user_input)) {
+        input = firstUserInputText(p.user_input).slice(0, 60);
       }
 
       currentTurn = {
         eventIndex: event.index,
+        endIndex: event.index,
         turnNumber: turns.length + 1,
         userInput: input,
         steps: [],
@@ -73,8 +100,12 @@ function buildTree(events: WireEvent[]): TurnNode[] {
       turns.push(currentTurn);
       currentStep = null;
     } else if (event.type === "StepBegin" && currentTurn) {
+      if (currentStep) {
+        currentStep.endIndex = lastEventIndex;
+      }
       currentStep = {
         eventIndex: event.index,
+        endIndex: event.index,
         stepNumber: currentTurn.steps.length + 1,
         toolCalls: [],
         subagents: [],
@@ -95,9 +126,15 @@ function buildTree(events: WireEvent[]): TurnNode[] {
     } else if (event.type === "ToolResult") {
       const tcId = event.payload.tool_call_id as string | undefined;
       const rv = event.payload.return_value as Record<string, unknown> | undefined;
-      if (tcId && rv?.is_error === true) {
-        const tc = toolCallIdMap.get(tcId);
-        if (tc) tc.hasError = true;
+      if (rv?.is_error === true) {
+        if (tcId) {
+          const tc = toolCallIdMap.get(tcId);
+          if (tc) tc.hasError = true;
+        }
+        // A failed tool must also mark its step and turn: steps are collapsed
+        // by default, so their badges are the only place the failure shows.
+        if (currentStep) currentStep.hasError = true;
+        if (currentTurn) currentTurn.hasError = true;
       }
     } else if (event.type === "SubagentEvent" && currentStep) {
       const taskId = event.payload.parent_tool_call_id as string ?? "";
@@ -118,19 +155,39 @@ function buildTree(events: WireEvent[]): TurnNode[] {
           eventIndex: event.index,
           taskToolCallId: taskId,
           agentType: event.payload.subagent_type as string | undefined,
+          hasError: false,
           innerEvents: [],
         };
         subagentMap.set(taskId, node);
         currentStep.subagents.push(node);
       }
       node.innerEvents.push({ type: innerType, summary, eventIndex: event.index });
+      // Inner failures (failed tool calls, interrupted steps, rejected
+      // approvals) arrive wrapped in SubagentEvent, so they never reach the
+      // top-level isErrorEvent branch. Surface them on the node and upwards.
+      const innerEvent: WireEvent = {
+        index: event.index,
+        timestamp: event.timestamp,
+        type: innerType,
+        payload: innerPayload,
+      };
+      if (isErrorEvent(innerEvent)) {
+        node.hasError = true;
+        currentStep.hasError = true;
+        if (currentTurn) currentTurn.hasError = true;
+      }
     } else if (event.type === "CompactionBegin" && currentTurn) {
       currentTurn.hasCompaction = true;
     } else if (isErrorEvent(event)) {
       if (currentStep) currentStep.hasError = true;
       if (currentTurn) currentTurn.hasError = true;
     }
+    lastEventIndex = event.index;
   }
+
+  // The last turn / step runs to the end of the event list.
+  if (currentTurn) currentTurn.endIndex = lastEventIndex;
+  if (currentStep) currentStep.endIndex = lastEventIndex;
 
   return turns;
 }
@@ -207,39 +264,53 @@ function TurnNodeItem({
   const [expanded, setExpanded] = useState(true);
 
   const isActive =
-    visibleRange &&
-    turn.eventIndex >= visibleRange[0] &&
-    turn.eventIndex <= visibleRange[1];
+    visibleRange !== undefined &&
+    turn.eventIndex <= visibleRange[1] &&
+    turn.endIndex >= visibleRange[0];
 
   return (
     <div className="text-[11px]">
-      <button
-        onClick={() => setExpanded((v) => !v)}
-        className={`flex items-center gap-1 w-full px-2 py-1 text-left hover:bg-muted/50 transition-colors ${
-          isActive ? "bg-muted/40 text-foreground" : "text-muted-foreground"
-        } ${turn.hasError ? "text-red-600 dark:text-red-400" : ""}`}
-      >
-        {expanded ? (
-          <ChevronDown size={10} className="shrink-0 opacity-60" />
-        ) : (
-          <ChevronRight size={10} className="shrink-0 opacity-60" />
-        )}
-        <span className="font-medium shrink-0">Turn {turn.turnNumber}</span>
-        {turn.hasError && <AlertCircle size={10} className="shrink-0 text-red-500" />}
-        {turn.hasCompaction && (
-          <RefreshCw size={9} className="shrink-0 text-orange-500" />
-        )}
-      </button>
+      <div className="flex items-stretch">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className={`flex items-center gap-1 flex-1 min-w-0 px-2 py-1 text-left hover:bg-muted/50 transition-colors ${
+            isActive ? "bg-muted/40 text-foreground" : "text-muted-foreground"
+          } ${turn.hasError ? "text-red-600 dark:text-red-400" : ""}`}
+        >
+          {expanded ? (
+            <ChevronDown size={10} className="shrink-0 opacity-60" />
+          ) : (
+            <ChevronRight size={10} className="shrink-0 opacity-60" />
+          )}
+          <span className="font-medium shrink-0">Turn {turn.turnNumber}</span>
+          {turn.hasError && <AlertCircle size={10} className="shrink-0 text-red-500" />}
+          {turn.hasCompaction && (
+            <RefreshCw size={9} className="shrink-0 text-orange-500" />
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => onScrollToIndex(turn.eventIndex)}
+          className="shrink-0 px-1.5 text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors"
+          title={`Jump to Turn ${turn.turnNumber}`}
+          aria-label={`Jump to Turn ${turn.turnNumber}`}
+        >
+          <ArrowRight size={10} />
+        </button>
+      </div>
       {expanded && (
         <>
           {turn.userInput && (
-            <div
-              className="pl-6 pr-2 py-0.5 text-[10px] text-muted-foreground truncate cursor-pointer hover:bg-muted/30"
+            <button
+              type="button"
+              className="block w-full pl-6 pr-2 py-0.5 text-left text-[10px] text-muted-foreground truncate cursor-pointer hover:bg-muted/30"
               onClick={() => onScrollToIndex(turn.eventIndex)}
               title={turn.userInput}
             >
               &quot;{turn.userInput}&quot;
-            </div>
+            </button>
           )}
           {turn.steps.map((step) => (
             <StepNodeItem
@@ -268,9 +339,9 @@ function StepNodeItem({
   const hasChildren = step.toolCalls.length > 0 || step.subagents.length > 0;
 
   const isActive =
-    visibleRange &&
-    step.eventIndex >= visibleRange[0] &&
-    step.eventIndex <= visibleRange[1];
+    visibleRange !== undefined &&
+    step.eventIndex <= visibleRange[1] &&
+    step.endIndex >= visibleRange[0];
 
   return (
     <div>
@@ -347,7 +418,11 @@ function SubagentNodeItem({
             onScrollToIndex(node.eventIndex);
           }
         }}
-        className="flex items-center gap-1 w-full pl-10 pr-2 py-0.5 text-left hover:bg-muted/50 transition-colors text-[10px] text-indigo-600 dark:text-indigo-400"
+        className={`flex items-center gap-1 w-full pl-10 pr-2 py-0.5 text-left hover:bg-muted/50 transition-colors text-[10px] ${
+          node.hasError
+            ? "text-red-600 dark:text-red-400"
+            : "text-indigo-600 dark:text-indigo-400"
+        }`}
       >
         {toolCalls.length > 0 ? (
           expanded ? <ChevronDown size={8} className="shrink-0 opacity-60" /> : <ChevronRight size={8} className="shrink-0 opacity-60" />
@@ -361,6 +436,7 @@ function SubagentNodeItem({
         <span className="opacity-60 shrink-0">
           {turns > 0 && `${turns}T `}{toolCalls.length > 0 && `${toolCalls.length}TC`}
         </span>
+        {node.hasError && <AlertCircle size={8} className="shrink-0 text-red-500" />}
       </button>
       {expanded && toolCalls.map((tc) => (
         <button
