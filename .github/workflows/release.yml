@@ -25,8 +25,41 @@ env:
   SANDBOX_IMAGE: ghcr.io/goldenxingxing/kimo-agent-sandbox
 
 jobs:
+  preflight:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+    steps:
+      - name: Validate tag and resolve commit
+        id: resolve
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+            echo "::error::Invalid Docker tag: $TAG"; exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "$TAG" ]; then
+            echo "::error::inputs.tag ($TAG) does not match the ref this run was dispatched on (${GITHUB_REF_NAME})"; exit 1
+          fi
+          # `refs/tags/<tag>` is the tag object for annotated tags; peel with
+          # `^{}` to get the commit SHA that checkouts must use.
+          out=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
+          tag_obj=$(printf '%s\n' "$out" | awk -v ref="refs/tags/${TAG}" '$2 == ref {print $1}')
+          peeled=$(printf '%s\n' "$out" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref {print $1}')
+          sha="${peeled:-$tag_obj}"
+          if [ -z "$sha" ]; then
+            echo "::error::Tag $TAG does not exist in this repository"; exit 1
+          fi
+          echo "Resolved $TAG -> $sha"
+          echo "commit_sha=$sha" >> "$GITHUB_OUTPUT"
+
   create-release:
     name: Create GitHub Release
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -44,6 +77,7 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ inputs.tag }}
+          draft: true
           body: |
             ## Docker Images
 
@@ -57,10 +91,13 @@ jobs:
             ## Quick Start
 
             ```bash
-            # 1. Download config files
-            curl -O https://raw.githubusercontent.com/goldenxingxing/OpenKimo/main/docker-compose.yml
-            curl -O https://raw.githubusercontent.com/goldenxingxing/OpenKimo/main/.env.example
+            # 1. Download config files for this exact release tag
+            curl -fLO https://raw.githubusercontent.com/goldenxingxing/OpenKimo/${{ inputs.tag }}/docker-compose.yml
+            curl -fLO https://raw.githubusercontent.com/goldenxingxing/OpenKimo/${{ inputs.tag }}/.env.example
             cp .env.example .env
+            # Pin the published images to this release instead of :latest
+            echo "KIMO_IMAGE_TAG=${{ inputs.tag }}" >> .env
+            echo "SANDBOX_IMAGE=${{ env.SANDBOX_IMAGE }}:${{ inputs.tag }}" >> .env
 
             # 2. Set your API key in .env
             # 3. Start (pulls images automatically)
@@ -70,7 +107,7 @@ jobs:
   release:
     timeout-minutes: 90
     name: Build & Push Images
-    needs: create-release
+    needs: [create-release, preflight]
     runs-on: ubuntu-latest
     permissions:
       contents: read    # the release is created by the create-release job
@@ -91,7 +128,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.preflight.outputs.commit_sha }}
 
       - name: Set up Docker Buildx
         # Pinned to the commit of tag v3: this job holds packages: write.
@@ -143,7 +180,7 @@ jobs:
   build-macos:
     timeout-minutes: 60
     name: Build macOS .app DMG
-    needs: create-release
+    needs: [create-release, preflight]
     runs-on: macos-latest   # ARM64 (M-series) runner
     permissions:
       contents: write       # upload release assets
@@ -152,13 +189,13 @@ jobs:
       # Optional Developer ID signing. Without these secrets the build falls back
       # to ad-hoc and says so — brand.toml's local identity is not on the runner.
       HAS_SIGNING_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
-      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' && secrets.APPLE_NOTARIZATION_KEY_ID != '' && secrets.APPLE_NOTARIZATION_ISSUER_ID != '' }}
 
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.preflight.outputs.commit_sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v6
@@ -258,7 +295,7 @@ jobs:
   build-macos-intel:
     timeout-minutes: 60
     name: Build macOS .app DMG (Intel x86_64)
-    needs: create-release
+    needs: [create-release, preflight]
     runs-on: macos-15-intel   # current Intel runner from GitHub Actions (macos-13 retired)
     permissions:
       contents: write       # upload release assets
@@ -266,13 +303,13 @@ jobs:
       TAG: ${{ inputs.tag }}
       # Same as the arm64 job: Developer ID when the secrets exist, ad-hoc otherwise.
       HAS_SIGNING_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
-      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' && secrets.APPLE_NOTARIZATION_KEY_ID != '' && secrets.APPLE_NOTARIZATION_ISSUER_ID != '' }}
 
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.preflight.outputs.commit_sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v6
@@ -369,7 +406,7 @@ jobs:
   build-windows:
     timeout-minutes: 60
     name: Build Windows x64 installer
-    needs: create-release
+    needs: [create-release, preflight]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -384,7 +421,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.preflight.outputs.commit_sha }}
           # No step in this job pushes over git; keep the write-capable token
           # out of the runner's git config so later third-party installers
           # cannot read it.
@@ -464,3 +501,31 @@ jobs:
           tag_name: ${{ inputs.tag }}
           files: dist-win/*.exe
           fail_on_unmatched_files: true
+
+  promote:
+    name: Promote GitHub Release
+    # The draft release is created up front, but it only becomes public once the
+    # image job and all three installer jobs succeeded; a failed build leaves a
+    # draft rather than a half-published release.
+    needs: [release, build-macos, build-macos-intel, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          names=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          printf '%s\n' "$names"
+          dmg_count=$(printf '%s\n' "$names" | grep -c '\.dmg$' || true)
+          if [ "$dmg_count" -lt 2 ]; then
+            echo "::error::Expected both arm64 and Intel DMG assets, found $dmg_count"; exit 1
+          fi
+          if ! printf '%s\n' "$names" | grep -qi '\.exe$'; then
+            echo "::error::Missing Windows installer asset"; exit 1
+          fi
+          gh release edit "$TAG" --draft=false
+          echo "Published release $TAG"
