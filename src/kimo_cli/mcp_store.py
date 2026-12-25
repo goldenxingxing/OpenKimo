@@ -202,6 +202,17 @@ def save_mcp_document(document: dict[str, Any]) -> None:
                 normalized = _merge_changes(document.base, normalized, current)
         validate_mcp_document(normalized)
         save_mcp_text(json.dumps(normalized, indent=2, ensure_ascii=False))
+        if isinstance(document, _MCPCDocument):
+            # The write succeeded: move the document and its rebase baseline to
+            # the persisted snapshot, so a second save of the same document
+            # replays only edits made after this one (rather than treating
+            # already-committed edits as not-yet-saved, or re-applying them over
+            # other writers' newer changes). Copy first because `normalized`
+            # may be `document` itself.
+            persisted = deepcopy(normalized)
+            document.clear()
+            document.update(persisted)
+            document.base = deepcopy(persisted)
 
 
 def save_mcp_text(content: str) -> None:

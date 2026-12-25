@@ -7,11 +7,12 @@ import threading
 from collections.abc import Iterator
 from hashlib import md5
 from pathlib import Path
+from typing import Any
 
 from kaos import get_current_kaos
 from kaos.local import local_kaos
 from kaos.path import KaosPath
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from kimo_cli.share import get_share_dir
 from kimo_cli.utils.io import atomic_json_write
@@ -104,6 +105,9 @@ class Metadata(BaseModel):
     last_work_dir: str | None = None
     """Most recently selected local work directory."""
 
+    _baseline: dict[str, Any] | None = PrivateAttr(default=None)
+    """Persisted state this object loaded from: a save replays only this caller's edits."""
+
     def get_work_dir_meta(self, path: KaosPath) -> WorkDirMeta | None:
         """Get the metadata for a work directory."""
         for wd in self.work_dirs:
@@ -121,15 +125,73 @@ class Metadata(BaseModel):
         return wd_meta
 
 
+def _snapshot(metadata: Metadata) -> dict[str, Any]:
+    return {
+        "work_dirs": {(wd.path, wd.kaos): wd.model_dump() for wd in metadata.work_dirs},
+        "last_work_dir": metadata.last_work_dir,
+    }
+
+
 def load_metadata() -> Metadata:
     metadata_file = get_metadata_file()
     logger.debug("Loading metadata from file: {file}", file=metadata_file)
     if not metadata_file.exists():
         logger.debug("No metadata file found, creating empty metadata")
-        return Metadata()
+        metadata = Metadata()
+        metadata._baseline = _snapshot(metadata)
+        return metadata
     with open(metadata_file, encoding="utf-8") as f:
         data = json.load(f)
-        return Metadata(**data)
+        metadata = Metadata(**data)
+        metadata._baseline = _snapshot(metadata)
+        return metadata
+
+
+def _replay_edits(metadata: Metadata, on_disk: Metadata) -> None:
+    """Apply only this caller's edits onto the freshly read on-disk metadata.
+
+    Two processes can load `kimo.json`, edit different fields of the same
+    `WorkDirMeta` (one marks `last_session_id`, another flips `last_work_dir`)
+    and save one after the other. Merging whole `WorkDirMeta` snapshots let the
+    later save put its stale copy of the shared entry back, rolling back the
+    other process's field. Each caller therefore records what it loaded and
+    only the fields it actually changed are replayed here.
+    """
+    disk_items = {(wd.path, wd.kaos): wd for wd in on_disk.work_dirs}
+    baseline = metadata._baseline
+    if baseline is None:
+        # Built by hand rather than via load_metadata: its entries are authoritative.
+        merged = dict(disk_items)
+        merged.update({(wd.path, wd.kaos): wd for wd in metadata.work_dirs})
+        metadata.work_dirs = list(merged.values())
+        return
+
+    base_items: dict[tuple[str, str], dict[str, Any]] = baseline["work_dirs"]
+    current = {(wd.path, wd.kaos): wd for wd in metadata.work_dirs}
+    for key, wd in current.items():
+        base = base_items.get(key)
+        if base is None:
+            # Added by this caller since it loaded.
+            disk_items[key] = wd
+            continue
+        delta = {name: value for name, value in wd.model_dump().items() if value != base.get(name)}
+        if not delta:
+            continue
+        disk_item = disk_items.get(key)
+        # Removed by someone else in the meantime: keep the edit rather than drop it.
+        disk_items[key] = wd if disk_item is None else disk_item.model_copy(update=delta)
+    for key in base_items:
+        if key not in current:
+            # Removed by this caller since it loaded.
+            disk_items.pop(key, None)
+
+    on_disk.work_dirs = list(disk_items.values())
+    if metadata.last_work_dir != baseline["last_work_dir"]:
+        on_disk.last_work_dir = metadata.last_work_dir
+    # Leave the caller's object mirroring what is now persisted, and rebase on it
+    # so a second save of the same object only replays edits made after this one.
+    metadata.work_dirs = list(disk_items.values())
+    metadata.last_work_dir = on_disk.last_work_dir
 
 
 def save_metadata(metadata: Metadata):
@@ -140,7 +202,6 @@ def save_metadata(metadata: Metadata):
             on_disk = load_metadata()
         except FileNotFoundError:
             on_disk = Metadata()
-        merged = {(item.path, item.kaos): item for item in on_disk.work_dirs}
-        merged.update({(item.path, item.kaos): item for item in metadata.work_dirs})
-        metadata.work_dirs = list(merged.values())
+        _replay_edits(metadata, on_disk)
         atomic_json_write(metadata.model_dump(), metadata_file)
+        metadata._baseline = _snapshot(metadata)

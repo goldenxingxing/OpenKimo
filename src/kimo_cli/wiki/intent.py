@@ -163,7 +163,10 @@ def detect_durable_intent(raw_text: str) -> DurableIntent | None:
             return DurableIntent(
                 family=family,
                 raw_hash=content_hash(raw_text.encode("utf-8")),
-                normalized_hash=content_hash(normalized.encode("utf-8")),
+                # The 4 KiB window is only for regex scanning; the hash must
+                # stand for the whole statement, or two long messages sharing a
+                # prefix would look like the same accepted intent.
+                normalized_hash=content_hash(normalize_intent_text(raw_text).encode("utf-8")),
             )
     return None
 

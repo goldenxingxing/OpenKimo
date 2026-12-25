@@ -80,7 +80,10 @@ def _unseen_interrupted_count(notifications_dir: Path) -> int:
             continue
         if not isinstance(event, dict) or not isinstance(delivery, dict):
             continue
-        if event.get("type") not in INTERRUPTED_NOTIFICATION_TYPES:
+        ev_type = event.get("type")
+        # event.json is untrusted on-disk JSON; an unhashable value (list/dict)
+        # would make the set membership test raise TypeError.
+        if not isinstance(ev_type, str) or ev_type not in INTERRUPTED_NOTIFICATION_TYPES:
             continue
         # The wire sink acks once the user has seen the notification in the UI.
         if _sink_status(delivery, "wire") != "acked":

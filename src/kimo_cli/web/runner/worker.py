@@ -82,6 +82,28 @@ def resolve_session_model_override(overrides: dict[str, Any]) -> str | None:
     return None
 
 
+def resolve_session_agent_file(overrides: dict[str, Any]) -> Path | None:
+    """Return the per-session agent spec file, or None for the default agent.
+
+    Custom agent specs live under workspace paths (e.g. ``.kimo/agents/x.yaml``)
+    and builtin specs can move across upgrades. A recorded path that no longer
+    exists must not brick the session the way a stale model override must not:
+    log it and fall back to the default agent.
+    """
+    agent_spec_path = overrides.get("agent_spec_path")
+    if not (isinstance(agent_spec_path, str) and agent_spec_path):
+        return None
+    path = Path(agent_spec_path)
+    if path.is_file():
+        return path
+    logger.warning(
+        "Agent spec file recorded in session_config.json no longer exists, "
+        "falling back to the default agent: {path}",
+        path=path,
+    )
+    return None
+
+
 async def run_worker(session_id: UUID) -> None:
     """Run the KimoCLI worker for a session."""
     # Find session by ID using the web store
@@ -122,15 +144,7 @@ async def run_worker(session_id: UUID) -> None:
     _cfg = read_session_overrides(session.dir)
     session_thinking: bool | None = _cfg.get("thinking")
     session_model = resolve_session_model_override(_cfg)
-    agent_file: Path | None = None
-    _agent_spec_path = _cfg.get("agent_spec_path")
-    if isinstance(_agent_spec_path, str) and _agent_spec_path:
-        _path = Path(_agent_spec_path)
-        if not _path.is_file():
-            raise FileNotFoundError(
-                f"Agent spec file recorded in session_config.json no longer exists: {_path}"
-            )
-        agent_file = _path
+    agent_file = resolve_session_agent_file(_cfg)
 
     # Create KimoCLI instance with MCP configuration
     try:

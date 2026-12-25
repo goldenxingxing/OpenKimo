@@ -67,6 +67,10 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     needs: validate
+    concurrency:
+      # All kosong releases publish into the same gh-pages root, so serialize across tags.
+      group: kosong-docs-gh-pages
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -104,6 +108,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#kosong-}"
+          LATEST_TAG="$(git ls-remote --tags --refs origin 'kosong-*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1)"
+          if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "kosong-${VERSION}" ]; then
+            echo "Skipping gh-pages publish: ${GITHUB_REF_NAME} is not the newest kosong release (${LATEST_TAG})."
+            exit 0
+          fi
           PAGES_REPO="https://x-access-token:${KOSONG_PAGES_TOKEN}@github.com/goldenxingxing/kosong.git"
           PAGES_DIR="${RUNNER_TEMP}/kosong-gh-pages"
 

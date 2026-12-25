@@ -17,6 +17,17 @@ class KaosPath:
         self._path: PurePath = kaos.pathclass()(*args)
 
     @classmethod
+    def _from_pure_path(cls, path: PurePath) -> KaosPath:
+        """Wrap a derived `PurePath` without consulting the current KAOS backend.
+
+        Derived paths must keep the flavor of the source path even if the
+        active backend (a ContextVar) changed in between.
+        """
+        ret = cls.__new__(cls)
+        ret._path = path
+        return ret
+
+    @classmethod
     def unsafe_from_local_path(cls, path: Path) -> KaosPath:
         """
         Create a `KaosPath` from a local `Path`.
@@ -75,7 +86,7 @@ class KaosPath:
     @property
     def parent(self) -> KaosPath:
         """Return the parent directory of the path."""
-        return KaosPath(str(self._path.parent))
+        return KaosPath._from_pure_path(self._path.parent)
 
     def is_absolute(self) -> bool:
         """Return True if the path is absolute."""
@@ -83,14 +94,12 @@ class KaosPath:
 
     def joinpath(self, *other: str) -> KaosPath:
         """Join this path with other path components."""
-        return KaosPath(str(self._path.joinpath(*other)))
+        return KaosPath._from_pure_path(self._path.joinpath(*other))
 
     def __truediv__(self, other: str | KaosPath) -> KaosPath:
         """Join this path with another path using the `/` operator."""
         p = other._path if isinstance(other, KaosPath) else other
-        ret = KaosPath()
-        ret._path = self._path.__truediv__(p)
-        return ret
+        return KaosPath._from_pure_path(self._path.__truediv__(p))
 
     def canonical(self) -> KaosPath:
         """
@@ -108,7 +117,7 @@ class KaosPath:
     def relative_to(self, other: KaosPath) -> KaosPath:
         """Return the relative path from `other` to this path."""
         relative_path = self._path.relative_to(other._path)
-        return KaosPath(str(relative_path))
+        return KaosPath._from_pure_path(relative_path)
 
     @classmethod
     def home(cls) -> KaosPath:

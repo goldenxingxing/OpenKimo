@@ -29,8 +29,19 @@ class DenwaRenji:
         self._pending_dmail = dmail
 
     def set_n_checkpoints(self, n_checkpoints: int):
-        """Set the number of checkpoints. Intended to be called by the soul."""
+        """Set the number of checkpoints. Intended to be called by the soul.
+
+        A pending D-Mail is meant to be consumed within the step that created
+        it, so one that survived an aborted step (cancellation or an error
+        before outcome resolution) must not leak into the next step's
+        SendDMail or BackToTheFuture.
+        """
         self._n_checkpoints = n_checkpoints
+        self._pending_dmail = None
+
+    def clear_pending_dmail(self):
+        """Discard any pending D-Mail. Intended to be called by the soul."""
+        self._pending_dmail = None
 
     def fetch_pending_dmail(self) -> DMail | None:
         """Fetch a pending D-Mail. Intended to be called by the soul."""

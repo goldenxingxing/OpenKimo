@@ -1,5 +1,7 @@
 import { Toaster as Sonner, toast } from "sonner";
 
+import { useTheme } from "@/hooks/use-theme";
+
 type ToasterProps = React.ComponentProps<typeof Sonner>;
 
 // Error toasts must not auto-dismiss: keep them visible until the user
@@ -18,8 +20,13 @@ if (!(toast.error as PatchedToastError).__kimoPatched) {
 }
 
 const Toaster = ({ ...props }: ToasterProps) => {
+  // Sonner defaults to its light palette; without this the toasts stay light
+  // while the rest of the app is dark.
+  const { theme } = useTheme();
+
   return (
     <Sonner
+      theme={theme}
       className="toaster group"
       toastOptions={{
         classNames: {

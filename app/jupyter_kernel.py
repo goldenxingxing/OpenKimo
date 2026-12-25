@@ -147,7 +147,10 @@ plt.rcParams['axes.unicode_minus'] = False
             # 没跑完的 init cell。
             init_result = self.execute(init_code, timeout=_INIT_TIMEOUT_SECONDS)
             if not init_result.success:
-                print(f"Kernel initialization did not complete: {init_result.error}")
+                # Fail the start instead of publishing a half-initialized kernel:
+                # the outer handler shuts the kernel down and re-raises so
+                # JupyterKernel() and reset_kernel() report the failure.
+                raise RuntimeError(f"Kernel initialization did not complete: {init_result.error}")
         except Exception as e:
             print(f"Kernel initialization error: {str(e)}")
             self.shutdown()
@@ -262,10 +265,7 @@ plt.rcParams['axes.unicode_minus'] = False
                     return ExecutionResult(
                         success=False,
                         output="",
-                        error=(
-                            f"Executing code timed out, timeout: {timeout} "
-                            f"seconds{recovery}"
-                        ),
+                        error=(f"Executing code timed out, timeout: {timeout} seconds{recovery}"),
                         images=[],
                     )
 
@@ -311,18 +311,14 @@ plt.rcParams['axes.unicode_minus'] = False
                                 output.append(text)
                             if "image/png" in msg["content"]["data"]:
                                 images.append(msg["content"]["data"]["image/png"])
-                    elif msg_type == "display_data":
-                        if isinstance(msg["content"]["data"], dict):
-                            if "image/png" in msg["content"]["data"]:
-                                images.append(msg["content"]["data"]["image/png"])
-                            elif "text/plain" in msg["content"]["data"]:
-                                text = msg["content"]["data"]["text/plain"]
-                                output.append(text)
+                    elif msg_type == "display_data" and isinstance(msg["content"]["data"], dict):
+                        if "image/png" in msg["content"]["data"]:
+                            images.append(msg["content"]["data"]["image/png"])
+                        elif "text/plain" in msg["content"]["data"]:
+                            text = msg["content"]["data"]["text/plain"]
+                            output.append(text)
 
-                    if (
-                        msg_type == "status"
-                        and msg["content"]["execution_state"] == "idle"
-                    ):
+                    if msg_type == "status" and msg["content"]["execution_state"] == "idle":
                         break
                 except (KeyError, TypeError):
                     # A message shaped unlike anything handled above is not a
@@ -505,9 +501,7 @@ plt.rcParams['axes.unicode_minus'] = False
                                 "type": str(type(getattr(value, "process", None))),
                             }
                             if hasattr(value, "process") and value.process:
-                                debug_info["attributes"]["provisioner"]["process"][
-                                    "pid"
-                                ] = {
+                                debug_info["attributes"]["provisioner"]["process"]["pid"] = {
                                     "exists": hasattr(value.process, "pid"),
                                     "value": getattr(value.process, "pid", None),
                                 }
@@ -567,18 +561,14 @@ plt.rcParams['axes.unicode_minus'] = False
                 import os
 
                 connection_file = os.path.basename(self.km.connection_file)
-                kernel_name = connection_file.replace("kernel-", "").replace(
-                    ".json", ""
-                )
+                kernel_name = connection_file.replace("kernel-", "").replace(".json", "")
 
                 for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                     try:
                         if proc.info["name"] and "python" in proc.info["name"].lower():
                             cmdline = proc.info["cmdline"] or []
                             for arg in cmdline:
-                                if kernel_name in str(arg) or connection_file in str(
-                                    arg
-                                ):
+                                if kernel_name in str(arg) or connection_file in str(arg):
                                     return proc.info["pid"]
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         continue

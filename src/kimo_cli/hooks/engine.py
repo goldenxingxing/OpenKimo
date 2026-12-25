@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import uuid
@@ -24,6 +25,26 @@ type OnWireHookRequest = Callable[[WireHookHandle], Awaitable[None]]
 the request over the wire and resolve the handle when the client responds."""
 
 
+WIRE_HOOK_TIMEOUT_DEFAULT = 30
+WIRE_HOOK_TIMEOUT_MIN = 1
+WIRE_HOOK_TIMEOUT_MAX = 600
+
+
+def normalize_wire_hook_timeout(timeout: Any) -> int:
+    """Clamp a client-supplied timeout into the same [1, 600] band as local hooks.
+
+    A non-positive value (e.g. a client passing 0 expecting "default") would
+    make asyncio.wait_for expire at once and fail every matching hook open,
+    and a huge value would let an unresponsive client stall tool calls for
+    hours, far beyond the ceiling applied to local hooks.
+    """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return WIRE_HOOK_TIMEOUT_DEFAULT
+    if not math.isfinite(timeout) or timeout <= 0:
+        return WIRE_HOOK_TIMEOUT_DEFAULT
+    return int(min(max(timeout, WIRE_HOOK_TIMEOUT_MIN), WIRE_HOOK_TIMEOUT_MAX))
+
+
 @dataclass
 class WireHookSubscription:
     """A client-side hook subscription registered via wire initialize."""
@@ -31,7 +52,10 @@ class WireHookSubscription:
     id: str
     event: str
     matcher: str = ""
-    timeout: int = 30
+    timeout: int = WIRE_HOOK_TIMEOUT_DEFAULT
+
+    def __post_init__(self) -> None:
+        self.timeout = normalize_wire_hook_timeout(self.timeout)
 
 
 @dataclass
@@ -425,11 +449,12 @@ class HookEngine:
         target: str,
         input_data: dict[str, Any],
         *,
-        timeout: int = 30,
+        timeout: int = WIRE_HOOK_TIMEOUT_DEFAULT,
     ) -> HookResult:
         """Send a hook request to the wire client and wait for response."""
         if not self._on_wire_hook:
             return HookResult(action="allow")
+        timeout = normalize_wire_hook_timeout(timeout)
 
         handle = WireHookHandle(
             subscription_id=subscription_id,

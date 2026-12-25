@@ -18,7 +18,14 @@ STRICT_VERSION = os.environ.get("KIMO_WEB_STRICT_VERSION", "").lower() in {"1", 
 REQUIRED_WEB_TYPE_FILES = (
     NODE_MODULES / "vite" / "client.d.ts",
     NODE_MODULES / "@types" / "node" / "index.d.ts",
+    # `npm run build` starts with `tsc -b`, so a partial install without
+    # TypeScript must not be treated as complete either.
+    NODE_MODULES / "typescript" / "lib" / "typescript.d.ts",
 )
+
+PACKAGE_JSON = WEB_DIR / "package.json"
+PACKAGE_LOCK = WEB_DIR / "package-lock.json"
+INSTALL_MARKER = NODE_MODULES / ".package-lock.json"
 
 
 def read_pyproject_version() -> str:
@@ -74,6 +81,17 @@ def has_required_web_type_files() -> bool:
     return all(path.is_file() for path in REQUIRED_WEB_TYPE_FILES)
 
 
+def node_modules_is_stale() -> bool:
+    """True when node_modules does not match the current package manifests."""
+    if not INSTALL_MARKER.is_file():
+        return True
+    newest_input = max(
+        (p.stat().st_mtime for p in (PACKAGE_JSON, PACKAGE_LOCK) if p.is_file()),
+        default=0.0,
+    )
+    return newest_input > INSTALL_MARKER.stat().st_mtime
+
+
 def main() -> int:
     npm = resolve_npm()
     if npm is None:
@@ -89,7 +107,11 @@ def main() -> int:
         )
         return 1
 
-    needs_install = (not NODE_MODULES.exists()) or (not has_required_web_type_files())
+    needs_install = (
+        (not NODE_MODULES.exists())
+        or (not has_required_web_type_files())
+        or node_modules_is_stale()
+    )
     if needs_install:
         if NODE_MODULES.exists():
             print("web dependencies are incomplete; reinstalling with devDependencies...")

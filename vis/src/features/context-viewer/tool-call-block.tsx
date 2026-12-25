@@ -1,8 +1,16 @@
 import { useState } from "react";
-import type { ContextMessage } from "@/lib/api";
+import type { ContentPart, ContextMessage } from "@/lib/api";
 import { normalizeContent } from "@/lib/api";
 import { useNavigateToWire } from "./context-viewer";
-import { ChevronDown, ChevronRight, Terminal, ArrowRight } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Terminal,
+  ArrowRight,
+  Image as ImageIcon,
+  Music,
+  Video,
+} from "lucide-react";
 
 interface ToolMessageProps {
   message: ContextMessage;
@@ -77,10 +85,8 @@ export function ToolMessage({ message }: ToolMessageProps) {
 
       {expanded && (
         <div className="mt-2 rounded border bg-card p-2">
-          {textContent ? (
-            <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-card-foreground max-h-96">
-              {textContent}
-            </pre>
+          {parts.length > 0 ? (
+            parts.map((part, i) => <ToolPart key={i} part={part} />)
           ) : (
             <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-muted-foreground max-h-96">
               {message.content === null || message.content === undefined ? "No content" : JSON.stringify(message.content, null, 2)}
@@ -89,5 +95,64 @@ export function ToolMessage({ message }: ToolMessageProps) {
         </div>
       )}
     </div>
+  );
+}
+
+/** Render one content part as what it is; media used to be dropped entirely. */
+export function ToolPart({ part }: { part: ContentPart }) {
+  if (part.type === "text") {
+    return (
+      <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-card-foreground max-h-96">
+        {part.text ?? ""}
+      </pre>
+    );
+  }
+  if (part.type === "think" || part.type === "thinking") {
+    return (
+      <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-muted-foreground max-h-96">
+        {part.think ?? part.thinking ?? ""}
+      </pre>
+    );
+  }
+  if (part.type === "image_url" && part.image_url?.url) {
+    return (
+      <div className="my-2">
+        <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">
+          <ImageIcon size={10} />
+          <span>Image</span>
+          {part.image_url.id && <span className="font-mono">({part.image_url.id})</span>}
+        </div>
+        <img src={part.image_url.url} alt="tool result" className="max-w-sm rounded-md border" />
+      </div>
+    );
+  }
+  if (part.type === "audio_url" && part.audio_url?.url) {
+    return (
+      <div className="my-2">
+        <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">
+          <Music size={10} />
+          <span>Audio</span>
+          {part.audio_url.id && <span className="font-mono">({part.audio_url.id})</span>}
+        </div>
+        <audio controls src={part.audio_url.url} className="max-w-sm" />
+      </div>
+    );
+  }
+  if (part.type === "video_url" && part.video_url?.url) {
+    return (
+      <div className="my-2">
+        <div className="flex items-center gap-1 text-[10px] text-muted-foreground mb-1">
+          <Video size={10} />
+          <span>Video</span>
+          {part.video_url.id && <span className="font-mono">({part.video_url.id})</span>}
+        </div>
+        <video controls src={part.video_url.url} className="max-w-sm rounded-md border" />
+      </div>
+    );
+  }
+  return (
+    <pre className="overflow-auto whitespace-pre-wrap text-[11px] font-mono text-muted-foreground max-h-96">
+      {JSON.stringify(part, null, 2)}
+    </pre>
   );
 }

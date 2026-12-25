@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import {
   type ComponentProps,
   createContext,
+  useCallback,
   useContext,
   useState,
   type ReactNode,
@@ -28,6 +29,115 @@ const ICON_CENTER = 12;
 const ICON_STROKE_WIDTH = 2;
 
 type ModelId = string;
+
+/** A rate probe this large shows whether a model prices a bucket at all. */
+const PRICE_PROBE_TOKENS = 1_000_000;
+
+type UsageBucket = "input" | "output" | "cacheReads";
+
+type UsageNumbers = {
+  /** All input tokens, cached reads included. */
+  input: number;
+  output: number;
+  cacheReads: number;
+  reasoning: number;
+};
+
+/** One usage view for both sources, so a caller passing only `tokenUsage` still sees the rows. */
+function usageNumbers(
+  usage: LanguageModelUsage | undefined,
+  tokenUsage: TokenUsage | null | undefined,
+): UsageNumbers | undefined {
+  if (usage) {
+    return {
+      input: usage.inputTokens ?? 0,
+      output: usage.outputTokens ?? 0,
+      cacheReads: usage.cachedInputTokens ?? 0,
+      reasoning: usage.reasoningTokens ?? 0,
+    };
+  }
+  if (tokenUsage) {
+    return {
+      input:
+        tokenUsage.input_other +
+        tokenUsage.input_cache_read +
+        tokenUsage.input_cache_creation,
+      output: tokenUsage.output,
+      cacheReads: tokenUsage.input_cache_read,
+      reasoning: 0,
+    };
+  }
+  return undefined;
+}
+
+/** Input tokens billed at the plain input rate: cached reads are billed on their own row. */
+function billableInput(numbers: UsageNumbers): number {
+  return Math.max(0, numbers.input - numbers.cacheReads);
+}
+
+/** Tokenlens reports 0 both for a free bucket and for a model it has no price for. */
+function isPriced(modelId: ModelId | undefined, bucket: UsageBucket): boolean {
+  if (!modelId) return false;
+  const usage =
+    bucket === "input"
+      ? { input: PRICE_PROBE_TOKENS, output: 0 }
+      : bucket === "output"
+        ? { input: 0, output: PRICE_PROBE_TOKENS }
+        : { input: 0, output: 0, cacheReads: PRICE_PROBE_TOKENS };
+  const costs = getUsage({ modelId, usage }).costUSD;
+  if (!costs) return false;
+  if (bucket === "input") return (costs.inputUSD ?? 0) > 0;
+  if (bucket === "output") return (costs.outputUSD ?? 0) > 0;
+  return (costs.cacheReadUSD ?? 0) > 0;
+}
+
+/** USD for one bucket, or undefined when the model has no separate price for it. */
+function bucketCost(
+  modelId: ModelId | undefined,
+  numbers: UsageNumbers | undefined,
+  bucket: UsageBucket,
+): number | undefined {
+  if (!modelId || !numbers || !isPriced(modelId, bucket)) return undefined;
+  const tokens =
+    bucket === "input"
+      ? billableInput(numbers)
+      : bucket === "output"
+        ? numbers.output
+        : numbers.cacheReads;
+  if (tokens <= 0) return undefined;
+  const costs = getUsage({
+    modelId,
+    usage: {
+      input: bucket === "input" ? tokens : 0,
+      output: bucket === "output" ? tokens : 0,
+      cacheReads: bucket === "cacheReads" ? tokens : 0,
+    },
+  }).costUSD;
+  if (!costs) return undefined;
+  const value =
+    bucket === "input"
+      ? costs.inputUSD
+      : bucket === "output"
+        ? costs.outputUSD
+        : costs.cacheReadUSD;
+  return typeof value === "number" ? value : undefined;
+}
+
+/** Sub-cent costs need more decimals, or a real charge reads as `$0.00`. */
+function formatUsd(value: number | undefined): string | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  const digits = value !== 0 && Math.abs(value) < 0.01 ? 6 : 2;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: digits,
+  }).format(value);
+}
+
+function clampPercent(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+}
 
 type ContextSchema = {
   usedTokens: number;
@@ -62,11 +172,23 @@ export const Context = ({
   usage,
   modelId,
   tokenUsage,
-  open: _openProp,
-  onOpenChange: _onOpenChange,
+  open: openProp,
+  defaultOpen = false,
+  onOpenChange,
   ...props
 }: ContextProps) => {
-  const [open, setOpen] = useState(false);
+  // Controlled, uncontrolled and externally observed open state all go through
+  // one value; dropping `open`/`onOpenChange`/`defaultOpen` broke every caller
+  // that controlled the hover card.
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const open = openProp ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (openProp === undefined) setUncontrolledOpen(next);
+      onOpenChange?.(next);
+    },
+    [openProp, onOpenChange],
+  );
 
   return (
     <ContextContext.Provider
@@ -99,10 +221,7 @@ export const ContextProgressIcon = ({
   size?: number;
 }) => {
   const { t } = useTranslation("tokens");
-  // Normalize to [0, 1] range and handle NaN/Infinity
-  const normalizedPercent = Number.isFinite(usedPercent)
-    ? Math.max(0, Math.min(1, usedPercent))
-    : 0;
+  const normalizedPercent = clampPercent(usedPercent);
 
   const circumference = 2 * Math.PI * ICON_RADIUS;
   const dashOffset = circumference * (1 - normalizedPercent);
@@ -160,7 +279,7 @@ export const ContextTrigger = ({
   onClick,
 }: ContextTriggerProps) => {
   const { usedTokens, maxTokens, open, setOpen } = useContextValue();
-  const usedPercent = maxTokens > 0 ? usedTokens / maxTokens : 0;
+  const usedPercent = clampPercent(maxTokens > 0 ? usedTokens / maxTokens : 0);
   const renderedPercent = new Intl.NumberFormat("en-US", {
     style: "percent",
     maximumFractionDigits: 1,
@@ -168,7 +287,10 @@ export const ContextTrigger = ({
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     onClick?.(event);
-    setOpen(!open);
+    if (event.defaultPrevented) return;
+    // A hover-open card is already visible: clicking pins it open instead of
+    // closing the card the reader is trying to read.
+    setOpen(true);
   };
 
   if (children) {
@@ -220,7 +342,7 @@ export const ContextContentHeader = ({
   ...props
 }: ContextContentHeaderProps) => {
   const { usedTokens, maxTokens } = useContextValue();
-  const usedPercent = maxTokens > 0 ? usedTokens / maxTokens : 0;
+  const usedPercent = clampPercent(maxTokens > 0 ? usedTokens / maxTokens : 0);
   const displayPct = new Intl.NumberFormat("en-US", {
     style: "percent",
     maximumFractionDigits: 1,
@@ -271,20 +393,18 @@ export const ContextContentFooter = ({
   ...props
 }: ContextContentFooterProps) => {
   const { t } = useTranslation("tokens");
-  const { modelId, usage } = useContextValue();
-  const costUSD = modelId
-    ? getUsage({
-        modelId,
-        usage: {
-          input: usage?.inputTokens ?? 0,
-          output: usage?.outputTokens ?? 0,
-        },
-      }).costUSD?.totalUSD
-    : undefined;
-  const totalCost = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(costUSD ?? 0);
+  const { modelId, usage, tokenUsage } = useContextValue();
+  const numbers = usageNumbers(usage, tokenUsage);
+  // Sum the disjoint buckets the rows show (non-cached input, cache reads,
+  // output) so the total matches them and cached tokens are billed once.
+  const buckets = [
+    bucketCost(modelId, numbers, "input"),
+    bucketCost(modelId, numbers, "output"),
+    bucketCost(modelId, numbers, "cacheReads"),
+  ].filter((value): value is number => value !== undefined);
+  const totalCost = formatUsd(
+    buckets.length > 0 ? buckets.reduce((sum, value) => sum + value, 0) : undefined,
+  );
 
   return (
     <div
@@ -297,7 +417,7 @@ export const ContextContentFooter = ({
       {children ?? (
         <>
           <span className="text-muted-foreground">{t("context.totalCost")}</span>
-          <span>{totalCost}</span>
+          <span>{totalCost ?? "—"}</span>
         </>
       )}
     </div>
@@ -312,27 +432,21 @@ export const ContextInputUsage = ({
   ...props
 }: ContextInputUsageProps) => {
   const { t } = useTranslation("tokens");
-  const { usage, modelId } = useContextValue();
-  const inputTokens = usage?.inputTokens ?? 0;
+  const { usage, modelId, tokenUsage } = useContextValue();
+  const numbers = usageNumbers(usage, tokenUsage);
+  const inputTokens = numbers ? billableInput(numbers) : 0;
 
   if (children) {
-    return children;
+    return (
+      <div className={cn("flex items-center justify-between text-xs", className)} {...props}>
+        {children}
+      </div>
+    );
   }
 
   if (!inputTokens) {
     return null;
   }
-
-  const inputCost = modelId
-    ? getUsage({
-        modelId,
-        usage: { input: inputTokens, output: 0 },
-      }).costUSD?.totalUSD
-    : undefined;
-  const inputCostText = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(inputCost ?? 0);
 
   return (
     <div
@@ -340,7 +454,7 @@ export const ContextInputUsage = ({
       {...props}
     >
       <span className="text-muted-foreground">{t("context.input")}</span>
-      <TokensWithCost costText={inputCostText} tokens={inputTokens} />
+      <TokensWithCost costUSD={bucketCost(modelId, numbers, "input")} tokens={inputTokens} />
     </div>
   );
 };
@@ -353,27 +467,21 @@ export const ContextOutputUsage = ({
   ...props
 }: ContextOutputUsageProps) => {
   const { t } = useTranslation("tokens");
-  const { usage, modelId } = useContextValue();
-  const outputTokens = usage?.outputTokens ?? 0;
+  const { usage, modelId, tokenUsage } = useContextValue();
+  const numbers = usageNumbers(usage, tokenUsage);
+  const outputTokens = numbers?.output ?? 0;
 
   if (children) {
-    return children;
+    return (
+      <div className={cn("flex items-center justify-between text-xs", className)} {...props}>
+        {children}
+      </div>
+    );
   }
 
   if (!outputTokens) {
     return null;
   }
-
-  const outputCost = modelId
-    ? getUsage({
-        modelId,
-        usage: { input: 0, output: outputTokens },
-      }).costUSD?.totalUSD
-    : undefined;
-  const outputCostText = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(outputCost ?? 0);
 
   return (
     <div
@@ -381,7 +489,7 @@ export const ContextOutputUsage = ({
       {...props}
     >
       <span className="text-muted-foreground">{t("context.output")}</span>
-      <TokensWithCost costText={outputCostText} tokens={outputTokens} />
+      <TokensWithCost costUSD={bucketCost(modelId, numbers, "output")} tokens={outputTokens} />
     </div>
   );
 };
@@ -394,27 +502,23 @@ export const ContextReasoningUsage = ({
   ...props
 }: ContextReasoningUsageProps) => {
   const { t } = useTranslation("tokens");
-  const { usage, modelId } = useContextValue();
-  const reasoningTokens = usage?.reasoningTokens ?? 0;
+  const { usage, tokenUsage } = useContextValue();
+  const reasoningTokens = usageNumbers(usage, tokenUsage)?.reasoning ?? 0;
 
   if (children) {
-    return children;
+    return (
+      <div className={cn("flex items-center justify-between text-xs", className)} {...props}>
+        {children}
+      </div>
+    );
   }
 
   if (!reasoningTokens) {
     return null;
   }
 
-  const reasoningCost = modelId
-    ? getUsage({
-        modelId,
-        usage: { reasoningTokens },
-      }).costUSD?.totalUSD
-    : undefined;
-  const reasoningCostText = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(reasoningCost ?? 0);
+  // Tokenlens has no separate reasoning price: reasoning is billed inside the
+  // output rate, so pricing it here again would charge it twice.
 
   return (
     <div
@@ -422,7 +526,7 @@ export const ContextReasoningUsage = ({
       {...props}
     >
       <span className="text-muted-foreground">{t("context.reasoning")}</span>
-      <TokensWithCost costText={reasoningCostText} tokens={reasoningTokens} />
+      <TokensWithCost tokens={reasoningTokens} />
     </div>
   );
 };
@@ -435,27 +539,21 @@ export const ContextCacheUsage = ({
   ...props
 }: ContextCacheUsageProps) => {
   const { t } = useTranslation("tokens");
-  const { usage, modelId } = useContextValue();
-  const cacheTokens = usage?.cachedInputTokens ?? 0;
+  const { usage, modelId, tokenUsage } = useContextValue();
+  const numbers = usageNumbers(usage, tokenUsage);
+  const cacheTokens = numbers?.cacheReads ?? 0;
 
   if (children) {
-    return children;
+    return (
+      <div className={cn("flex items-center justify-between text-xs", className)} {...props}>
+        {children}
+      </div>
+    );
   }
 
   if (!cacheTokens) {
     return null;
   }
-
-  const cacheCost = modelId
-    ? getUsage({
-        modelId,
-        usage: { cacheReads: cacheTokens, input: 0, output: 0 },
-      }).costUSD?.totalUSD
-    : undefined;
-  const cacheCostText = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(cacheCost ?? 0);
 
   return (
     <div
@@ -463,7 +561,7 @@ export const ContextCacheUsage = ({
       {...props}
     >
       <span className="text-muted-foreground">{t("context.cache")}</span>
-      <TokensWithCost costText={cacheCostText} tokens={cacheTokens} />
+      <TokensWithCost costUSD={bucketCost(modelId, numbers, "cacheReads")} tokens={cacheTokens} />
     </div>
   );
 };
@@ -479,7 +577,11 @@ export const ContextRawUsage = ({
   const { tokenUsage } = useContextValue();
 
   if (children) {
-    return children;
+    return (
+      <div className={cn("flex items-center justify-between text-xs", className)} {...props}>
+        {children}
+      </div>
+    );
   }
 
   if (!tokenUsage) {
@@ -504,22 +606,25 @@ export const ContextRawUsage = ({
 
 const TokensWithCost = ({
   tokens,
-  costText,
+  costUSD,
 }: {
   tokens?: number;
-  costText?: string;
-}) => (
-  <span>
-    {tokens === undefined
-      ? "—"
-      : new Intl.NumberFormat("en-US", {
-          notation: "compact",
-        }).format(tokens)}
-    {costText ? (
-      <span className="ml-2 text-muted-foreground">• {costText}</span>
-    ) : null}
-  </span>
-);
+  costUSD?: number;
+}) => {
+  const costText = formatUsd(costUSD);
+  return (
+    <span>
+      {tokens === undefined
+        ? "—"
+        : new Intl.NumberFormat("en-US", {
+            notation: "compact",
+          }).format(tokens)}
+      {costText ? (
+        <span className="ml-2 text-muted-foreground">• {costText}</span>
+      ) : null}
+    </span>
+  );
+};
 
 const RawUsageRow = ({ label, value }: { label: string; value: number }) => (
   <div className="flex items-center justify-between text-xs">

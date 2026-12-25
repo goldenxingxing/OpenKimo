@@ -146,10 +146,21 @@ def _apply_setup_result(result: _SetupResult, config_file: Path | None = None) -
     config = load_config(config_file)
     provider_key = managed_provider_key(result.platform.id)
     model_key = managed_model_key(result.platform.id, result.selected_model.id)
+    existing_provider = config.providers.get(provider_key)
     config.providers[provider_key] = LLMProvider(
         type="openai_legacy",
         base_url=result.platform.base_url,
         api_key=result.api_key,
+        # Re-running setup only rotates credentials / base URL; carry over the
+        # user's unrelated provider options instead of discarding them.
+        env=existing_provider.env if existing_provider is not None else None,
+        custom_headers=(
+            existing_provider.custom_headers if existing_provider is not None else None
+        ),
+        reasoning_key=existing_provider.reasoning_key if existing_provider is not None else None,
+        replay_reasoning=(
+            existing_provider.replay_reasoning if existing_provider is not None else None
+        ),
     )
     for key, model in list(config.models.items()):
         if model.provider == provider_key:

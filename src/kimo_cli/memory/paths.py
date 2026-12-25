@@ -32,13 +32,14 @@ def resolve_owner_id(owner_id: str | None) -> str:
 def _share_root() -> Path:
     """Return the host-mounted shared volume root.
 
-    Falls back to ``~/.kimo/share`` outside the sandbox so the same code paths
-    work in local-mode CLI usage.
+    Falls back to ``~/.kimo`` when ``KIMO_SHARE_DIR`` is unset, matching
+    ``kimo_cli.share.get_share_dir()`` so unset and default-valued env behave
+    identically (and memory sits beside the sessions it belongs to).
     """
     env = os.environ.get("KIMO_SHARE_DIR")
     if env:
         return Path(env)
-    return Path.home() / ".kimo" / "share"
+    return Path.home() / ".kimo"
 
 
 def get_user_memory_dir(owner_id: str | None) -> Path:

@@ -190,6 +190,3 @@ async def visualize(output_format: OutputFormat, final_only: bool, wire: Wire) -
             break
 
         handler.feed(msg)
-
-        if isinstance(msg, StepInterrupted):
-            break

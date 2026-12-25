@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import {
@@ -93,7 +93,10 @@ export function AdminMcpPanel() {
   const [data, setData] = useState<McpServerList | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // In-flight operations per server: a set, so finishing one server's probe
+  // cannot unlock another server that is still running (or the same server's
+  // second, concurrent probe).
+  const [pending, setPending] = useState<Record<string, number>>({});
 
   const [editing, setEditing] = useState<McpFormState | null>(null);
   const [editingOriginal, setEditingOriginal] = useState<string | null>(null);
@@ -103,6 +106,14 @@ export function AdminMcpPanel() {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [probes, setProbes] = useState<Record<string, McpProbeResult>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // Probes belong to the config they were run against. `probeEpochRef` is
+  // bumped whenever the config changes (refresh, save, raw save, delete) so a
+  // probe still in flight is dropped instead of painting the old config's
+  // result onto the new one; `probeSeqRef` drops a superseded probe of the
+  // same server.
+  const probeEpochRef = useRef(0);
+  const probeSeqRef = useRef<Record<string, number>>({});
+  const rawSaveSeqRef = useRef(0);
 
   const [rawOpen, setRawOpen] = useState(false);
   const [rawContent, setRawContent] = useState("");
@@ -114,17 +125,38 @@ export function AdminMcpPanel() {
     [data],
   );
 
+  const markPending = useCallback((name: string, delta: 1 | -1) => {
+    setPending((current) => {
+      const next = { ...current };
+      const count = (next[name] ?? 0) + delta;
+      if (count > 0) {
+        next[name] = count;
+      } else {
+        delete next[name];
+      }
+      return next;
+    });
+  }, []);
+
+  const clearProbes = useCallback(() => {
+    probeEpochRef.current += 1;
+    probeSeqRef.current = {};
+    setProbes({});
+    setExpanded({});
+  }, []);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       setData(await listMcpServers());
+      clearProbes();
     } catch (err) {
       setError(err instanceof Error ? err.message : t("mcp.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, [t, clearProbes]);
 
   useEffect(() => {
     refresh();
@@ -169,6 +201,7 @@ export function AdminMcpPanel() {
         ? await createMcpServer(editing.name.trim(), built.config)
         : await updateMcpServer(editingOriginal, built.config);
       setData(result.servers);
+      clearProbes();
       setEditing(null);
       reportMutation(result, isNew ? t("mcp.added") : t("mcp.updated"));
     } catch (err) {
@@ -176,45 +209,63 @@ export function AdminMcpPanel() {
     } finally {
       setSaving(false);
     }
-  }, [editing, editingOriginal, names, t]);
+  }, [clearProbes, editing, editingOriginal, names, t]);
 
   const handleDelete = useCallback(async () => {
     if (!deleteTarget) return;
-    setBusy(deleteTarget);
+    const target = deleteTarget;
+    markPending(target, 1);
     try {
-      const result = await deleteMcpServer(deleteTarget);
+      const result = await deleteMcpServer(target);
+      // The removed server's probe is stale, and any probe still in flight
+      // was run against the config that no longer exists.
+      probeEpochRef.current += 1;
+      probeSeqRef.current = {};
       setData(result.servers);
       setProbes((current) => {
         const next = { ...current };
-        delete next[deleteTarget];
+        delete next[target];
         return next;
       });
-      reportMutation(result, t("mcp.removed", { name: deleteTarget }));
+      setExpanded((current) => {
+        const next = { ...current };
+        delete next[target];
+        return next;
+      });
+      reportMutation(result, t("mcp.removed", { name: target }));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("mcp.removeFailed"));
     } finally {
-      setBusy(null);
-      setDeleteTarget(null);
+      markPending(target, -1);
+      setDeleteTarget((current) => (current === target ? null : current));
     }
-  }, [deleteTarget, t]);
+  }, [deleteTarget, markPending, t]);
 
   const handleTest = useCallback(async (name: string) => {
-    setBusy(name);
+    const epoch = probeEpochRef.current;
+    const seq = (probeSeqRef.current[name] ?? 0) + 1;
+    probeSeqRef.current[name] = seq;
+    const current = () => probeEpochRef.current === epoch && probeSeqRef.current[name] === seq;
+    markPending(name, 1);
     try {
       const result = await testMcpServer(name);
-      setProbes((current) => ({ ...current, [name]: result }));
-      setExpanded((current) => ({ ...current, [name]: result.ok }));
+      // The server was saved, deleted or refreshed while the probe ran: the
+      // answer describes a config that is gone.
+      if (!current()) return;
+      setProbes((state) => ({ ...state, [name]: result }));
+      setExpanded((state) => ({ ...state, [name]: result.ok }));
       if (result.ok) {
         toast.success(t("mcp.testOk", { name, count: result.tools.length }));
       } else {
         toast.error(t("mcp.testNoConnect", { name }));
       }
     } catch (err) {
+      if (!current()) return;
       toast.error(err instanceof Error ? err.message : t("mcp.testFailed"));
     } finally {
-      setBusy(null);
+      markPending(name, -1);
     }
-  }, [t]);
+  }, [markPending, t]);
 
   const openRaw = useCallback(async () => {
     try {
@@ -228,18 +279,22 @@ export function AdminMcpPanel() {
   }, [t]);
 
   const handleRawSave = useCallback(async () => {
+    const seq = ++rawSaveSeqRef.current;
     setRawSaving(true);
     try {
       const result = await putRawMcpConfig(rawContent);
+      if (seq !== rawSaveSeqRef.current) return;
       setData(result.servers);
+      clearProbes();
       setRawOpen(false);
       reportMutation(result, t("mcp.rawSaved"));
     } catch (err) {
+      if (seq !== rawSaveSeqRef.current) return;
       toast.error(err instanceof Error ? err.message : t("mcp.rawSaveFailed"));
     } finally {
-      setRawSaving(false);
+      if (seq === rawSaveSeqRef.current) setRawSaving(false);
     }
-  }, [rawContent, t]);
+  }, [clearProbes, rawContent, t]);
 
   const stdioEditable = data?.stdio_editable ?? false;
 
@@ -343,23 +398,29 @@ export function AdminMcpPanel() {
                       size="sm"
                       variant="ghost"
                       className="gap-1.5"
-                      disabled={busy === server.name}
+                      disabled={(pending[server.name] ?? 0) > 0}
                       onClick={() => handleTest(server.name)}
                     >
-                      {busy === server.name ? (
+                      {(pending[server.name] ?? 0) > 0 ? (
                         <Loader2 className="size-3.5 animate-spin" />
                       ) : (
                         <Wifi className="size-3.5" />
                       )}
                       {t("mcp.test")}
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => openEdit(server)}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={(pending[server.name] ?? 0) > 0}
+                      onClick={() => openEdit(server)}
+                    >
                       {t("mcp.edit")}
                     </Button>
                     <Button
                       size="sm"
                       variant="ghost"
                       className="text-destructive"
+                      disabled={(pending[server.name] ?? 0) > 0}
                       onClick={() => setDeleteTarget(server.name)}
                     >
                       <Trash2 className="size-3.5" />
@@ -450,12 +511,16 @@ export function AdminMcpPanel() {
                   id="mcp-transport"
                   className="h-9 rounded-md border bg-transparent px-2 text-sm"
                   value={editing.transport}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const transport = e.target.value as McpTransport;
                     setEditing({
                       ...editing,
-                      transport: e.target.value as McpTransport,
-                    })
-                  }
+                      transport,
+                      // `auth` is an http/sse field that stdio does not show;
+                      // clear it so a hidden value is never saved.
+                      ...(transport === "stdio" ? { auth: "" } : {}),
+                    });
+                  }}
                 >
                   {TRANSPORTS.map((option) => (
                     <option
@@ -571,7 +636,12 @@ export function AdminMcpPanel() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={rawOpen} onOpenChange={setRawOpen}>
+      <Dialog
+        open={rawOpen}
+        onOpenChange={(open) => {
+          if (!(open || rawSaving)) setRawOpen(false);
+        }}
+      >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>{t("mcp.rawTitle")}</DialogTitle>
@@ -619,7 +689,16 @@ export function AdminMcpPanel() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("actions.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete}>{t("mcp.remove")}</AlertDialogAction>
+            <AlertDialogAction
+              onClick={(event) => {
+                // Radix closes the dialog on click; the request is still in
+                // flight and handleDelete closes it once it settles.
+                event.preventDefault();
+                handleDelete();
+              }}
+            >
+              {t("mcp.remove")}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

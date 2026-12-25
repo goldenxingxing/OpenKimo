@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getAuthHeader } from "../lib/auth";
+import { onSessionExpired } from "../lib/session-expiry";
 import { getApiBaseUrl } from "./utils";
 
 export type MemoryKind = "user" | "feedback" | "project" | "reference";
@@ -128,6 +129,22 @@ export type MemoryEvent =
   | { type: "archive.completed"; session_id: string; summary: RecentSummary }
   | { type: "archive.failed"; session_id: string; error: string };
 
+/** Where `useAuth` caches the signed-in user, readable without a context. */
+const CURRENT_USER_KEY = "kimo_current_user";
+
+/** The signed-in user id as cached by `useAuth`; null when signed out. */
+function cachedUserId(): string | null {
+  try {
+    const raw = window.localStorage.getItem(CURRENT_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { user_id?: unknown; username?: unknown } | null;
+    const id = parsed?.user_id ?? parsed?.username;
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Open a single SSE connection to ``/api/memory/events`` for the current user
  * and dispatch parsed events to ``onEvent``. Browser ``EventSource``
@@ -137,31 +154,74 @@ export type MemoryEvent =
  * bearer token stays out of the URL — a query string lands in the server's
  * access log, and the cookie is what identifies the user for this route
  * anyway.
+ *
+ * The stream is private to the user who opened it: it is closed on sign-out
+ * and re-opened under the new identity on sign-in. `userId` overrides the
+ * identity; without it the user cached by `useAuth` is followed, so callers
+ * that do not pass it still drop the previous user's stream.
  */
-export function useMemoryEvents(onEvent: (event: MemoryEvent) => void): void {
+export function useMemoryEvents(
+  onEvent: (event: MemoryEvent) => void,
+  userId?: string | null,
+): void {
   const handlerRef = useRef(onEvent);
   useEffect(() => {
     handlerRef.current = onEvent;
   }, [onEvent]);
 
   useEffect(() => {
-    const url = `${getApiBaseUrl()}/api/memory/events`;
-    const es = new EventSource(url, { withCredentials: true });
-    es.onmessage = (ev) => {
-      try {
-        const data = JSON.parse(ev.data) as MemoryEvent;
-        handlerRef.current(data);
-      } catch {
-        /* ignore malformed events */
-      }
+    let source: EventSource | null = null;
+    let connectedAs: string | null = null;
+
+    const identity = () => (userId === undefined ? cachedUserId() : userId);
+
+    const close = () => {
+      source?.close();
+      source = null;
+      connectedAs = null;
     };
-    es.onerror = () => {
-      /* browser auto-reconnects; don't close manually */
+
+    const sync = () => {
+      const next = identity();
+      if (next === connectedAs) return;
+      close();
+      if (!next) return;
+      connectedAs = next;
+      const url = `${getApiBaseUrl()}/api/memory/events`;
+      const es = new EventSource(url, { withCredentials: true });
+      es.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data) as MemoryEvent;
+          handlerRef.current(data);
+        } catch {
+          /* ignore malformed events */
+        }
+      };
+      es.onerror = () => {
+        /* browser auto-reconnects; don't close manually */
+      };
+      source = es;
     };
+
+    sync();
+    // Sign-in happens in `useAuth`, which only writes localStorage: watch it
+    // (same tab by polling, other tabs by the storage event) and reconnect.
+    const timer =
+      userId === undefined ? window.setInterval(sync, 1000) : undefined;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === CURRENT_USER_KEY) sync();
+    };
+    window.addEventListener("storage", onStorage);
+    const unsubscribe = onSessionExpired(() => {
+      close();
+    });
     return () => {
-      es.close();
+      if (timer !== undefined) window.clearInterval(timer);
+      window.removeEventListener("storage", onStorage);
+      unsubscribe();
+      close();
     };
-  }, []);
+  }, [userId]);
 }
 
 // ----------------------- React hooks -----------------------
