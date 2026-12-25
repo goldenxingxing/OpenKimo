@@ -9,8 +9,13 @@ except ModuleNotFoundError as exc:
 import asyncio
 import base64
 import copy
+import inspect
+import ipaddress
 import json
 import mimetypes
+import socket
+import urllib.parse
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack, cast
 
@@ -244,9 +249,11 @@ class GoogleGenAI:
 
 class GoogleGenAIStreamedMessage:
     def __init__(self, response: GenerateContentResponse | AsyncIterator[GenerateContentResponse]):
+        self._response_stream: AsyncIterator[GenerateContentResponse] | None = None
         if isinstance(response, GenerateContentResponse):
             self._iter = self._convert_non_stream_response(response)
         else:
+            self._response_stream = response
             self._iter = self._convert_stream_response(response)
         self._id: str | None = None
         self._usage: GenerateContentResponseUsageMetadata | None = None
@@ -260,6 +267,11 @@ class GoogleGenAIStreamedMessage:
         this generator. `kosong.generate` calls this in a finally.
         """
         await self._iter.aclose()
+        if self._response_stream is not None:
+            # Unlike the stream wrapper, the SDK's response stream is not an
+            # async generator we own, so closing our own iterator does not
+            # release its HTTP connection.
+            await _aclose_stream(self._response_stream)
 
     def __aiter__(self) -> AsyncIterator[StreamedMessagePart]:
         return self
@@ -290,12 +302,17 @@ class GoogleGenAIStreamedMessage:
         if self._usage is None:
             return None
         cached = self._usage.cached_content_token_count or 0
+        thoughts = self._usage.thoughts_token_count or 0
         return TokenUsage(
             # Gemini's prompt_token_count already includes cached_content_token_count.
             input_other=max(0, (self._usage.prompt_token_count or 0) - cached),
-            output=self._usage.candidates_token_count or 0,
+            # candidates_token_count excludes thinking tokens, which are billed
+            # as output; without them the reported output/context usage is
+            # undercounted.
+            output=(self._usage.candidates_token_count or 0) + thoughts,
             input_cache_read=cached,
             input_cache_creation=0,
+            reasoning_output=thoughts,
         )
 
     async def _convert_non_stream_response(
@@ -346,6 +363,9 @@ class GoogleGenAIStreamedMessage:
             raise _convert_error(exc) from exc
         except httpx.HTTPError as exc:
             raise convert_httpx_error(exc) from exc
+        finally:
+            # Release the HTTP response on early exit and on error too.
+            await _aclose_stream(response_stream)
 
     def _process_part(self, part: Part):
         """Process a single part and yield message components (synchronous generator).
@@ -357,9 +377,15 @@ class GoogleGenAIStreamedMessage:
         - function calls
         """
         if part.thought:
-            # Synthetic thinking part
-            if part.text:
-                yield ThinkPart(think=part.text)
+            # Synthetic thinking part. The signature must travel back with the
+            # thought or the history is rejected on replay, so keep it in
+            # ThinkPart.encrypted (base64, like the tool-call signature).
+            signature = part.thought_signature
+            if part.text or signature:
+                yield ThinkPart(
+                    think=part.text or "",
+                    encrypted=base64.b64encode(signature).decode("ascii") if signature else None,
+                )
         elif part.text:
             # Regular text part
             yield TextPart(text=part.text)
@@ -368,7 +394,7 @@ class GoogleGenAIStreamedMessage:
             if func_call.name is None:
                 # Skip function calls without a name
                 return
-            id_ = func_call.id if func_call.id is not None else f"{id(func_call)}"
+            id_ = func_call.id or uuid.uuid4().hex
             tool_call_id = f"{func_call.name}_{id_}"
             # Gemini uses thought_signature to store the encrypted thinking signature.
             # part.thought is synthetic
@@ -415,18 +441,97 @@ def tool_to_google_genai(tool: KosongTool) -> Tool:
 
 
 _MAX_MEDIA_BYTES = 32 * 1024 * 1024
+_MEDIA_URL_SCHEMES = frozenset({"http", "https"})
+_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+_AUDIO_MIME_TYPES = (
+    "audio/wav",
+    "audio/mp3",
+    "audio/aiff",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+)
 
 
-def _download_media(url: str) -> bytes:
-    """Fetch a media URL, bounded in time and in size.
+async def _aclose_stream(stream: object) -> None:
+    """Best-effort close of an SDK response stream or async generator."""
+    closer = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+    if closer is None:
+        return
+    try:
+        result = closer()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        # Cleanup only: a transport error here must not hide the generation
+        # result or the original exception.
+        pass
 
-    The URL arrives in the conversation, so nothing guarantees it is small or
-    that the server answers promptly. `generate` runs the whole conversion off
-    the event loop, so this staying synchronous is fine; blocking the loop on
-    it, as it used to, was not.
+
+def _ensure_public_media_url(url: str) -> None:
+    """Reject media URLs that would make this process fetch a non-public target.
+
+    The URL arrives in the conversation, so it can point at loopback, the LAN,
+    cloud metadata endpoints or a non-HTTP scheme (``file:``, ``gopher:``).
+    Only http(s) URLs that resolve exclusively to globally routable addresses
+    are fetched. httpx does not follow redirects by default, so a 3xx response
+    cannot hop to a private target behind this check.
     """
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _MEDIA_URL_SCHEMES:
+        raise ChatProviderError(f"Unsupported media URL scheme: {parsed.scheme or '(none)'}")
+    host = parsed.hostname
+    if not host:
+        raise ChatProviderError(f"Media URL has no host: {url}")
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise ChatProviderError(f"Media URL has an invalid port: {url}") from exc
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ChatProviderError(f"Could not resolve media URL host: {host}") from exc
+    addresses = {str(info[4][0]) for info in infos}
+    if not addresses:
+        raise ChatProviderError(f"Could not resolve media URL host: {host}")
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address.split("%", 1)[0])
+        except ValueError as exc:
+            raise ChatProviderError(
+                f"Media URL host resolved to an invalid address: {address}"
+            ) from exc
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ChatProviderError(
+                f"Media URL host {host} resolves to a non-public address; refusing to fetch"
+            )
+
+
+def _download_media(url: str) -> tuple[bytes, str | None]:
+    """Fetch a media URL, bounded in time, in size and to public hosts.
+
+    The URL arrives in the conversation, so nothing guarantees it is small,
+    public, or that the server answers promptly. `generate` runs the whole
+    conversion off the event loop, so this staying synchronous is fine;
+    blocking the loop on it, as it used to, was not.
+
+    Returns the body and the response Content-Type (None when absent).
+    """
+    _ensure_public_media_url(url)
     with httpx.stream("GET", url, timeout=30.0) as response:
         response.raise_for_status()
+        content_type = response.headers.get("content-type")
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():
@@ -434,78 +539,90 @@ def _download_media(url: str) -> bytes:
             if total > _MAX_MEDIA_BYTES:
                 raise ChatProviderError(f"Media at {url} is larger than {_MAX_MEDIA_BYTES} bytes")
             chunks.append(chunk)
-    return b"".join(chunks)
+    return b"".join(chunks), content_type
+
+
+def _decode_data_url(url: str, *, kind: str) -> tuple[bytes, str]:
+    """Decode a base64 ``data:`` URL into (bytes, media type)."""
+    # data:[<media-type>][;base64],<data>
+    res = url[5:].split(";base64,", 1)
+    if len(res) != 2:
+        raise ChatProviderError(f"Invalid data URL for {kind}: {url}")
+    media_type, data_b64 = res
+    supported = _IMAGE_MIME_TYPES if kind == "image" else _AUDIO_MIME_TYPES
+    if media_type not in supported:
+        raise ChatProviderError(
+            f"Unsupported media type for base64 {kind}: {media_type}, url: {url}. "
+            f"Supported types: {supported}"
+        )
+    return base64.b64decode(data_b64), media_type
+
+
+def _guess_mime_type(url: str, *, kind: str, default: str) -> str:
+    mime_type, _ = mimetypes.guess_type(url)
+    if mime_type and mime_type.startswith(f"{kind}/"):
+        return mime_type
+    return default
+
+
+def _media_type_from_content_type(content_type: str | None, *, kind: str, fallback: str) -> str:
+    """Pick the mime type for downloaded media: Content-Type first, then the URL guess."""
+    if content_type:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        supported = _IMAGE_MIME_TYPES if kind == "image" else _AUDIO_MIME_TYPES
+        if media_type in supported:
+            return media_type
+    return fallback
+
+
+def _image_bytes_and_mime(url: str) -> tuple[bytes, str]:
+    if url.startswith("data:"):
+        return _decode_data_url(url, kind="image")
+    data_bytes, content_type = _download_media(url)
+    guessed = _guess_mime_type(url, kind="image", default="image/png")
+    return data_bytes, _media_type_from_content_type(content_type, kind="image", fallback=guessed)
+
+
+def _audio_bytes_and_mime(url: str) -> tuple[bytes, str]:
+    if url.startswith("data:"):
+        return _decode_data_url(url, kind="audio")
+    data_bytes, content_type = _download_media(url)
+    guessed = _guess_mime_type(url, kind="audio", default="audio/mp3")
+    return data_bytes, _media_type_from_content_type(content_type, kind="audio", fallback=guessed)
 
 
 def _image_url_part_to_google_genai(part: ImageURLPart) -> Part:
     """Convert an image URL part to GoogleGenAI format."""
-    url = part.image_url.url
-
-    # Handle data URLs
-    if url.startswith("data:"):
-        # data:[<media-type>][;base64],<data>
-        res = url[5:].split(";base64,", 1)
-        if len(res) != 2:
-            raise ChatProviderError(f"Invalid data URL for image: {url}")
-
-        media_type, data_b64 = res
-        if media_type not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
-            raise ChatProviderError(
-                f"Unsupported media type for base64 image: {media_type}, url: {url}"
-            )
-
-        # Decode base64 string to bytes
-        data_bytes = base64.b64decode(data_b64)
-        return Part.from_bytes(data=data_bytes, mime_type=media_type)
-    else:
-        # For regular URLs, try to download the image and convert to bytes
-        mime_type, _ = mimetypes.guess_type(url)
-        if not mime_type or not mime_type.startswith("image/"):
-            # Default to image/png if we can't detect or it's not an image type
-            mime_type = "image/png"
-        data_bytes = _download_media(url)
-        return Part.from_bytes(data=data_bytes, mime_type=mime_type)
+    data_bytes, mime_type = _image_bytes_and_mime(part.image_url.url)
+    return Part.from_bytes(data=data_bytes, mime_type=mime_type)
 
 
 def _audio_url_part_to_google_genai(part: AudioURLPart) -> Part:
     """Convert an audio URL part to GoogleGenAI format."""
-    url = part.audio_url.url
+    data_bytes, mime_type = _audio_bytes_and_mime(part.audio_url.url)
+    return Part.from_bytes(data=data_bytes, mime_type=mime_type)
 
-    # Handle data URLs
+
+def _tool_result_media_part(url: str, *, kind: str) -> FunctionResponsePart:
+    """Convert a media URL from a tool result into a Gemini function-response part.
+
+    Gemini cannot fetch arbitrary http(s)/data URLs given as ``file_uri``, and
+    ``from_uri`` raises when no mime type can be guessed from the URI. Inline
+    the bytes instead, and pass through only the file references the API can
+    resolve itself (``gs://`` objects and uploaded ``files/...`` names).
+    """
     if url.startswith("data:"):
-        # data:[<media-type>][;base64],<data>
-        res = url[5:].split(";base64,", 1)
-        if len(res) != 2:
-            raise ChatProviderError(f"Invalid data URL for audio: {url}")
-
-        media_type, data_b64 = res
-        # Supported audio formats for GoogleGenAI
-        supported_audio_types = (
-            "audio/wav",
-            "audio/mp3",
-            "audio/aiff",
-            "audio/aac",
-            "audio/ogg",
-            "audio/flac",
+        data_bytes, mime_type = _decode_data_url(url, kind=kind)
+        return FunctionResponsePart.from_bytes(data=data_bytes, mime_type=mime_type)
+    default = "image/png" if kind == "image" else "audio/mp3"
+    if url.startswith("gs://") or url.startswith("files/"):
+        return FunctionResponsePart.from_uri(
+            file_uri=url, mime_type=_guess_mime_type(url, kind=kind, default=default)
         )
-        if media_type not in supported_audio_types:
-            error_msg = (
-                f"Unsupported media type for base64 audio: {media_type}, url: {url}. "
-                f"Supported types: {supported_audio_types}"
-            )
-            raise ChatProviderError(error_msg)
-
-        # Decode base64 string to bytes
-        data_bytes = base64.b64decode(data_b64)
-        return Part.from_bytes(data=data_bytes, mime_type=media_type)
-    else:
-        # Fetch the audio and convert to bytes
-        mime_type, _ = mimetypes.guess_type(url)
-        if not mime_type or not mime_type.startswith("audio/"):
-            # Default to audio/mp3 if we can't detect or it's not an audio type
-            mime_type = "audio/mp3"
-        data_bytes = _download_media(url)
-        return Part.from_bytes(data=data_bytes, mime_type=mime_type)
+    data_bytes, mime_type = (
+        _image_bytes_and_mime(url) if kind == "image" else _audio_bytes_and_mime(url)
+    )
+    return FunctionResponsePart.from_bytes(data=data_bytes, mime_type=mime_type)
 
 
 def _tool_result_to_response_and_parts(
@@ -520,9 +637,9 @@ def _tool_result_to_response_and_parts(
             if part.text:
                 response += part.text
         elif isinstance(part, ImageURLPart):
-            genai_parts.append(FunctionResponsePart.from_uri(file_uri=part.image_url.url))
+            genai_parts.append(_tool_result_media_part(part.image_url.url, kind="image"))
         elif isinstance(part, AudioURLPart):
-            genai_parts.append(FunctionResponsePart.from_uri(file_uri=part.audio_url.url))
+            genai_parts.append(_tool_result_media_part(part.audio_url.url, kind="audio"))
         else:
             # Skip unsupported parts (like ThinkPart, etc.)
             continue
@@ -713,7 +830,15 @@ def message_to_google_genai(message: Message) -> Content:
         elif isinstance(part, AudioURLPart):
             parts.append(_audio_url_part_to_google_genai(part))
         elif isinstance(part, ThinkPart):
-            # Note: skip part.thought because it is synthetic
+            if part.encrypted:
+                # Replay the thought with its signature: Gemini requires the
+                # signature back on the same turn it was issued for.
+                try:
+                    signature = base64.b64decode(part.encrypted)
+                except ValueError:
+                    continue
+                parts.append(Part(text=part.think, thought=True, thought_signature=signature))
+            # A synthetic thought summary (no signature) is not replayed.
             continue
         else:
             # Skip unsupported parts

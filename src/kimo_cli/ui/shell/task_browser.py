@@ -1,3 +1,4 @@
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Literal
@@ -20,6 +21,7 @@ from kimo_cli.background import TaskView, is_terminal_status
 from kimo_cli.soul.kimosoul import KimoSoul
 from kimo_cli.ui.shell.console import console
 from kimo_cli.utils.datetime import format_duration, format_relative_time
+from kimo_cli.utils.logging import logger
 
 TaskBrowserFilter = Literal["all", "active"]
 
@@ -67,7 +69,10 @@ class TaskBrowserModel:
         self.manager.reconcile()
         self.all_views = self.manager.list_tasks(limit=None)
         self.all_views.sort(key=_task_sort_key)
+        return self.refilter(selected_task_id)
 
+    def refilter(self, selected_task_id: str | None = None) -> tuple[list[tuple[str, str]], str]:
+        """Recompute the visible list from ``all_views`` without touching disk."""
         if self.filter_mode == "active":
             self.visible_views = [
                 view for view in self.all_views if not is_terminal_status(view.runtime.status)
@@ -164,7 +169,10 @@ class TaskBrowserModel:
             lines.append(f"Command: {view.spec.command}")
         if view.runtime.exit_code is not None:
             lines.append(f"Exit code: {view.runtime.exit_code}")
-        lines.append(f"Terminal reason: {terminal_reason}")
+        if is_terminal_status(view.runtime.status):
+            # A running task has no terminal reason yet; reporting its current
+            # status as one reads as if the task had already ended.
+            lines.append(f"Terminal reason: {terminal_reason}")
         if view.runtime.failure_reason:
             lines.append(f"Reason: {view.runtime.failure_reason}")
         return "\n".join(lines)
@@ -174,11 +182,17 @@ class TaskBrowserModel:
         if view is None:
             return "No output to preview."
 
-        preview = self.manager.tail_output(
-            view.spec.id,
-            max_bytes=_PREVIEW_MAX_BYTES,
-            max_lines=_PREVIEW_MAX_LINES,
-        )
+        try:
+            preview = self.manager.tail_output(
+                view.spec.id,
+                max_bytes=_PREVIEW_MAX_BYTES,
+                max_lines=_PREVIEW_MAX_LINES,
+            )
+        except (OSError, ValueError):
+            # Output disappeared between the task lookup and the read, or the
+            # task record failed validation: show a placeholder instead of
+            # aborting the whole render pass.
+            return "[output unavailable]"
         if not preview:
             return "[no output available]"
         return preview
@@ -189,19 +203,35 @@ class TaskBrowserModel:
             return "[no output available]"
 
         path = self.manager.resolve_output_path(view.spec.id)
-        total_size = path.stat().st_size if path.exists() else 0
+        try:
+            total_size = path.stat().st_size
+        except OSError:
+            # The output file can be removed between the lookup and the stat.
+            total_size = 0
         max_bytes = max(self.config.read_max_bytes * 10, _FULL_OUTPUT_MAX_BYTES)
-        output = self.manager.tail_output(
-            view.spec.id,
-            max_bytes=max_bytes,
-            max_lines=_FULL_OUTPUT_MAX_LINES,
-        )
-        if total_size > max_bytes:
-            return (
-                f"[showing last {max_bytes} bytes of {total_size} bytes]\n\n"
-                f"{output or '[no output available]'}"
+        try:
+            # Ask for one extra line so a line-cap cut is distinguishable from
+            # an exact fit: tail_output() returns a string, not a line count.
+            output = self.manager.tail_output(
+                view.spec.id,
+                max_bytes=max_bytes,
+                max_lines=_FULL_OUTPUT_MAX_LINES + 1,
             )
-        return output or "[no output available]"
+        except (OSError, ValueError):
+            return "[output unavailable]"
+        lines = output.splitlines()
+        lines_truncated = len(lines) > _FULL_OUTPUT_MAX_LINES
+        if lines_truncated:
+            output = "\n".join(lines[-_FULL_OUTPUT_MAX_LINES:])
+        body = output or "[no output available]"
+        if total_size > max_bytes:
+            notice = f"[showing last {max_bytes} bytes of {total_size} bytes"
+            if lines_truncated:
+                notice += f"; limited to the last {_FULL_OUTPUT_MAX_LINES} lines"
+            return f"{notice}]\n\n{body}"
+        if lines_truncated:
+            return f"[showing last {_FULL_OUTPUT_MAX_LINES} lines]\n\n{body}"
+        return body
 
     def footer_fragments(self, task_id: str | None) -> StyleAndTextTuples:
         if self.pending_stop_task_id is not None:
@@ -240,6 +270,7 @@ class TaskBrowserModel:
 class TaskBrowserApp:
     def __init__(self, soul: KimoSoul, *, output: Output | None = None):
         self._model = TaskBrowserModel(soul)
+        self._reload_lock = asyncio.Lock()
         task_values, selected = self._model.refresh()
         self._task_list = RadioList(
             values=task_values,
@@ -257,7 +288,21 @@ class TaskBrowserApp:
         self._app = self._build_app(output)
 
     async def run(self) -> None:
-        await self._app.run_async()
+        refresher = asyncio.create_task(self._auto_refresh_loop())
+        try:
+            await self._app.run_async()
+        finally:
+            refresher.cancel()
+            await asyncio.gather(refresher, return_exceptions=True)
+
+    async def _auto_refresh_loop(self) -> None:
+        """Reconcile background tasks on a timer, off the render path."""
+        while True:
+            await asyncio.sleep(_AUTO_REFRESH_SECONDS)
+            try:
+                await self._reload_views()
+            except Exception as exc:
+                logger.warning("Failed to refresh background task list: {error}", error=exc)
 
     @property
     def _selected_task_id(self) -> str | None:
@@ -270,15 +315,36 @@ class TaskBrowserApp:
         app.create_background_task(self._show_output_in_terminal(task_id))
 
     async def _show_output_in_terminal(self, task_id: str) -> None:
+        # Read the model and the output on the event loop: `render` runs in a
+        # worker thread (in_executor=True), where touching the model is not safe.
+        view = self._model.view_for(task_id)
+        output = ""
+        load_error: str | None = None
+        if view is not None:
+            try:
+                output = self._model.full_output(task_id)
+            except Exception as exc:
+                load_error = str(exc) or type(exc).__name__
+
         def render() -> None:
-            view = self._model.view_for(task_id)
             if view is None:
                 console.print(f"[yellow]Task not found: {task_id}[/yellow]")
                 return
+            if load_error is not None:
+                console.print(
+                    f"[yellow]Could not read output for task {task_id}: {load_error}[/yellow]"
+                )
+                return
             with console.pager(styles=True):
-                console.print(_build_full_output_renderable(view, self._model.full_output(task_id)))
+                console.print(_build_full_output_renderable(view, output))
 
-        await run_in_terminal(render)
+        try:
+            await run_in_terminal(render, in_executor=True)
+        except Exception as exc:
+            # Surface the failure in the browser footer instead of losing the
+            # background task's exception silently.
+            self._model.set_message(f"Could not show output for task {task_id}: {exc}")
+            self._app.invalidate()
 
     def _toggle_filter(self) -> None:
         self._model.filter_mode = "active" if self._model.filter_mode == "all" else "all"
@@ -287,11 +353,12 @@ class TaskBrowserApp:
             if self._model.filter_mode == "active"
             else "Showing all tasks."
         )
-        self._sync_views()
+        # Filtering only changes which already-loaded tasks are visible.
+        self._apply_views(*self._model.refilter(self._selected_task_id))
 
     def _refresh_views(self) -> None:
         self._model.set_message("Refreshed.")
-        self._sync_views()
+        self._schedule_reload()
 
     def _request_stop_for_selected_task(self) -> None:
         view = self._model.view_for(self._selected_task_id)
@@ -317,7 +384,7 @@ class TaskBrowserApp:
         else:
             self._model.manager.kill(task_id)
             self._model.set_message(f"Stop requested for task {task_id}.")
-        self._sync_views()
+        self._schedule_reload()
 
     def _cancel_stop_request(self) -> None:
         self._model.pending_stop_task_id = None
@@ -330,7 +397,7 @@ class TaskBrowserApp:
         def stop_pending() -> bool:
             return self._model.pending_stop_task_id is not None
 
-        @kb.add("q")
+        @kb.add("q", filter=~stop_pending)
         @kb.add("escape", filter=~stop_pending)
         @kb.add("c-c")
         def _exit(event: KeyPressEvent) -> None:
@@ -428,12 +495,28 @@ class TaskBrowserApp:
             erase_when_done=True,
             style=_task_browser_style(),
             refresh_interval=_AUTO_REFRESH_SECONDS,
-            before_render=lambda _app: self._sync_views(),
             output=output,
         )
 
-    def _sync_views(self) -> None:
-        values, selected = self._model.refresh(self._selected_task_id)
+    async def _reload_views(self) -> None:
+        """Reconcile tasks off the event loop, then update the list in place."""
+        async with self._reload_lock:
+            values, selected = await asyncio.to_thread(self._model.refresh, self._selected_task_id)
+            self._apply_views(values, selected)
+            self._app.invalidate()
+
+    def _schedule_reload(self) -> None:
+        """Refresh after a key handler without blocking the event loop."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop (e.g. a synchronous caller): the list can still
+            # be re-filtered from the views already in memory.
+            self._apply_views(*self._model.refilter(self._selected_task_id))
+            return
+        self._app.create_background_task(self._reload_views())
+
+    def _apply_views(self, values: list[tuple[str, str]], selected: str) -> None:
         self._task_list.values = values
         self._task_list.current_value = selected
         self._task_list.current_values = [selected]

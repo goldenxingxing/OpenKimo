@@ -145,9 +145,11 @@ function JobBanner({ job }: { job: JobStatus | null }) {
 function OverviewSection({
   overview,
   onRefresh,
+  reloadTick,
 }: {
   overview: Overview | null;
   onRefresh: () => void;
+  reloadTick: number;
 }) {
   const { t } = useTranslation("admin");
   const [actions, setActions] = useState<ActionEntry[]>([]);
@@ -155,6 +157,7 @@ function OverviewSection({
   const [generationDialog, setGenerationDialog] = useState<"rollback" | "advance" | null>(null);
   const [generationBusy, setGenerationBusy] = useState(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is the refetch trigger
   useEffect(() => {
     let cancelled = false;
     getActions(10)
@@ -167,7 +170,7 @@ function OverviewSection({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadTick]);
 
   const handleSwitch = useCallback(
     async (enabled: boolean) => {
@@ -374,7 +377,15 @@ function OverviewSection({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={generationBusy}>{t("actions.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleGeneration} disabled={generationBusy}>
+            <AlertDialogAction
+              onClick={(event) => {
+                // Keep the dialog open while the request runs: the default
+                // action closes it immediately, hiding the busy state.
+                event.preventDefault();
+                handleGeneration();
+              }}
+              disabled={generationBusy}
+            >
               {generationBusy ? <Loader2 className="size-4 animate-spin" /> : null}
               {t("actions.save")}
             </AlertDialogAction>
@@ -387,8 +398,10 @@ function OverviewSection({
 
 function EvidenceSection({
   onImproveFrom,
+  reloadTick,
 }: {
   onImproveFrom: (task: string) => void;
+  reloadTick: number;
 }) {
   const { t } = useTranslation("admin");
   const [pattern, setPattern] = useState("");
@@ -415,9 +428,10 @@ function EvidenceSection({
     }
   }, [appliedPattern, t]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is the refetch trigger
   useEffect(() => {
     refresh();
-  }, [refresh]);
+  }, [refresh, reloadTick]);
 
   return (
     <Card>
@@ -590,6 +604,7 @@ function ImprovementsSection({
   proposePrefill,
   onProposePrefillConsumed,
   onMutated,
+  reloadTick,
 }: {
   job: JobStatus | null;
   setJob: (job: JobStatus) => void;
@@ -597,6 +612,7 @@ function ImprovementsSection({
   proposePrefill: string | null;
   onProposePrefillConsumed: () => void;
   onMutated: () => void;
+  reloadTick: number;
 }) {
   const { t } = useTranslation("admin");
   const [proposals, setProposals] = useState<EntrySummary[] | null>(null);
@@ -632,9 +648,10 @@ function ImprovementsSection({
     }
   }, [t]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is the refetch trigger
   useEffect(() => {
     refresh();
-  }, [refresh]);
+  }, [refresh, reloadTick]);
 
   useEffect(() => {
     if (proposePrefill !== null) {
@@ -644,18 +661,33 @@ function ImprovementsSection({
     }
   }, [proposePrefill, onProposePrefillConsumed]);
 
+  const evidenceRequestRef = useRef(0);
+
+  const closeEvidence = useCallback(() => {
+    // Invalidate any in-flight load so a late response cannot overwrite or
+    // reopen the dialog the user just closed.
+    evidenceRequestRef.current += 1;
+    setEvidenceTarget(null);
+    setEvidenceLoading(false);
+  }, []);
+
   const openEvidence = useCallback(
     async (entry: EntrySummary) => {
+      const requestId = evidenceRequestRef.current + 1;
+      evidenceRequestRef.current = requestId;
       setEvidenceTarget(entry);
       setEvidence(null);
       setEvidenceLoading(true);
       try {
-        setEvidence(await getProposalEvidence(entry.id));
+        const result = await getProposalEvidence(entry.id);
+        if (requestId !== evidenceRequestRef.current) return;
+        setEvidence(result);
       } catch (err) {
+        if (requestId !== evidenceRequestRef.current) return;
         toast.error(err instanceof Error ? err.message : t("evolution.loadFailed"));
         setEvidenceTarget(null);
       } finally {
-        setEvidenceLoading(false);
+        if (requestId === evidenceRequestRef.current) setEvidenceLoading(false);
       }
     },
     [t],
@@ -676,13 +708,15 @@ function ImprovementsSection({
   }, [ensureIdle, proposePattern, onMutated, t, setJob]);
 
   const handleVerify = useCallback(async () => {
-    if (!verifyTarget) return;
-    if (!(await ensureIdle())) {
-      setVerifyTarget(null);
-      return;
-    }
+    if (!verifyTarget || verifySubmitting) return;
+    // Set the busy flag before the idle probe: the probe itself awaits a
+    // request, and the card buttons must be locked for its whole duration.
     setVerifySubmitting(true);
     try {
+      if (!(await ensureIdle())) {
+        setVerifyTarget(null);
+        return;
+      }
       setJob(await runVerify(verifyTarget.id, Number(verifyLimit)));
       setVerifyTarget(null);
       onMutated();
@@ -691,12 +725,18 @@ function ImprovementsSection({
     } finally {
       setVerifySubmitting(false);
     }
-  }, [verifyTarget, verifyLimit, ensureIdle, onMutated, t, setJob]);
+  }, [verifyTarget, verifySubmitting, verifyLimit, ensureIdle, onMutated, t, setJob]);
 
   const handleAdopt = useCallback(async () => {
-    if (!adoptTarget) return;
+    if (!adoptTarget || adoptSubmitting) return;
     setAdoptSubmitting(true);
     try {
+      // Adopting moves the proposal's files, which would corrupt a verify run
+      // that is still reading them.
+      if (!(await ensureIdle())) {
+        setAdoptTarget(null);
+        return;
+      }
       const result = await adoptProposal(adoptTarget.id);
       toast.success(
         t("evolution.improvements.adopted", {
@@ -711,7 +751,7 @@ function ImprovementsSection({
     } finally {
       setAdoptSubmitting(false);
     }
-  }, [adoptTarget, onMutated, t]);
+  }, [adoptTarget, adoptSubmitting, ensureIdle, onMutated, t]);
 
   const handleToggle = useCallback(
     async (entry: EntrySummary, enabled: boolean) => {
@@ -769,7 +809,7 @@ function ImprovementsSection({
           <EntryCard
             key={entry.id}
             entry={entry}
-            busy={jobRunning || busyId === entry.id}
+            busy={jobRunning || verifySubmitting || adoptSubmitting || busyId === entry.id}
             onVerify={setVerifyTarget}
             onViewEvidence={openEvidence}
             onAdopt={setAdoptTarget}
@@ -889,7 +929,13 @@ function ImprovementsSection({
             <AlertDialogCancel disabled={verifySubmitting}>
               {t("actions.cancel")}
             </AlertDialogCancel>
-            <AlertDialogAction onClick={handleVerify} disabled={verifySubmitting}>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                handleVerify();
+              }}
+              disabled={verifySubmitting}
+            >
               {verifySubmitting ? <Loader2 className="size-4 animate-spin" /> : null}
               {t("evolution.improvements.verifySubmit")}
             </AlertDialogAction>
@@ -901,7 +947,7 @@ function ImprovementsSection({
       <Dialog
         open={evidenceTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setEvidenceTarget(null);
+          if (!open) closeEvidence();
         }}
       >
         <DialogContent className="sm:max-w-3xl">
@@ -992,7 +1038,13 @@ function ImprovementsSection({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={adoptSubmitting}>{t("actions.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleAdopt} disabled={adoptSubmitting}>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                handleAdopt();
+              }}
+              disabled={adoptSubmitting}
+            >
               {adoptSubmitting ? <Loader2 className="size-4 animate-spin" /> : null}
               {t("evolution.improvements.adopt")}
             </AlertDialogAction>
@@ -1116,7 +1168,13 @@ function VersionsSection({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>{t("actions.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleConfirm} disabled={busy}>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                handleConfirm();
+              }}
+              disabled={busy}
+            >
               {busy ? <Loader2 className="size-4 animate-spin" /> : null}
               {t("actions.save")}
             </AlertDialogAction>
@@ -1165,17 +1223,31 @@ export function AdminEvolutionPanel() {
     };
   }, []);
 
-  // Poll every 2s while a job runs.
+  // Poll every 2s while a job runs. The next poll is scheduled only after the
+  // previous one settles, and a response from a disposed effect is dropped so
+  // a late reply cannot roll the job status back or re-announce completion.
   useEffect(() => {
     if (job?.status !== "running") return;
-    const timer = setInterval(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
       getJob()
-        .then((current) => setJob(current))
+        .then((current) => {
+          if (cancelled) return;
+          setJob(current);
+        })
         .catch(() => {
           // Keep polling; a transient failure must not stop the banner.
+        })
+        .finally(() => {
+          if (!cancelled) timer = setTimeout(poll, 2000);
         });
-    }, 2000);
-    return () => clearInterval(timer);
+    };
+    timer = setTimeout(poll, 2000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [job?.status]);
 
   // Toast and refresh when a running job reaches a terminal state.
@@ -1257,28 +1329,23 @@ export function AdminEvolutionPanel() {
       <JobBanner job={job} />
 
       {tab === "overview" && (
-        <OverviewSection key={`evolution-overview-${reloadTick}`} overview={overview} onRefresh={handleMutated} />
+        <OverviewSection overview={overview} onRefresh={handleMutated} reloadTick={reloadTick} />
       )}
       {tab === "evidence" && (
-        <EvidenceSection
-          key={`evolution-evidence-${reloadTick}`}
-          onImproveFrom={handleImproveFrom}
-        />
+        <EvidenceSection onImproveFrom={handleImproveFrom} reloadTick={reloadTick} />
       )}
       {tab === "improvements" && (
         <ImprovementsSection
-          key={`evolution-improvements-${reloadTick}`}
           job={job}
           setJob={setJob}
           ensureIdle={ensureIdle}
           proposePrefill={proposePrefill}
           onProposePrefillConsumed={() => setProposePrefill(null)}
           onMutated={handleMutated}
+          reloadTick={reloadTick}
         />
       )}
-      {tab === "versions" && (
-        <VersionsSection key={`evolution-versions-${reloadTick}`} overview={overview} onRefresh={handleMutated} />
-      )}
+      {tab === "versions" && <VersionsSection overview={overview} onRefresh={handleMutated} />}
     </div>
   );
 }

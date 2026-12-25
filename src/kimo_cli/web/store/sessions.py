@@ -18,6 +18,7 @@ This design works well when:
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -27,11 +28,16 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, ValidationError
 
 from kimo_cli.metadata import WorkDirMeta, load_metadata
 from kimo_cli.session import Session as KimoCLISession
-from kimo_cli.session_state import SessionState, load_session_state, save_session_state
+from kimo_cli.session_state import (
+    STATE_FILE_NAME,
+    SessionState,
+    load_session_state,
+    save_session_state,
+)
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.models import Session
 from kimo_cli.wire.file import WireFile
@@ -119,8 +125,12 @@ def _derive_title_from_wire(session_dir: Path) -> str:
                         if user_input:
                             msg = Message(role="user", content=user_input)
                             text = msg.extract_text(" ")
-                            return shorten(fold_message_markup(text), width=300)
-                except (json.JSONDecodeError, AttributeError, TypeError):
+                            title = shorten(fold_message_markup(text), width=300)
+                            if title:
+                                return title
+                except (ValueError, AttributeError, TypeError):
+                    # ValidationError from Message(...) is a ValueError: one
+                    # malformed line must only skip itself, not abort the scan.
                     continue
     except Exception as e:
         logger.debug("Failed to extract session title: {err}", err=e)
@@ -207,11 +217,8 @@ def _build_kimo_session(entry: SessionIndexEntry) -> KimoCLISession:
     )
 
 
-def load_session_model_override(session_dir: Path) -> str | None:
-    """Read the per-session model override from ``session_config.json``.
-
-    Returns None when the file is missing, unreadable, or has no ``model`` key.
-    """
+def _read_session_config(session_dir: Path) -> dict[str, Any] | None:
+    """Read ``session_config.json`` for a session, or None when unavailable."""
     cfg_file = session_dir / "session_config.json"
     if not cfg_file.exists():
         return None
@@ -222,10 +229,38 @@ def load_session_model_override(session_dir: Path) -> str | None:
     except Exception as e:
         logger.debug("Failed to read config: {err}", err=e)
         return None
-    if not isinstance(cfg, dict):
+    return cast("dict[str, Any]", cfg) if isinstance(cfg, dict) else None
+
+
+def _model_override_from_config(cfg: dict[str, Any] | None) -> str | None:
+    if cfg is None:
         return None
-    model = cast("dict[str, Any]", cfg).get("model")
+    model = cfg.get("model")
     return model if isinstance(model, str) and model else None
+
+
+def _agent_name_from_config(cfg: dict[str, Any] | None) -> str | None:
+    if cfg is None:
+        return None
+    name = cfg.get("agent_name")
+    if isinstance(name, str) and name:
+        return name
+    spec = cfg.get("agent_spec_path")
+    if not isinstance(spec, str) or not spec:
+        return None
+    parent = Path(spec).parent
+    # Only the built-in layout encodes the name in the directory.
+    if parent.name == "agents":
+        return None
+    return parent.name or None
+
+
+def load_session_model_override(session_dir: Path) -> str | None:
+    """Read the per-session model override from ``session_config.json``.
+
+    Returns None when the file is missing, unreadable, or has no ``model`` key.
+    """
+    return _model_override_from_config(_read_session_config(session_dir))
 
 
 def load_session_agent_name(session_dir: Path) -> str | None:
@@ -238,33 +273,13 @@ def load_session_agent_name(session_dir: Path) -> str | None:
     is ``"agents"`` for every user/project agent. Sessions created before that
     key existed fall back to the built-in layout.
     """
-    cfg_file = session_dir / "session_config.json"
-    if not cfg_file.exists():
-        return None
-    try:
-        import json
-
-        cfg: Any = json.loads(cfg_file.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.debug("Failed to read config: {err}", err=e)
-        return None
-    if not isinstance(cfg, dict):
-        return None
-    name = cast("dict[str, Any]", cfg).get("agent_name")
-    if isinstance(name, str) and name:
-        return name
-    spec = cast("dict[str, Any]", cfg).get("agent_spec_path")
-    if not isinstance(spec, str) or not spec:
-        return None
-    parent = Path(spec).parent
-    # Only the built-in layout encodes the name in the directory.
-    if parent.name == "agents":
-        return None
-    return parent.name or None
+    return _agent_name_from_config(_read_session_config(session_dir))
 
 
 def _build_joint_session(entry: SessionIndexEntry) -> JointSession:
     kimo_session = _build_kimo_session(entry)
+    # Read session_config.json once per session instead of once per field.
+    cfg = _read_session_config(entry.session_dir)
     return JointSession(
         session_id=entry.session_id,
         title=entry.title,
@@ -276,8 +291,8 @@ def _build_joint_session(entry: SessionIndexEntry) -> JointSession:
         kimo_cli_session=kimo_session,
         archived=entry.state.archived,
         owner_id=entry.state.owner_id,
-        model=load_session_model_override(entry.session_dir),
-        agent_name=load_session_agent_name(entry.session_dir),
+        model=_model_override_from_config(cfg),
+        agent_name=_agent_name_from_config(cfg),
     )
 
 
@@ -350,6 +365,35 @@ AUTO_ARCHIVE_INTERVAL = 300.0  # Run auto-archive at most once every 5 minutes
 _auto_archive_lock = threading.Lock()
 
 
+def _load_state_for_archive(session_dir: Path) -> SessionState | None:
+    """Load session state for an archive write, or None when it must not be written.
+
+    ``load_session_state`` falls back to blank defaults when an existing state
+    file is unreadable; writing those defaults back with ``archived=True``
+    would wipe the session's owner, todos and custom title. A missing file is a
+    normal legacy session and still gets defaults; an existing file that
+    cannot be parsed is skipped until it is repaired.
+    """
+    state_file = session_dir / STATE_FILE_NAME
+    try:
+        # A broken symlink fails exists() but is still an existing entry that
+        # must not be silently replaced with defaults.
+        if state_file.exists() or state_file.is_symlink():
+            try:
+                payload: Any = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                return None
+            if not isinstance(payload, dict):
+                return None
+            try:
+                SessionState.model_validate(payload)
+            except ValidationError:
+                return None
+    except OSError:
+        return None
+    return load_session_state(session_dir)
+
+
 def run_auto_archive() -> int:
     """Run auto-archive on old sessions.
 
@@ -372,53 +416,78 @@ def run_auto_archive() -> int:
         archived_count = 0
         failed_count = 0
 
-        # Load fresh index (bypass cache to get current state)
-        entries = _build_sessions_index()
+        try:
+            # Load fresh index (bypass cache to get current state)
+            entries = _build_sessions_index()
+        except Exception as exc:
+            # A scan failure must not escape this pass: it runs inside the
+            # session-list request, and the throttle below still advances so
+            # the next GET does not rescan immediately.
+            logger.warning("Auto-archive scan failed: {err}", err=exc)
+            entries = []
 
-        for entry in entries:
-            if not _should_auto_archive(entry.last_updated, entry.state):
-                continue
-            if not entry.context_file.exists():
-                # Deleted between the index scan and this pass. Never
-                # resurrect a removed session by writing state for it.
-                continue
-            if not entry.session_dir.is_dir():
-                # Legacy layout: the context file sits directly below the
-                # sessions root and the per-session directory may not exist
-                # yet. Create it so the archived flag has somewhere to live;
-                # the legacy context stays where it is.
+        try:
+            for entry in entries:
+                # Per-session isolation: one unexpected error (a race between
+                # exists() and stat(), a pathlib error, ...) is recorded and
+                # skipped instead of aborting the whole pass.
                 try:
-                    entry.session_dir.mkdir(parents=True, exist_ok=True)
-                except OSError:
+                    if not _should_auto_archive(entry.last_updated, entry.state):
+                        continue
+                    if not entry.context_file.exists():
+                        # Deleted between the index scan and this pass. Never
+                        # resurrect a removed session by writing state for it.
+                        continue
+                    if not entry.session_dir.is_dir():
+                        # Legacy layout: the context file sits directly below
+                        # the sessions root and the per-session directory may
+                        # not exist yet. Create it so the archived flag has
+                        # somewhere to live; the legacy context stays where it
+                        # is.
+                        entry.session_dir.mkdir(parents=True, exist_ok=True)
+                    # Re-read the state right before writing: a rename,
+                    # unarchive, or exemption that landed after the index scan
+                    # must win over the scan's stale copy.
+                    fresh_state = _load_state_for_archive(entry.session_dir)
+                    if fresh_state is None:
+                        failed_count += 1
+                        logger.warning(
+                            "Auto-archive skipped for session {id}: state file is unreadable",
+                            id=entry.session_id,
+                        )
+                        continue
+                    if not _should_auto_archive(entry.last_updated, fresh_state):
+                        continue
+                    fresh_state.archived = True
+                    fresh_state.archived_at = time.time()
+                    save_session_state(fresh_state, entry.session_dir)
+                except Exception as exc:
+                    vanished = False
+                    try:
+                        vanished = not entry.context_file.exists()
+                    except OSError:
+                        vanished = True
+                    if not vanished:
+                        # A genuine failure, not a delete race. Record it and
+                        # keep going: one unwritable session must not abort the
+                        # whole pass — a re-raise both 500s the session-list
+                        # request and, by leaving the throttle timestamp
+                        # untouched, turns every subsequent GET into another
+                        # full scan.
+                        failed_count += 1
+                        logger.warning(
+                            "Auto-archive failed for session {id}: {err}",
+                            id=entry.session_id,
+                            err=exc,
+                        )
+                    # Otherwise the session vanished mid-run; nothing left to archive.
                     continue
-            # Re-read the state right before writing: a rename, unarchive,
-            # or exemption that landed after the index scan must win over
-            # the scan's stale copy.
-            try:
-                fresh_state = load_session_state(entry.session_dir)
-                if not _should_auto_archive(entry.last_updated, fresh_state):
-                    continue
-                fresh_state.archived = True
-                fresh_state.archived_at = time.time()
-                save_session_state(fresh_state, entry.session_dir)
-            except OSError as exc:
-                if entry.context_file.exists():
-                    # A genuine write failure, not a delete race. Record it
-                    # and keep going: one unwritable session must not abort
-                    # the whole pass — this runs inside the session-list
-                    # request, and a re-raise both 500s that request and,
-                    # by leaving the throttle timestamp untouched, turns
-                    # every subsequent GET into another full scan.
-                    failed_count += 1
-                    logger.warning(
-                        "Auto-archive failed for session {id}: {err}",
-                        id=entry.session_id,
-                        err=exc,
-                    )
-                    continue
-                # The session vanished mid-run; nothing left to archive.
-                continue
-            archived_count += 1
+                archived_count += 1
+        finally:
+            # Set on every completed pass, including one with per-session
+            # failures: those are logged above, and retrying them is the next
+            # throttled run's job, not every session-list request's.
+            _last_auto_archive_time = now
 
         if failed_count:
             logger.warning(
@@ -431,10 +500,6 @@ def run_auto_archive() -> int:
         if archived_count > 0:
             invalidate_sessions_cache()
 
-        # Set on every completed pass, including one with per-session
-        # failures: those are logged above, and retrying them is the next
-        # throttled run's job, not every session-list request's.
-        _last_auto_archive_time = now
         return archived_count
     finally:
         _auto_archive_lock.release()
@@ -492,6 +557,19 @@ def load_all_sessions_cached() -> list[JointSession]:
         return list(_sessions_cache)
 
 
+def _entry_matches_query(entry: SessionIndexEntry, query_text: str) -> bool:
+    """Whether a session matches a lower-cased query.
+
+    The placeholder title is not a real title: matching it would make every
+    untitled session (or every session when the query is "untitled") a hit,
+    and would stop its wire title from ever being derived.
+    """
+    title = entry.title or ""
+    if title and title != "Untitled" and query_text in title.lower():
+        return True
+    return query_text in (entry.work_dir or "").lower()
+
+
 def load_sessions_page(
     *,
     limit: int = 100,
@@ -534,11 +612,9 @@ def load_sessions_page(
     if has_query:
         matched_entries: list[SessionIndexEntry] = []
         for entry in entries:
-            if not (
-                query_text in entry.title.lower() or query_text in (entry.work_dir or "").lower()
-            ):
+            if not _entry_matches_query(entry, query_text):
                 _ensure_title(entry, refresh=True)
-            if query_text in entry.title.lower() or query_text in (entry.work_dir or "").lower():
+            if _entry_matches_query(entry, query_text):
                 matched_entries.append(entry)
         entries = matched_entries
 

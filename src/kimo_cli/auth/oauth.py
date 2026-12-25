@@ -48,7 +48,12 @@ KEYRING_SERVICE = "OpenKimo"
 def _refresh_threshold(expires_in: float) -> float:
     """Return the dynamic refresh threshold in seconds."""
     if expires_in > 0:
-        return max(MIN_REFRESH_THRESHOLD_SECONDS, expires_in * REFRESH_THRESHOLD_RATIO)
+        threshold = max(MIN_REFRESH_THRESHOLD_SECONDS, expires_in * REFRESH_THRESHOLD_RATIO)
+        # Never let the floor exceed the token lifetime: a token that lives
+        # <= MIN_REFRESH_THRESHOLD_SECONDS would otherwise be inside the
+        # refresh window the moment it is issued and be refreshed on every
+        # check.
+        return min(threshold, expires_in * 0.8)
     return MIN_REFRESH_THRESHOLD_SECONDS
 
 
@@ -75,13 +80,33 @@ class OAuthToken:
 
     @classmethod
     def from_response(cls, payload: dict[str, Any]) -> OAuthToken:
-        expires_in = float(payload["expires_in"])
+        """Parse a token endpoint response, rejecting unusable credentials.
+
+        ``refresh_token`` and ``scope`` may be omitted by the server (RFC 6749
+        §5.1/§6); callers fill in the previous values. A JSON ``null`` or a
+        non-string ``access_token`` is an error rather than the literal
+        ``"None"`` credential.
+        """
+        if not isinstance(payload, dict):
+            raise OAuthError("Invalid token response: expected a JSON object.")
+        access_token = payload.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise OAuthError("Invalid token response: missing access_token.")
+        try:
+            expires_in = float(payload.get("expires_in") or 0)
+        except (TypeError, ValueError) as exc:
+            raise OAuthError("Invalid token response: non-numeric expires_in.") from exc
+        if expires_in < 0:
+            expires_in = 0.0
+        refresh_token = payload.get("refresh_token")
+        scope = payload.get("scope")
+        token_type = payload.get("token_type")
         return cls(
-            access_token=str(payload["access_token"]),
-            refresh_token=str(payload["refresh_token"]),
+            access_token=access_token,
+            refresh_token=refresh_token if isinstance(refresh_token, str) else "",
             expires_at=time.time() + expires_in,
-            scope=str(payload["scope"]),
-            token_type=str(payload["token_type"]),
+            scope=scope if isinstance(scope, str) else "",
+            token_type=token_type if isinstance(token_type, str) else "Bearer",
             expires_in=expires_in,
         )
 
@@ -356,7 +381,13 @@ def _load_from_keyring(key: str) -> OAuthToken | None:
     if not isinstance(payload, dict):
         return None
     payload = cast(dict[str, Any], payload)
-    return OAuthToken.from_dict(payload)
+    try:
+        return OAuthToken.from_dict(payload)
+    except (ValueError, TypeError) as exc:
+        # A broken field value (e.g. a non-numeric expires_at) must read as
+        # "no stored token", not crash manager construction.
+        logger.warning("Failed to parse token from keyring: {error}", error=exc)
+        return None
 
 
 def _delete_from_keyring(key: str) -> None:
@@ -372,12 +403,13 @@ def _load_from_file(key: str) -> OAuthToken | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        if not isinstance(payload, dict):
+            return None
+        return OAuthToken.from_dict(cast(dict[str, Any], payload))
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, OSError):
+        # Non-UTF-8 bytes (UnicodeDecodeError) and corrupted field values
+        # (ValueError/TypeError from float()) must read as "no stored token".
         return None
-    if not isinstance(payload, dict):
-        return None
-    payload = cast(dict[str, Any], payload)
-    return OAuthToken.from_dict(payload)
 
 
 def _save_to_file(key: str, token: OAuthToken) -> None:
@@ -460,9 +492,17 @@ async def refresh_token(refresh_token: str, *, max_retries: int = 3) -> OAuthTok
                 status = response.status
                 data: dict[str, Any]
                 try:
-                    data = await response.json(content_type=None)
-                except (json.JSONDecodeError, aiohttp.ContentTypeError):
-                    data = {}
+                    parsed = await response.json(content_type=None)
+                except (
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    aiohttp.ContentTypeError,
+                ):
+                    parsed = {}
+                # A gateway may answer with valid JSON that is not an object
+                # (null, [], "Bad Gateway"); treat that as no body so the
+                # status handling below stays on the retryable path.
+                data = parsed if isinstance(parsed, dict) else {}
             if status in (401, 403):
                 raise OAuthUnauthorized(
                     data.get("error_description") or "Token refresh unauthorized."
@@ -472,7 +512,12 @@ async def refresh_token(refresh_token: str, *, max_retries: int = 3) -> OAuthTok
                 if status in _RETRYABLE_REFRESH_STATUSES:
                     raise _RetryableRefreshError(desc)
                 raise OAuthError(desc)
-            return OAuthToken.from_response(data)
+            token = OAuthToken.from_response(data)
+            if not token.refresh_token:
+                # RFC 6749 §6: the server may omit the refresh token when it
+                # does not rotate it; keep using the one we sent.
+                token.refresh_token = refresh_token
+            return token
         except OAuthUnauthorized:
             raise
         except (aiohttp.ClientError, TimeoutError, OSError, _RetryableRefreshError) as exc:
@@ -660,8 +705,10 @@ class OAuthManager:
         finally:
             stop_event.set()
             refresh_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await refresh_task
+            # Collect the cancelled task without suppressing cancellation of
+            # the caller: `suppress(CancelledError)` around `await refresh_task`
+            # would also swallow an outer cancellation arriving here.
+            await asyncio.gather(refresh_task, return_exceptions=True)
 
     async def _refresh_tokens(
         self,
@@ -770,6 +817,9 @@ class OAuthManager:
 
                     track("oauth_refresh", success=False, reason="network_or_other")
                     return
+                if not refreshed.scope:
+                    # RFC 6749 §5.1: `scope` is optional when unchanged.
+                    refreshed.scope = current.scope
                 self._clear_rejected_refresh_token(ref)
                 save_tokens(ref, refreshed)
                 self._cache_access_token(ref, refreshed)
