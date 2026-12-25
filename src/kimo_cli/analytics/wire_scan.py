@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,8 @@ def iter_wire_events(
     wire_path: Path,
     *,
     line_filter: Callable[[str], bool] | None = None,
+    deadline: float | None = None,
+    check_abort: Callable[[], bool] | None = None,
 ) -> Iterator[tuple[float, str, dict[str, Any], str]]:
     """Yield ``(timestamp, event_type, payload, origin)`` from one wire log.
 
@@ -83,13 +86,23 @@ def iter_wire_events(
 
     Malformed lines — including a torn final line from a session that is still
     being written — are skipped silently rather than aborting the scan.
+
+    *deadline* (a ``time.time()`` value) and *check_abort* let a caller stop in
+    the middle of a large file instead of only between files: the generator
+    simply returns, leaving the caller with the events read so far.
     """
     try:
         handle = wire_path.open("rb")
     except OSError:
         return
+    lines_read = 0
     with handle as f:
         while True:
+            if check_abort is not None and check_abort():
+                return
+            if deadline is not None and (lines_read & 0x3F) == 0 and time.time() >= deadline:
+                return
+            lines_read += 1
             try:
                 raw_line = next(f)
             except StopIteration:

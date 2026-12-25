@@ -4,7 +4,10 @@ import json
 import os
 import re
 import tempfile
-from contextlib import suppress
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Literal, Self
 
@@ -396,6 +399,15 @@ class Config(BaseModel):
         ),
     )
     default_plan_mode: bool = Field(default=False, description="Default plan mode for new sessions")
+    wiki_remote_roots: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Remote (non-local KaoS) POSIX path prefixes that map to the managed "
+            "Wiki. Remote file-tool mutations under these roots are blocked like "
+            "the local Wiki root. Empty by default: remote filesystems cannot "
+            "alias the local Wiki unless deployment wiring maps a root here."
+        ),
+    )
     default_editor: str = Field(
         default="",
         description="Default external editor command (e.g. 'vim', 'code --wait')",
@@ -661,6 +673,90 @@ def load_config_from_string(config_string: str) -> Config:
     return config
 
 
+# Per-path reentrant thread locks and depth counters keyed by thread, used by
+# ``config_file_lock``. They serialize threads inside this process while the
+# OS-level advisory lock serializes separate processes (CLI, web server, the
+# packaged desktop menu-bar app).
+_config_lock_registry_guard = threading.Lock()
+_config_lock_registry: dict[Path, threading.RLock] = {}
+_config_lock_state = threading.local()
+
+
+@contextmanager
+def config_file_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive advisory lock covering a whole config read-modify-write.
+
+    Every writer of ``config.toml`` (``save_config``, the web config API, and
+    the packaged app's ``configtoml`` mutators) shares this helper so a CLI
+    and a web/desktop process cannot interleave their load -> mutate -> save
+    and silently drop each other's update. The lock is a sidecar ``<name>.lock``
+    file, so it never disturbs the atomic rename that replaces the config
+    itself. Reentrant within the same thread.
+    """
+    key = path.expanduser().resolve()
+    with _config_lock_registry_guard:
+        rlock = _config_lock_registry.setdefault(key, threading.RLock())
+    depths: dict[Path, int] = getattr(_config_lock_state, "depths", None)
+    if depths is None:
+        depths = {}
+        _config_lock_state.depths = depths
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            depths[key] -= 1
+        return
+
+    with rlock:
+        lock_path = key.with_name(key.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _acquire_os_lock(fd)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
+        finally:
+            try:
+                _release_os_lock(fd)
+            finally:
+                os.close(fd)
+
+
+def _acquire_os_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                time.sleep(0.05)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _release_os_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        with suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def save_config(config: Config, config_file: Path | None = None):
     """
     Save configuration to config file.
@@ -681,7 +777,8 @@ def save_config(config: Config, config_file: Path | None = None):
         text = json.dumps(config_data, ensure_ascii=False, indent=2)
     else:
         text = tomlkit.dumps(config_data)  # type: ignore[reportUnknownMemberType]
-    _write_text_atomic(config_file, text)
+    with config_file_lock(config_file):
+        _write_text_atomic(config_file, text)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:

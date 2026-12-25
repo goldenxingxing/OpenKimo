@@ -52,10 +52,12 @@ def test_network_mode_still_restricts_open_in(monkeypatch: pytest.MonkeyPatch) -
     try:
         run_vis_server(open_browser=False, host="0.0.0.0")
         assert os.environ[_ENV] == "1"
+        assert os.environ["KIMO_VIS_RESTRICT_REMOTE_WRITES"] == "1"
     finally:
-        # The server intentionally leaves the public-mode flag in the process
-        # environment; restore it so later create_app() calls stay unaffected.
+        # The server intentionally leaves the public-mode flags in the process
+        # environment; restore them so later create_app() calls stay unaffected.
         os.environ.pop(_ENV, None)
+        os.environ.pop("KIMO_VIS_RESTRICT_REMOTE_WRITES", None)
 
 
 def _post_open_in(client: TestClient, headers: dict[str, str] | None = None) -> Any:

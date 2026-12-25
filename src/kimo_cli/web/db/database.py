@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import secrets
 import sqlite3
@@ -23,7 +24,15 @@ from kimo_cli.share import get_share_dir as _get_share_dir
 # passlib-or-fallback dance. Two copies meant the fallback could be fixed in
 # one of them and left weak in the other — and this is the copy that hashes the
 # very first admin password.
-from kimo_cli.web.db.crud import hash_password as _hash_password
+from kimo_cli.web.db.crud import (
+    PROVENANCE_BOOTSTRAP,
+    PROVENANCE_CREATED,
+    PROVENANCE_LEGACY,
+    PROVENANCE_LOCAL_OWNER,
+)
+from kimo_cli.web.db.crud import (
+    hash_password as _hash_password,
+)
 
 
 def _get_db_path() -> Path:
@@ -31,16 +40,39 @@ def _get_db_path() -> Path:
     return share_dir / "users.db"
 
 
-_CREATE_USERS_TABLE = """
+_CREATE_USERS_TABLE = f"""
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
     is_active INTEGER NOT NULL DEFAULT 1,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    provenance TEXT NOT NULL DEFAULT '{PROVENANCE_CREATED}'
 );
 """
+
+
+def _ensure_users_provenance_column(conn: sqlite3.Connection) -> None:
+    """Add ``users.provenance`` to databases created before the column existed.
+
+    Old rows are marked ``legacy`` — their origin is unknowable — except a
+    ``local`` row that is already an admin, which can only have come from the
+    local-owner bootstrap and is marked ``local_owner`` so existing desktop
+    installs keep working.  A non-admin ``local`` row stays ``legacy`` and is
+    refused (not elevated) by :func:`ensure_local_owner`.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "provenance" in columns:
+        return
+    conn.execute(
+        f"ALTER TABLE users ADD COLUMN provenance TEXT NOT NULL DEFAULT '{PROVENANCE_LEGACY}'"
+    )
+    conn.execute(
+        "UPDATE users SET provenance = ? WHERE username = 'local' AND role = 'admin'",
+        (PROVENANCE_LOCAL_OWNER,),
+    )
+
 
 _CREATE_USER_SESSIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -124,6 +156,7 @@ def init_db() -> None:
         conn.execute(_CREATE_USERS_TABLE)
         conn.execute(_CREATE_USER_SESSIONS_TABLE)
         conn.execute(_CREATE_BRANDING_TABLE)
+        _ensure_users_provenance_column(conn)
         conn.commit()
 
         # Create default admin only when table is empty. The emptiness check
@@ -159,10 +192,19 @@ def init_db() -> None:
                 password_hash = _hash_password(initial_password)
                 conn.execute(
                     """
-                    INSERT INTO users (id, username, password_hash, role, is_active, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO users
+                        (id, username, password_hash, role, is_active, created_at, provenance)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (admin_id, "admin", password_hash, "admin", 1, time.time()),
+                    (
+                        admin_id,
+                        "admin",
+                        password_hash,
+                        "admin",
+                        1,
+                        time.time(),
+                        PROVENANCE_BOOTSTRAP,
+                    ),
                 )
             conn.commit()
         except BaseException:
@@ -201,6 +243,8 @@ def ensure_local_owner() -> dict[str, Any] | None:
     random password and the ``admin`` role.  Safe to call repeatedly.
     """
     with db_session() as conn:
+        _ensure_users_provenance_column(conn)
+        conn.commit()
         # The lookup and the insert must be one serialized write transaction:
         # workers sharing users.db would otherwise both miss the row and one
         # would lose on UNIQUE(username) instead of reusing the existing owner.
@@ -209,6 +253,16 @@ def ensure_local_owner() -> dict[str, Any] | None:
             row = conn.execute("SELECT * FROM users WHERE username = 'local'").fetchone()
             if row is not None:
                 user = dict(row)
+                if user.get("provenance") != PROVENANCE_LOCAL_OWNER:
+                    # An ordinary account called ``local`` must never be
+                    # promoted to the passwordless-ish desktop owner.
+                    logging.getLogger(__name__).warning(
+                        "Refusing to adopt existing user 'local' with provenance %r; "
+                        "it was not created by ensure_local_owner",
+                        user.get("provenance"),
+                    )
+                    conn.commit()
+                    return None
                 if not user.get("is_active") or user.get("role") != "admin":
                     conn.execute(
                         "UPDATE users SET role = 'admin', is_active = 1 WHERE id = ?",
@@ -221,8 +275,9 @@ def ensure_local_owner() -> dict[str, Any] | None:
             user_id = str(uuid.uuid4())
             conn.execute(
                 """
-                INSERT INTO users (id, username, password_hash, role, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO users
+                    (id, username, password_hash, role, is_active, created_at, provenance)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
@@ -231,6 +286,7 @@ def ensure_local_owner() -> dict[str, Any] | None:
                     "admin",
                     1,
                     time.time(),
+                    PROVENANCE_LOCAL_OWNER,
                 ),
             )
             conn.commit()

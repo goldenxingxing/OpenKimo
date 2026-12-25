@@ -20,13 +20,18 @@ from kimo_cli.utils.server import (
 )
 from kimo_cli.vis.api import sessions_router, statistics_router, system_router
 from kimo_cli.web.api.open_in import router as open_in_router
-from kimo_cli.web.auth import DEFAULT_ALLOWED_ORIGIN_REGEX
+from kimo_cli.web.auth import DEFAULT_ALLOWED_ORIGIN_REGEX, is_loopback_client
 
 STATIC_DIR = Path(__file__).parent / "static"
 GZIP_MINIMUM_SIZE = 1024
 GZIP_COMPRESSION_LEVEL = 6
 DEFAULT_PORT = 5495
 _ENV_RESTRICT_OPEN_IN = "KIMO_VIS_RESTRICT_OPEN_IN"
+#: Set by ``run_vis_server`` for a non-loopback bind.  On a shared-network
+#: deployment GETs stay open for viewing, but every write/import/delete route
+#: is restricted to loopback peers unless the operator explicitly overrides
+#: the flag.
+_ENV_RESTRICT_REMOTE_WRITES = "KIMO_VIS_RESTRICT_REMOTE_WRITES"
 
 
 def create_app() -> FastAPI:
@@ -34,6 +39,10 @@ def create_app() -> FastAPI:
     import os
 
     restrict_open_in = os.environ.get(_ENV_RESTRICT_OPEN_IN, "").strip().lower() in {
+        "1",
+        "true",
+    }
+    restrict_remote_writes = os.environ.get(_ENV_RESTRICT_REMOTE_WRITES, "").strip().lower() in {
         "1",
         "true",
     }
@@ -66,6 +75,7 @@ def create_app() -> FastAPI:
     )
 
     application.state.restrict_open_in = restrict_open_in
+    application.state.restrict_remote_writes = restrict_remote_writes
 
     @application.middleware("http")
     async def reject_cross_site_writes(request: Request, call_next: Any) -> Any:
@@ -84,6 +94,28 @@ def create_app() -> FastAPI:
                     {"detail": "Cross-origin requests are not allowed"},
                     status_code=403,
                 )
+        return await call_next(request)
+
+    @application.middleware("http")
+    async def restrict_remote_writes_to_loopback(request: Request, call_next: Any) -> Any:
+        # A non-loopback bind exposes the visualizer to the network.  Reading
+        # traces stays possible (that is the point of --network), but import
+        # and delete mutate the local installation, so only loopback clients
+        # may call them.  A loopback browser on the bind host keeps working.
+        if (
+            restrict_remote_writes
+            and request.method not in {"GET", "HEAD", "OPTIONS"}
+            and not is_loopback_client(request)
+        ):
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Write operations are restricted to loopback clients when the "
+                        "visualizer is exposed on a non-loopback address"
+                    )
+                },
+                status_code=403,
+            )
         return await call_next(request)
 
     application.include_router(sessions_router)
@@ -123,8 +155,12 @@ def run_vis_server(
 
     # Disable open-in API when exposed to the network (security).  Local mode
     # leaves an explicit user opt-out intact instead of overwriting it with "0".
+    # A non-loopback bind also restricts write/import/delete routes to loopback
+    # clients at the app level (see create_app); loopback binds leave an
+    # explicit operator setting untouched.
     if public_mode:
         os.environ[_ENV_RESTRICT_OPEN_IN] = "1"
+        os.environ[_ENV_RESTRICT_REMOTE_WRITES] = "1"
 
     # Build display hosts (same logic as kimo web)
     display_hosts: list[tuple[str, str]] = []

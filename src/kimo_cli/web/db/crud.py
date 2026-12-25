@@ -30,6 +30,19 @@ _STDLIB_SCHEMES = ("pbkdf2_sha256$", "sha256$")
 #: identically on the PBKDF2 fallback as on bcrypt.
 MAX_PASSWORD_BYTES = 72
 
+#: How a ``users`` row came to exist.  Recorded in ``users.provenance`` so the
+#: local-owner bootstrap can tell its own row apart from an ordinary account
+#: that happens to be named ``local`` (and therefore must never be elevated to
+#: admin just because its username matches).
+PROVENANCE_CREATED = "created"
+PROVENANCE_BOOTSTRAP = "bootstrap"
+PROVENANCE_LOCAL_OWNER = "local_owner"
+PROVENANCE_LEGACY = "legacy"
+
+#: Usernames reserved for internal bootstrap paths and never creatable through
+#: ordinary user creation.
+RESERVED_USERNAMES = frozenset({"local"})
+
 
 class PasswordTooLongError(ValueError):
     """A password over :data:`MAX_PASSWORD_BYTES` of UTF-8 was offered."""
@@ -190,17 +203,26 @@ def create_user(
     username: str,
     password: str,
     role: str = "user",
+    *,
+    provenance: str = PROVENANCE_CREATED,
 ) -> dict[str, Any]:
-    """Create a new user and return the resulting user dict."""
+    """Create a new user and return the resulting user dict.
+
+    ``local`` is reserved for :func:`ensure_local_owner`.  Letting an ordinary
+    create claim that username would make the local-owner bootstrap reuse (and
+    elevate) an attacker-chosen account instead of creating its own.
+    """
+    if username.strip().casefold() in RESERVED_USERNAMES:
+        raise ValueError(f"Username '{username.strip()}' is reserved")
     user_id = str(uuid.uuid4())
     password_hash = hash_password(password)
     now = time.time()
     db.execute(
         """
-        INSERT INTO users (id, username, password_hash, role, is_active, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO users (id, username, password_hash, role, is_active, created_at, provenance)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (user_id, username, password_hash, role, 1, now),
+        (user_id, username, password_hash, role, 1, now, provenance),
     )
     db.commit()
     user = get_user_by_id(db, user_id)

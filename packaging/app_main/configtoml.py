@@ -21,9 +21,11 @@ pruned entry — env's ``LLM_DEFAULT_PROVIDER`` re-seeds it on the next merge.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +77,26 @@ def _collect_referenced_providers(lines: list[str], keep_names: set[str]) -> set
     return referenced
 
 
+def _with_config_lock(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize a whole read-modify-write against other config.toml writers.
+
+    Delegates to ``kimo_cli.config.config_file_lock`` so the packaged app, the
+    CLI and the web server share one advisory lock protocol (sidecar
+    ``<config>.lock``). Imported lazily: this module is also imported where
+    only the standalone helpers are needed.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(path: Path, *args: Any, **kwargs: Any) -> Any:
+        from kimo_cli.config import config_file_lock
+
+        with config_file_lock(Path(path)):
+            return fn(path, *args, **kwargs)
+
+    return wrapper
+
+
+@_with_config_lock
 def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> None:
     """Drop ``[models.X]`` / ``[providers.X]`` blocks where X is not in
     ``keep_names``, and clear ``default_model`` if it points outside the set.
@@ -148,6 +170,7 @@ def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> Non
         raise
 
 
+@_with_config_lock
 def update_providers(path: Path, providers: list[dict[str, Any]]) -> None:
     """Upsert ``[providers.X]`` sections in ``config.toml`` from parsed
     ``LLM_PROVIDERS`` entries.
@@ -244,6 +267,7 @@ def update_providers(path: Path, providers: list[dict[str, Any]]) -> None:
         raise
 
 
+@_with_config_lock
 def update_models(path: Path, models: list[dict[str, Any]]) -> None:
     """Upsert ``[models.X]`` sections in ``config.toml`` from parsed
     ``LLM_PROVIDERS`` entries.
@@ -367,6 +391,7 @@ def update_models(path: Path, models: list[dict[str, Any]]) -> None:
         raise
 
 
+@_with_config_lock
 def set_default_model(path: Path, default: str) -> None:
     """Set the top-level ``default_model`` key in ``config.toml``.
 
@@ -450,6 +475,7 @@ def get_skipped_skill_dirs(path: Path) -> list[str]:
     return [str(v) for v in value]  # type: ignore[union-attr]
 
 
+@_with_config_lock
 def set_skipped_skill_dirs(path: Path, dirs: list[str]) -> None:
     """Set top-level ``skip_skill_dirs`` in ``config.toml``.
 
@@ -513,6 +539,7 @@ def get_compaction_ratio(path: Path) -> float:
     return value if 0.5 <= value <= 0.99 else DEFAULT_COMPACTION_RATIO
 
 
+@_with_config_lock
 def set_compaction_ratio(path: Path, ratio: float) -> None:
     """Set ``[loop_control] compaction_trigger_ratio`` in ``config.toml``.
 

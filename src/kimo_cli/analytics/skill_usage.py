@@ -467,11 +467,18 @@ def _turn_text(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _scan_session(session_dir: Path, *, static_roots: set[tuple[str, ...]]) -> dict[str, _Agg]:
+def _scan_session(
+    session_dir: Path,
+    *,
+    static_roots: set[tuple[str, ...]],
+    deadline: float | None = None,
+) -> tuple[dict[str, _Agg], bool]:
     """Aggregate one session's wire log into ``{skill_key: _Agg}``.
 
     Window filtering is applied by the caller so this result can be memoised
-    once and reused across different ``days`` values.
+    once and reused across different ``days`` values. Returns
+    ``(per_skill, aborted)``; *deadline* is drilled down into
+    ``wire_scan.iter_wire_events`` so a huge file cannot run past it.
     """
     per_skill: dict[str, _Agg] = defaultdict(_Agg)
     known_roots: set[tuple[str, ...]] = set()
@@ -481,7 +488,7 @@ def _scan_session(session_dir: Path, *, static_roots: set[tuple[str, ...]]) -> d
     session_id = session_dir.name
 
     for ts, ev_type, payload, origin in iter_wire_events(
-        session_dir / WIRE_FILENAME, line_filter=_line_filter
+        session_dir / WIRE_FILENAME, line_filter=_line_filter, deadline=deadline
     ):
         if ev_type == "ToolCall":
             fn = payload.get("function")
@@ -555,7 +562,8 @@ def _scan_session(session_dir: Path, *, static_roots: set[tuple[str, ...]]) -> d
             if kind == "flow":
                 agg.bump("flow", ts, day=day)
 
-    return dict(per_skill)
+    aborted = deadline is not None and time.time() >= deadline
+    return dict(per_skill), aborted
 
 
 def _owner_id(session_dir: Path) -> str | None:
@@ -617,19 +625,32 @@ def _prune_response_cache(now: float) -> None:
 
 
 def _memoised_scan(
-    session_dir: Path, stat: os.stat_result, static_roots: set[tuple[str, ...]]
-) -> dict[str, _Agg]:
+    session_dir: Path,
+    stat: os.stat_result,
+    static_roots: set[tuple[str, ...]],
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, _Agg], bool]:
+    """Return ``(per_skill, aborted)`` for one session, memoising complete scans.
+
+    A scan cut short by *deadline* holds only a prefix of the events, so it
+    must never enter the memo: that would make the partial result sticky for
+    the rest of the TTL even though the file is unchanged.
+    """
     key = (str(session_dir), stat.st_mtime_ns, stat.st_size, frozenset(static_roots))
-    cached = _file_memo.get(key)
-    if cached is not None:
-        _file_memo.move_to_end(key)
-        return cached
-    result = _scan_session(session_dir, static_roots=static_roots)
-    _file_memo[key] = result
-    _file_memo.move_to_end(key)
-    while len(_file_memo) > _MEMO_MAX:
-        _file_memo.popitem(last=False)
-    return result
+    with _cache_lock:
+        cached = _file_memo.get(key)
+        if cached is not None:
+            _file_memo.move_to_end(key)
+            return cached, False
+    result, aborted = _scan_session(session_dir, static_roots=static_roots, deadline=deadline)
+    if not aborted:
+        with _cache_lock:
+            _file_memo[key] = result
+            _file_memo.move_to_end(key)
+            while len(_file_memo) > _MEMO_MAX:
+                _file_memo.popitem(last=False)
+    return result, aborted
 
 
 # --------------------------------------------------------------------------
@@ -650,11 +671,12 @@ def build_skill_usage(
     in (rather than constructing one here) keeps the admin test hook that
     monkeypatches ``admin._skill_manager`` effective.
 
-    FastAPI runs this synchronous entry point in its threadpool, so scans and
-    cache resets are serialized to protect the shared response and file caches.
+    FastAPI runs this synchronous entry point in its threadpool. Only the
+    shared caches are guarded by ``_cache_lock``; the scan itself runs outside
+    it so a slow/huge scan does not block cache hits or another request's
+    cache reset.
     """
-    with _cache_lock:
-        return _build_skill_usage(days=days, refresh=refresh, manager=manager)
+    return _build_skill_usage(days=days, refresh=refresh, manager=manager)
 
 
 def _build_skill_usage(
@@ -670,7 +692,8 @@ def _build_skill_usage(
     if refresh:
         reset_cache()
     else:
-        cached = _response_cache.get(cache_key)
+        with _cache_lock:
+            cached = _response_cache.get(cache_key)
         if cached is not None and (started - cached[1]) < _CACHE_TTL:
             payload = dict(cached[0])
             payload["scanned"] = {**payload["scanned"], "cached": True}
@@ -707,8 +730,14 @@ def _build_skill_usage(
             continue
         sessions_read += 1
 
-        per_skill = _memoised_scan(session_dir, stat, static_roots)
+        per_skill, aborted = _memoised_scan(session_dir, stat, static_roots, deadline=deadline)
         if not per_skill:
+            if aborted:
+                truncated = True
+                logger.warning(
+                    "Skill usage scan exceeded {budget}s budget", budget=_SCAN_BUDGET_SEC
+                )
+                break
             continue
 
         # Reading state.json costs a syscall, so defer it until we know this
@@ -727,6 +756,11 @@ def _build_skill_usage(
                 user_counts[owner] += windowed.total("read") + windowed.total("slash")
             totals_by_skill[key].merge(windowed)
 
+        if aborted:
+            truncated = True
+            logger.warning("Skill usage scan exceeded {budget}s budget", budget=_SCAN_BUDGET_SEC)
+            break
+
     report = _render(
         totals_by_skill,
         user_counts=user_counts,
@@ -738,8 +772,9 @@ def _build_skill_usage(
         truncated=truncated,
         known=known,
     )
-    _prune_response_cache(started)
-    _response_cache[cache_key] = (report, started)
+    with _cache_lock:
+        _prune_response_cache(started)
+        _response_cache[cache_key] = (report, started)
     return dict(report)
 
 

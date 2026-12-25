@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -102,33 +101,12 @@ class ACPServer:
                 version=getattr(client_info, "version", None),
             )
 
-        # build the terminal-auth command for the AUTH_REQUIRED payload
-        command = sys.argv[0]
-
-        # Build terminal auth data for error response
-        terminal_args = ["login"]
-
-        # Build and cache auth methods for reuse in AUTH_REQUIRED errors
-        self._auth_methods = [
-            acp.schema.AuthMethod(
-                id="login",
-                name="Login with Kimo account",
-                description=(
-                    "Run `kimo login` command in the terminal, "
-                    "then follow the instructions to finish login."
-                ),
-                # Store auth data in field_meta for building AUTH_REQUIRED error
-                field_meta={
-                    "terminal-auth": {
-                        "command": command,
-                        "args": terminal_args,
-                        "label": "Kimo Login",
-                        "env": {},
-                        "type": "terminal",
-                    }
-                },
-            ),
-        ]
+        # Do not advertise a "login" AuthMethod: Kimo account login was
+        # removed with the Moonshot decoupling, so the method could never
+        # succeed and clients kept offering a dead terminal-auth flow. The
+        # ``authenticate("login")`` handler stays for clients that still call
+        # it, but ``initialize`` only lists auth methods that actually work.
+        self._auth_methods = []
 
         return acp.InitializeResponse(
             protocol_version=self.negotiated_version.protocol_version,

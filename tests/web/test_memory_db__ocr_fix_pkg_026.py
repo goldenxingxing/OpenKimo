@@ -242,8 +242,8 @@ def test_ensure_local_owner_waits_for_concurrent_insert(
     holder = sqlite3.connect(db_path, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")
     holder.execute(
-        "INSERT INTO users (id, username, password_hash, role, is_active, created_at) "
-        "VALUES ('peer-local', 'local', 'x', 'admin', 1, 0.0)"
+        "INSERT INTO users (id, username, password_hash, role, is_active, created_at, provenance) "
+        "VALUES ('peer-local', 'local', 'x', 'admin', 1, 0.0, 'local_owner')"
     )
     results: list[Any] = []
     errors: list[BaseException] = []

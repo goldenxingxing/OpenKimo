@@ -12,7 +12,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from kimo_cli import logger
-from kimo_cli.config import LLMModel, _write_text_atomic, get_config_file, load_config, save_config
+from kimo_cli.config import (
+    LLMModel,
+    _write_text_atomic,
+    config_file_lock,
+    get_config_file,
+    load_config,
+    save_config,
+)
 from kimo_cli.llm import (
     ALL_MODEL_CAPABILITIES,
     ModelCapability,
@@ -163,6 +170,9 @@ def _build_global_config(*, persist: bool = True) -> GlobalConfig:
     writing it back — used by the read endpoint in deployments that forbid
     config writes (``restrict_sensitive_apis``).
     """
+    if persist:
+        with _config_file_lock, config_file_lock(get_config_file()):
+            return _build_global_config_unlocked(persist=persist)
     with _config_file_lock:
         return _build_global_config_unlocked(persist=persist)
 
@@ -511,7 +521,7 @@ def _apply_global_config_update(request: UpdateGlobalConfigRequest) -> bool:
     PUT cannot interleave between the load and the save and silently drop one
     side's change. Returns whether the compaction ratio actually changed.
     """
-    with _config_file_lock:
+    with _config_file_lock, config_file_lock(get_config_file()):
         # Effective names first, then load. _build_global_config() merges
         # env-provided providers and models into config.toml and saves them, so a
         # config read before it is already stale — and the save at the end of this
@@ -685,7 +695,7 @@ def _write_config_toml(content: str) -> None:
             )
     from kimo_cli.config import load_config_from_string
 
-    with _config_file_lock:
+    with _config_file_lock, config_file_lock(get_config_file()):
         # Validate the config first
         load_config_from_string(content)
 
