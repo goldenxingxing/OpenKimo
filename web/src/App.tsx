@@ -70,6 +70,21 @@ const SIDEBAR_MIN_SIZE = 200;
 const SIDEBAR_DEFAULT_SIZE = 260;
 const SIDEBAR_ANIMATION_MS = 250;
 
+/**
+ * `createSession` rethrows a missing-directory failure without setting the
+ * global session error (so the create dialog can offer to make the folder).
+ * Paths without a dialog must catch it themselves.
+ */
+function isDirectoryNotFoundError(
+  error: unknown,
+): error is Error & { isDirectoryNotFound: true } {
+  return (
+    error instanceof Error &&
+    "isDirectoryNotFound" in error &&
+    (error as { isDirectoryNotFound?: boolean }).isDirectoryNotFound === true
+  );
+}
+
 function App() {
   // Initialize theme on app startup
   useTheme();
@@ -133,6 +148,7 @@ function App() {
     sessions,
     archivedSessions,
     selectedSessionId,
+    isLoading: isSessionsLoading,
     createSession,
     deleteSession,
     selectSession,
@@ -174,6 +190,17 @@ function App() {
     [sessions, archivedSessions, selectedSessionId],
   );
 
+  // Latest render values for async handlers that resume after an await: the
+  // snapshot captured when they started can already be stale by then.
+  const liveSessionsRef = useRef(sessions);
+  const liveArchivedSessionsRef = useRef(archivedSessions);
+  const liveSelectedSessionIdRef = useRef(selectedSessionId);
+  useEffect(() => {
+    liveSessionsRef.current = sessions;
+    liveArchivedSessionsRef.current = archivedSessions;
+    liveSelectedSessionIdRef.current = selectedSessionId;
+  }, [sessions, archivedSessions, selectedSessionId]);
+
   const sessionTitleOf = useCallback(
     (sessionId: string) => sessions.find((session) => session.sessionId === sessionId)?.title,
     [sessions],
@@ -193,28 +220,59 @@ function App() {
   // Create session dialog state (lifted to App for unified access)
   const [showCreateDialog, setShowCreateDialog] = useState(false);
 
-  // Auto-open create dialog or create session directly from URL params
-  useEffect(() => {
+  // Drop the one-shot URL action params once the action has been handled.
+  const stripActionParamsFromUrl = useCallback(() => {
     const params = new URLSearchParams(window.location.search);
-    const action = params.get("action");
-    if (action === "create") {
-      setShowCreateDialog(true);
-    } else if (action === "create-in-dir") {
-      const workDir = params.get("workDir");
-      if (workDir) {
-        createSession(workDir).catch(() => {
-          // Errors are already handled globally via sessionsError → toast
-        });
-      }
-    } else {
-      return;
-    }
     params.delete("action");
     params.delete("workDir");
     const url = new URL(window.location.href);
     url.search = params.toString();
     window.history.replaceState({}, "", url.toString());
-  }, [createSession]);
+  }, []);
+
+  // Auto-open create dialog or create session directly from URL params.
+  // Login updates `currentUser` in place without unmounting App, so this must
+  // wait for auth: firing createSession unauthenticated failed with a 401 and
+  // the stripped params lost the request for good.
+  useEffect(() => {
+    if (isAuthLoading || !currentUser) {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const action = params.get("action");
+    if (action === "create") {
+      setShowCreateDialog(true);
+      stripActionParamsFromUrl();
+    } else if (action === "create-in-dir") {
+      const workDir = params.get("workDir");
+      if (!workDir) {
+        stripActionParamsFromUrl();
+        return;
+      }
+      // Keep the params until the session exists: a failure stays retryable
+      // by reloading instead of vanishing without a trace.
+      createSession(workDir)
+        .then(() => {
+          stripActionParamsFromUrl();
+        })
+        .catch((error: unknown) => {
+          if (isDirectoryNotFoundError(error)) {
+            // There is no CreateSessionDialog on the URL path to offer making
+            // the folder, and the hook rethrows without setting sessionsError.
+            toast.error(t("sessions:createDir.title"), {
+              description: error.message,
+            });
+          }
+          // Other failures are surfaced through sessionsError → toast.
+        });
+    }
+  }, [
+    createSession,
+    currentUser,
+    isAuthLoading,
+    stripActionParamsFromUrl,
+    t,
+  ]);
 
   const handleOpenCreateDialog = useCallback(() => {
     setShowCreateDialog(true);
@@ -383,73 +441,137 @@ function App() {
   // bridge's "view conversation" jump) are not members of `sessions`, so the
   // existence check below would clear them on the next list refresh. Keep the
   // externally opened ids in sessionStorage so the check skips them (and so a
-  // reload with ?session= keeps working).
-  const isExternallyOpened = useCallback((sessionId: string) => {
-    try {
-      const ids = JSON.parse(
-        window.sessionStorage.getItem("kimo_external_sessions") ?? "[]",
-      );
-      return Array.isArray(ids) && ids.includes(sessionId);
-    } catch {
-      return false;
-    }
-  }, []);
+  // reload with ?session= keeps working). The entry is scoped to the signed-in
+  // user (sessionStorage survives logout/login in the same tab) and is dropped
+  // once a direct fetch proves the session is gone.
+  const externalSessionsStorageKey = useMemo(
+    () => `kimo_external_sessions:${currentUser?.user_id ?? ""}`,
+    [currentUser?.user_id],
+  );
 
-  const markExternallyOpened = useCallback((sessionId: string) => {
+  const readExternallyOpened = useCallback((): string[] => {
     try {
       const ids = JSON.parse(
-        window.sessionStorage.getItem("kimo_external_sessions") ?? "[]",
+        window.sessionStorage.getItem(externalSessionsStorageKey) ?? "[]",
       );
-      if (Array.isArray(ids) && !ids.includes(sessionId)) {
-        ids.push(sessionId);
-        window.sessionStorage.setItem("kimo_external_sessions", JSON.stringify(ids));
-      }
+      return Array.isArray(ids) ? (ids as string[]) : [];
     } catch {
-      // sessionStorage unavailable (private mode etc.) — the jump still works,
-      // only the reload-survival is lost.
+      return [];
     }
-  }, []);
+  }, [externalSessionsStorageKey]);
+
+  const writeExternallyOpened = useCallback(
+    (ids: string[]) => {
+      try {
+        if (ids.length === 0) {
+          window.sessionStorage.removeItem(externalSessionsStorageKey);
+          return;
+        }
+        window.sessionStorage.setItem(
+          externalSessionsStorageKey,
+          JSON.stringify(ids),
+        );
+      } catch {
+        // sessionStorage unavailable (private mode etc.) — the jump still works,
+        // only the reload-survival is lost.
+      }
+    },
+    [externalSessionsStorageKey],
+  );
+
+  const isExternallyOpened = useCallback(
+    (sessionId: string) => readExternallyOpened().includes(sessionId),
+    [readExternallyOpened],
+  );
+
+  const markExternallyOpened = useCallback(
+    (sessionId: string) => {
+      const ids = readExternallyOpened();
+      if (!ids.includes(sessionId)) {
+        writeExternallyOpened([...ids, sessionId]);
+      }
+    },
+    [readExternallyOpened, writeExternallyOpened],
+  );
+
+  const unmarkExternallyOpened = useCallback(
+    (sessionId: string) => {
+      const ids = readExternallyOpened();
+      if (ids.includes(sessionId)) {
+        writeExternallyOpened(ids.filter((id) => id !== sessionId));
+      }
+    },
+    [readExternallyOpened, writeExternallyOpened],
+  );
 
   // Validate session exists once session list loads, clear URL if not found
   useEffect(() => {
-    if (sessions.length === 0 || !selectedSessionId) {
+    if (!selectedSessionId) {
       return;
     }
 
-    if (isExternallyOpened(selectedSessionId)) {
+    const inLoadedLists =
+      sessions.some((s) => s.sessionId === selectedSessionId) ||
+      archivedSessions.some((s) => s.sessionId === selectedSessionId);
+    if (inLoadedLists) {
       return;
+    }
+
+    if (searchQuery.trim()) {
+      return;
+    }
+
+    // The lists are still settling (or a mutation is running): absence proves
+    // nothing. Keyed off the loading flags, not `sessions.length`: an empty
+    // active list is a valid loaded state (all archived / new account) whose
+    // bogus ?session= must still be validated.
+    if (isSessionsLoading || isLoadingMore || isLoadingArchived) {
+      return;
+    }
+
+    // Externally opened sessions (IM bridge jump) may never appear in the
+    // lists, so the exemption is still needed — but only as long as the
+    // session exists. Verify that one id directly and drop the exemption when
+    // the server no longer knows it, instead of bypassing validation forever.
+    if (isExternallyOpened(selectedSessionId)) {
+      let cancelled = false;
+      refreshSession(selectedSessionId).then((session) => {
+        if (cancelled || session) {
+          return;
+        }
+        unmarkExternallyOpened(selectedSessionId);
+        updateUrlWithSession(null);
+        selectSession("");
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
     // Archived sessions load asynchronously and paginated just like the
-    // active list: while that list is still loading, or has unloaded pages,
-    // a missing id proves nothing — a valid archived deep link would be
-    // wiped. Mirror the hasMoreSessions guard for the archived list.
-    if (
-      searchQuery.trim() ||
-      hasMoreSessions ||
-      isLoadingArchived ||
-      hasMoreArchivedSessions
-    ) {
+    // active list: while that list has unloaded pages, a missing id proves
+    // nothing — a valid archived deep link would be wiped. Mirror the
+    // hasMoreSessions guard for the archived list.
+    if (hasMoreSessions || hasMoreArchivedSessions) {
       return;
     }
 
-    const sessionExists =
-      sessions.some((s) => s.sessionId === selectedSessionId) ||
-      archivedSessions.some((s) => s.sessionId === selectedSessionId);
-    if (!sessionExists) {
-      updateUrlWithSession(null);
-      selectSession("");
-    }
+    updateUrlWithSession(null);
+    selectSession("");
   }, [
     sessions,
     archivedSessions,
     selectedSessionId,
     selectSession,
+    refreshSession,
+    isSessionsLoading,
+    isLoadingMore,
+    isLoadingArchived,
     hasMoreSessions,
     hasMoreArchivedSessions,
-    isLoadingArchived,
     searchQuery,
     isExternallyOpened,
+    unmarkExternallyOpened,
   ]);
 
   // Update URL when selected session changes. This effect needs its own
@@ -467,14 +589,16 @@ function App() {
     updateUrlWithSession(selectedSessionId || null);
   }, [selectedSessionId]);
 
-  // Show toast notifications for errors
+  // Show toast notifications for errors (only once someone is signed in: the
+  // unauthenticated initial fetch of useSessions 401s and would pop an error
+  // toast on the login page).
   useEffect(() => {
-    if (sessionsError) {
+    if (sessionsError && currentUser) {
       toast.error(t("toasts:session.errorTitle"), {
         description: sessionsError,
       });
     }
-  }, [sessionsError, t]);
+  }, [sessionsError, currentUser, t]);
 
   const handleStreamStatusChange = useCallback((nextStatus: ChatStatus) => {
     setStreamStatus(nextStatus);
@@ -518,9 +642,20 @@ function App() {
 
   const handleCreateSessionInDir = useCallback(
     async (workDir: string) => {
-      await createSession(workDir);
+      try {
+        await createSession(workDir);
+      } catch (error) {
+        // The caller is a plain onClick, so a rejection here would escape as an
+        // unhandled rejection. Other errors already reach the global toast via
+        // sessionsError; a missing directory is rethrown silently by the hook.
+        if (isDirectoryNotFoundError(error)) {
+          toast.error(t("sessions:createDir.title"), {
+            description: error.message,
+          });
+        }
+      }
     },
-    [createSession],
+    [createSession, t],
   );
 
   const handleDeleteSession = useCallback(
@@ -535,6 +670,37 @@ function App() {
       return deleted;
     },
     [deleteSession],
+  );
+
+  // Bulk delete goes straight to the hook, so the deleted sessions' prompt
+  // queues would otherwise outlive them in the Zustand store. Only sessions
+  // that actually went away lose their queue: on a partial failure the hook
+  // removes the successful ids and then throws, so wait for that state to
+  // commit and spare whatever is still in the lists.
+  const handleBulkDeleteSessions = useCallback(
+    async (sessionIds: string[]): Promise<number> => {
+      const forgetQueues = (ids: string[]) => {
+        const store = useQueueStore.getState();
+        for (const id of ids) {
+          store.forgetSessionQueue(id);
+        }
+      };
+      try {
+        const deletedCount = await bulkDeleteSessions(sessionIds);
+        forgetQueues(sessionIds);
+        return deletedCount;
+      } catch (error) {
+        await new Promise((resolve) => {
+          window.setTimeout(resolve, 0);
+        });
+        const isStillAlive = (id: string) =>
+          liveSessionsRef.current.some((s) => s.sessionId === id) ||
+          liveArchivedSessionsRef.current.some((s) => s.sessionId === id);
+        forgetQueues(sessionIds.filter((id) => !isStillAlive(id)));
+        throw error;
+      }
+    },
+    [bulkDeleteSessions],
   );
 
   const [showImBridge, setShowImBridge] = useState(false);
@@ -600,6 +766,18 @@ function App() {
   );
   // session_id -> startedAt (ms epoch); for the 90s safety timeout
   const archiveStartedAtRef = useRef<Map<string, number>>(new Map());
+  // session_id -> when its failure was recorded (ms epoch), so a later
+  // successful archive can clear a stale red dot.
+  const archiveErrorAtRef = useRef<Map<string, number>>(new Map());
+
+  const clearArchiveError = useCallback((sessionId: string) => {
+    setArchiveErrors((prev) => {
+      if (!prev.has(sessionId)) return prev;
+      const next = new Map(prev);
+      next.delete(sessionId);
+      return next;
+    });
+  }, []);
 
   // SSE: completion / failure events from background archive jobs
   const memoryEventHandler = useCallback(
@@ -615,6 +793,11 @@ function App() {
         // Refetch summaries for every completion — another tab's archive
         // should still surface in the sidebar dot.
         refreshRecentSummaries();
+        // A completion clears a prior error even when this client did not
+        // launch the archive (a timed-out job that finished late, another
+        // tab's job): else the error outranks the archived timestamp and the
+        // session stays stuck on the red dot.
+        clearArchiveError(sessionId);
       }
       if (!startedHere) return;
       setArchiveInFlight((prev) => {
@@ -624,20 +807,15 @@ function App() {
         return next;
       });
       if (event.type === "archive.completed") {
-        setArchiveErrors((prev) => {
-          if (!prev.has(sessionId)) return prev;
-          const next = new Map(prev);
-          next.delete(sessionId);
-          return next;
-        });
         toast.success(t("toasts:memory.savedTitle"));
       } else {
         const message = event.error || t("toasts:memory.fallbackError");
+        archiveErrorAtRef.current.set(sessionId, Date.now());
         setArchiveErrors((prev) => new Map(prev).set(sessionId, message));
         toast.error(message);
       }
     },
-    [refreshRecentSummaries, t],
+    [refreshRecentSummaries, clearArchiveError, t],
   );
   useMemoryEvents(memoryEventHandler);
 
@@ -681,6 +859,7 @@ function App() {
         }
         return changed ? next : prev;
       });
+      for (const sid of stuck) archiveErrorAtRef.current.set(sid, now);
       setArchiveErrors((prev) => {
         const next = new Map(prev);
         for (const sid of stuck) {
@@ -691,6 +870,61 @@ function App() {
     }, 15_000);
     return () => window.clearInterval(interval);
   }, []);
+
+  // A successful archive discovered by polling (auto-archives from compaction /
+  // session_end arrive through no SSE event) clears a stale error when its
+  // summary is newer than the failure.
+  useEffect(() => {
+    if (archiveErrors.size === 0) return;
+    setArchiveErrors((prev) => {
+      let next: Map<string, string> | null = null;
+      for (const sessionId of prev.keys()) {
+        const failedAt = archiveErrorAtRef.current.get(sessionId);
+        const archivedAt = lastArchivedBySession.get(sessionId);
+        if (
+          failedAt !== undefined &&
+          archivedAt !== undefined &&
+          archivedAt >= failedAt / 1000
+        ) {
+          if (!next) next = new Map(prev);
+          next.delete(sessionId);
+        }
+      }
+      return next ?? prev;
+    });
+  }, [archiveErrors, lastArchivedBySession]);
+
+  // Login/logout happen in place: App never remounts, so state kept across the
+  // auth gate leaks from one user to the next. Clear what the previous user
+  // left behind and refetch the lists for the new one (the initial list load
+  // ran unauthenticated when the page was opened signed out).
+  const previousUserIdRef = useRef<string | null>(currentUser?.user_id ?? null);
+  useEffect(() => {
+    const userId = currentUser?.user_id ?? null;
+    const previousUserId = previousUserIdRef.current;
+    if (previousUserId === userId) {
+      return;
+    }
+    previousUserIdRef.current = userId;
+    if (previousUserId !== null) {
+      selectSession("");
+      setArchiveInFlight(new Set());
+      setArchiveErrors(new Map());
+      archiveErrorAtRef.current.clear();
+      archiveStartedAtRef.current.clear();
+      setDraftModel(null);
+      setShowImBridge(false);
+    }
+    if (userId !== null) {
+      refreshSessions();
+      refreshArchivedSessions();
+    }
+  }, [
+    currentUser,
+    selectSession,
+    refreshSessions,
+    refreshArchivedSessions,
+  ]);
 
   const deriveArchiveState = useCallback(
     (sessionId: string, lastUpdated: Date): ArchiveState => {
@@ -774,25 +1008,45 @@ function App() {
       return;
     }
     creatingComputerRef.current = true;
+    const selectedBefore = liveSelectedSessionIdRef.current;
     try {
       const created = await startComputerSession();
       if (previous && previous.sessionId !== created.sessionId) {
-        // Through the wrapper: it also drops the session's queued prompts, and
-        // it reports a rejected delete — swallowing that left the old session
-        // orphaned in the reserved workspace.
-        const deleted = await handleDeleteSession(previous.sessionId);
-        if (!deleted) {
-          // deleteSession already surfaced the server's reason through the
-          // global session error toast; a second toast here just duplicated it.
-          console.error(
-            "Previous computer-use session could not be deleted:",
-            previous.sessionId,
-          );
+        // The pre-create snapshot can be stale by now: re-check the latest
+        // status, because the server rejects deleting a session that started
+        // running while the new one was being created.
+        const latestPrevious = liveSessionsRef.current.find(
+          (s) => s.sessionId === previous.sessionId,
+        );
+        if (latestPrevious?.status?.state === "busy") {
+          // Deleting it would be rejected anyway; tell the user instead of
+          // firing the request. The surviving session stays listed (see
+          // chatSessionSummaries) so it remains reachable.
+          toastComputerBusy();
+        } else {
+          // Through the wrapper: it also drops the session's queued prompts, and
+          // it reports a rejected delete — swallowing that left the old session
+          // orphaned in the reserved workspace.
+          const deleted = await handleDeleteSession(previous.sessionId);
+          if (!deleted) {
+            // deleteSession already surfaced the server's reason through the
+            // global session error toast; keep the stack trace for debugging.
+            // The surviving session stays in the sidebar list rather than
+            // vanishing behind the single computer-use row.
+            console.error(
+              "Previous computer-use session could not be deleted:",
+              previous.sessionId,
+            );
+          }
         }
       }
       // The list snapshot the delete fallback uses predates this session, so
-      // select it explicitly instead of letting the fallback pick a neighbour.
-      handleSelectSession(created.sessionId);
+      // select it explicitly instead of letting the fallback pick a neighbour —
+      // unless the user picked another session while the delete was in flight.
+      const selectedNow = liveSelectedSessionIdRef.current;
+      if (selectedNow === selectedBefore || selectedNow === created.sessionId) {
+        handleSelectSession(created.sessionId);
+      }
     } catch (error) {
       // createSession already surfaced this through the global session error
       // toast; keep the stack trace instead of stacking a second toast.
@@ -831,13 +1085,23 @@ function App() {
 
   // The computer-use session gets its own row under the computer-use entry, so it
   // stays out of the normal chat list.
-  const computerSessionSummary = useMemo(
-    () => sessionSummaries.find((s) => isComputerUseSession(s)) ?? null,
+  const computerSessionSummaries = useMemo(
+    () => sessionSummaries.filter((s) => isComputerUseSession(s)),
     [sessionSummaries],
   );
+  const computerSessionSummary = computerSessionSummaries[0] ?? null;
+  // The dedicated row shows one computer-use session. If another one survives
+  // (its delete was rejected), keep it in the normal list so it stays
+  // reachable instead of being filtered away into an invisible orphan.
   const chatSessionSummaries = useMemo(
-    () => sessionSummaries.filter((s) => !isComputerUseSession(s)),
-    [sessionSummaries],
+    () =>
+      sessionSummaries.filter(
+        (s) =>
+          !isComputerUseSession(s) ||
+          (computerSessionSummaries.length > 1 &&
+            s.id !== computerSessionSummary?.id),
+      ),
+    [sessionSummaries, computerSessionSummaries, computerSessionSummary],
   );
 
   // Transform archived Session[] to SessionSummary[] for sidebar
@@ -870,12 +1134,7 @@ function App() {
     if (archiveStartedAtRef.current.has(sessionId)) {
       return;
     }
-    setArchiveErrors((prev) => {
-      if (!prev.has(sessionId)) return prev;
-      const next = new Map(prev);
-      next.delete(sessionId);
-      return next;
-    });
+    clearArchiveError(sessionId);
     setArchiveInFlight((prev) => new Set(prev).add(sessionId));
     archiveStartedAtRef.current.set(sessionId, Date.now());
     try {
@@ -891,10 +1150,11 @@ function App() {
         return next;
       });
       archiveStartedAtRef.current.delete(sessionId);
+      archiveErrorAtRef.current.set(sessionId, Date.now());
       setArchiveErrors((prev) => new Map(prev).set(sessionId, message));
       toast.error(message);
     }
-  }, [t]);
+  }, [clearArchiveError, t]);
 
   // Auth gates: loading, unauthenticated, admin route
   if (isAuthLoading && !currentUser) {
@@ -979,6 +1239,10 @@ function App() {
               >
                 {/* Collapsed sidebar - vertical strip with logo and expand button */}
                 <div
+                  // Hidden layers must leave the tab order and the accessibility
+                  // tree: opacity-0 alone keeps their controls focusable.
+                  inert={!isSidebarCollapsed}
+                  aria-hidden={!isSidebarCollapsed}
                   className={cn(
                     "absolute inset-0 flex h-full flex-col items-center py-3 transition-all duration-200 ease-in-out",
                     isSidebarCollapsed
@@ -1011,6 +1275,8 @@ function App() {
                 </div>
                 {/* Expanded sidebar */}
                 <div
+                  inert={isSidebarCollapsed}
+                  aria-hidden={isSidebarCollapsed}
                   className={cn(
                     "absolute inset-0 flex h-full min-h-0 flex-col gap-3 transition-all duration-200 ease-in-out",
                     isSidebarCollapsed
@@ -1027,7 +1293,7 @@ function App() {
                     onRecordSessionMemory={handleRecordSessionMemory}
                     onBulkArchiveSessions={bulkArchiveSessions}
                     onBulkUnarchiveSessions={bulkUnarchiveSessions}
-                    onBulkDeleteSessions={bulkDeleteSessions}
+                    onBulkDeleteSessions={handleBulkDeleteSessions}
                     onRefreshSessions={handleRefreshSessions}
                     onRefreshArchivedSessions={refreshArchivedSessions}
                     onLoadMoreSessions={loadMoreSessions}
@@ -1148,7 +1414,7 @@ function App() {
                 onRecordSessionMemory={handleRecordSessionMemory}
                 onBulkArchiveSessions={bulkArchiveSessions}
                 onBulkUnarchiveSessions={bulkUnarchiveSessions}
-                onBulkDeleteSessions={bulkDeleteSessions}
+                onBulkDeleteSessions={handleBulkDeleteSessions}
                 onRefreshSessions={handleRefreshSessions}
                 onRefreshArchivedSessions={refreshArchivedSessions}
                 onLoadMoreSessions={loadMoreSessions}
