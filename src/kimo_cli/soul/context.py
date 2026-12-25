@@ -5,7 +5,7 @@ import contextlib
 import json
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -20,6 +20,30 @@ from kimo_cli.soul.compaction import estimate_text_tokens
 from kimo_cli.soul.message import system
 from kimo_cli.utils.logging import logger
 from kimo_cli.utils.path import next_available_rotation
+
+
+async def _await_durable_write(write: Awaitable[None]) -> bool:
+    """Await a disk write without abandoning it if the caller is cancelled.
+
+    A bare ``await asyncio.to_thread(...)`` detaches the worker thread when the
+    awaiting task is cancelled: the thread can still commit bytes after the
+    caller has moved on, leaving memory and file disagreeing. This drains the
+    write to completion (whether the caller was cancelled or not) and returns
+    ``True`` when the caller had been cancelled, so it can apply the matching
+    in-memory mutation and then re-raise ``CancelledError``. Whatever the write
+    raised is propagated unchanged.
+    """
+    inner = asyncio.ensure_future(write)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            cancelled = True
+            if not inner.done():
+                continue
+        break
+    return cancelled
 
 
 class Context:
@@ -126,11 +150,21 @@ class Context:
                     self._file_backend.open(encoding="utf-8") as src_f,
                 ):
                     tmp_f.write(prompt_line)
-                    while True:
-                        chunk = src_f.read(64 * 1024)
-                        if not chunk:
-                            break
-                        tmp_f.write(chunk)
+                    # Skip any previous system-prompt record: replay is
+                    # last-writer-wins in file order, so a stale record further
+                    # down the file would silently override the one just
+                    # written (matching memory) on restore()/revert_to().
+                    for line in src_f:
+                        try:
+                            record = json.loads(line, strict=False)
+                        except json.JSONDecodeError:
+                            record = None
+                        if (
+                            isinstance(record, dict)
+                            and cast(dict[str, Any], record).get("role") == "_system_prompt"
+                        ):
+                            continue
+                        tmp_f.write(line)
                     tmp_f.flush()
                     os.fsync(tmp_f.fileno())
                 tmp_path.replace(self._file_backend)
@@ -200,10 +234,14 @@ class Context:
                     os.fsync(file.fileno())
                     raise
 
-        await asyncio.to_thread(self._run_write, _append_checkpoint_sync)
+        cancelled = await _await_durable_write(
+            asyncio.to_thread(self._run_write, _append_checkpoint_sync)
+        )
         self._next_checkpoint_id += 1
         self._history.extend(messages)
         self._pending_token_estimate += estimate_text_tokens(messages)
+        if cancelled:
+            raise asyncio.CancelledError
         return checkpoint_id
 
     async def revert_to(self, checkpoint_id: int):
@@ -242,21 +280,6 @@ class Context:
         if rotated_file_path is None:
             logger.error("No available rotation path found")
             raise RuntimeError("No available rotation path found")
-        await asyncio.to_thread(
-            self._run_write,
-            lambda: os.replace(self._file_backend, rotated_file_path),
-        )
-        logger.debug(
-            "Rotated context file: {rotated_file_path}", rotated_file_path=rotated_file_path
-        )
-
-        # restore the context until the specified checkpoint
-        self._history.clear()
-        self._token_count = 0
-        self._next_checkpoint_id = 0
-        self._system_prompt = None
-        self._pending_token_estimate = 0
-        messages_after_last_usage: list[Message] = []
         # Rebuilt beside the target and renamed into place, with the rotation
         # undone if anything goes wrong. Written directly, an I/O error or a
         # kill part-way through left a truncated canonical file — while the
@@ -265,26 +288,73 @@ class Context:
         tmp_path = self._file_backend.with_name(
             f".{self._file_backend.name}.revert.{os.getpid()}.{time.time_ns()}.tmp"
         )
+        messages_after_last_usage: list[Message] = []
+        # The rotation itself lives inside the protected block and is tracked by
+        # `rotated`: cancelling the await for it (or a lease error) used to leave
+        # canonical renamed away while memory still held the pre-revert history.
+        rotated = False
         try:
+            cancelled = await _await_durable_write(
+                asyncio.to_thread(
+                    self._run_write,
+                    lambda: os.replace(self._file_backend, rotated_file_path),
+                )
+            )
+            rotated = True
+            logger.debug(
+                "Rotated context file: {rotated_file_path}", rotated_file_path=rotated_file_path
+            )
+            if cancelled:
+                raise asyncio.CancelledError
+
+            # restore the context until the specified checkpoint
+            self._history.clear()
+            self._token_count = 0
+            self._next_checkpoint_id = 0
+            self._system_prompt = None
+            self._pending_token_estimate = 0
             await self._rebuild_until_checkpoint(
                 rotated_file_path, tmp_path, checkpoint_id, messages_after_last_usage
             )
-            await asyncio.to_thread(
-                self._run_write,
-                lambda: os.replace(tmp_path, self._file_backend),
+            await _await_durable_write(
+                asyncio.to_thread(
+                    self._run_write,
+                    lambda: os.replace(tmp_path, self._file_backend),
+                )
             )
-        except BaseException:
-            with contextlib.suppress(OSError, LeaseLostError):
-                await asyncio.to_thread(self._restore_rotated_sync, rotated_file_path)
-            with contextlib.suppress(OSError):
-                await aiofiles.os.remove(tmp_path)
-            # Roll back in-memory state to pre-revert values so the Context
-            # object is internally consistent with the restored file.
+        except BaseException as exc:
+            # Roll back in-memory state synchronously and first, so a second
+            # cancellation during the rollback I/O cannot skip it and leave
+            # memory claiming the rebuilt state while disk holds the old file.
             self._history = _saved_history
             self._token_count = _saved_token_count
             self._next_checkpoint_id = _saved_next_checkpoint_id
             self._system_prompt = _saved_system_prompt
             self._pending_token_estimate = _saved_pending_token_estimate
+            if rotated:
+                try:
+                    await _await_durable_write(
+                        asyncio.to_thread(self._restore_rotated_sync, rotated_file_path)
+                    )
+                except (OSError, LeaseLostError) as rollback_error:
+                    # Never silently swallow a failed disk rollback: canonical
+                    # may still be missing while memory now holds the history.
+                    logger.error(
+                        "Failed to restore the rotated context file {rotated_file_path}: {error}",
+                        rotated_file_path=rotated_file_path,
+                        error=rollback_error,
+                    )
+                    raise RuntimeError(
+                        "Failed to restore the context file after a failed revert; "
+                        f"the pre-revert history is preserved at {rotated_file_path}"
+                    ) from exc
+            else:
+                # Rotation never ran: drop the empty placeholder reserved by
+                # next_available_rotation so it is not read as a rotation.
+                with contextlib.suppress(OSError):
+                    await aiofiles.os.remove(rotated_file_path)
+            with contextlib.suppress(OSError):
+                await aiofiles.os.remove(tmp_path)
             raise
 
         self._pending_token_estimate = estimate_text_tokens(messages_after_last_usage)
@@ -380,9 +450,17 @@ class Context:
             # Truncate rather than ``touch``: touch only bumps mtime, so a file that
             # reappeared in between would keep its content while ``_history`` is
             # cleared, leaving memory and disk disagreeing.
-            self._file_backend.write_text("", encoding="utf-8")
+            try:
+                self._file_backend.write_text("", encoding="utf-8")
+            except BaseException:
+                # Put the rotated history back: leaving canonical missing while
+                # memory still holds the old history lets the next append start a
+                # fresh file and silently drop everything on restore().
+                with contextlib.suppress(OSError):
+                    os.replace(rotated_file_path, self._file_backend)
+                raise
 
-        await asyncio.to_thread(self._run_write, _clear_sync)
+        cancelled = await _await_durable_write(asyncio.to_thread(self._run_write, _clear_sync))
         logger.debug(
             "Rotated context file: {rotated_file_path}", rotated_file_path=rotated_file_path
         )
@@ -392,6 +470,8 @@ class Context:
         self._pending_token_estimate = 0
         self._next_checkpoint_id = 0
         self._system_prompt = None
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def append_message(self, message: Message | Sequence[Message]):
         logger.debug("Appending message(s) to context: {message}", message=message)
@@ -403,13 +483,27 @@ class Context:
         # records the file never received, and `restore()` refuses to re-read
         # once `_history` is non-empty, so the split never heals.
         def _append_sync() -> None:
-            with self._file_backend.open("a", encoding="utf-8") as f:
-                f.write(payload)
+            with self._file_backend.open("a+", encoding="utf-8") as f:
+                f.seek(0, os.SEEK_END)
+                original_size = f.tell()
+                try:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                except BaseException:
+                    # Roll back a partial write: torn bytes or a partial JSON
+                    # line would otherwise swallow the next record on restore().
+                    f.truncate(original_size)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    raise
 
-        await asyncio.to_thread(self._run_write, _append_sync)
+        cancelled = await _await_durable_write(asyncio.to_thread(self._run_write, _append_sync))
 
         self._history.extend(messages)
         self._pending_token_estimate += estimate_text_tokens(messages)
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def append_step(
         self,
@@ -432,10 +526,23 @@ class Context:
 
         # Same ordering rule as `append_message`: persist before touching memory.
         def _append_sync() -> None:
-            with self._file_backend.open("a", encoding="utf-8") as f:
-                f.write("".join(lines))
+            with self._file_backend.open("a+", encoding="utf-8") as f:
+                f.seek(0, os.SEEK_END)
+                original_size = f.tell()
+                try:
+                    f.write("".join(lines))
+                    f.flush()
+                    os.fsync(f.fileno())
+                except BaseException:
+                    # Roll back a partial write: a half-written step would leave
+                    # tool_calls on disk without their results, a history the
+                    # provider rejects on every later turn.
+                    f.truncate(original_size)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    raise
 
-        await asyncio.to_thread(self._run_write, _append_sync)
+        cancelled = await _await_durable_write(asyncio.to_thread(self._run_write, _append_sync))
 
         self._history.append(assistant_message)
         self._pending_token_estimate += estimate_text_tokens([assistant_message])
@@ -444,6 +551,8 @@ class Context:
             self._pending_token_estimate = 0
         self._history.extend(tool_messages)
         self._pending_token_estimate += estimate_text_tokens(tool_messages)
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def update_token_count(self, token_count: int):
         logger.debug("Updating token count in context: {token_count}", token_count=token_count)

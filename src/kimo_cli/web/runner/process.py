@@ -365,6 +365,8 @@ class SessionProcess:
         # replacement. Kept separate from `_lock` so subclass start/stop hooks
         # (notably container cleanup) remain polymorphic and deadlock-free.
         self._prompt_lock = asyncio.Lock()
+        #: Task currently holding `_prompt_lock` through `_prompt_critical`.
+        self._prompt_lock_owner: asyncio.Task[object] | None = None
         # Serializes drain_pending_prompt's check-send-pop sequence across the
         # read loop and restart/websocket tasks. Distinct from `_prompt_lock`
         # because send_message acquires `_prompt_lock` internally.
@@ -417,10 +419,40 @@ class SessionProcess:
         """Whether the worker is processing a prompt or an autonomous turn."""
         return bool(self._in_flight_prompt_ids) or self._worker_turn_active
 
-    def clear_in_flight(self) -> None:
-        """Clear stale in-flight prompt IDs and turn state (e.g. after an error)."""
-        self._in_flight_prompt_ids.clear()
-        self._in_flight_prompt_raw.clear()
+    @contextlib.asynccontextmanager
+    async def _prompt_critical(self):
+        """Hold `_prompt_lock`, re-entrant for the task that already holds it.
+
+        Lock order is always prompt lock -> lifecycle lock. `restart_worker`
+        holds the prompt lock across `stop_worker`/`start`, which take `_lock`,
+        and those in turn reset the in-flight state the prompt lock protects;
+        a plain non-reentrant lock here would deadlock that path. Taking `_lock`
+        first and then waiting on the prompt lock would invert the order, so
+        never do that.
+        """
+        if self._prompt_lock_owner is asyncio.current_task():
+            yield
+            return
+        async with self._prompt_lock:
+            self._prompt_lock_owner = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._prompt_lock_owner = None
+
+    def clear_in_flight(self, *, keep: set[str] | None = None) -> None:
+        """Clear stale in-flight prompt IDs and turn state (e.g. after an error).
+
+        *keep* names prompt ids that were registered after the caller decided
+        to reset (a stop or start in progress). They belong to whatever comes
+        next, not to the worker being torn down, so they are left alone.
+        """
+        retained = keep or set()
+        for prompt_id in list(self._in_flight_prompt_ids):
+            if prompt_id in retained:
+                continue
+            self._in_flight_prompt_ids.discard(prompt_id)
+            self._in_flight_prompt_raw.pop(prompt_id, None)
         self._worker_turn_active = False
         self._waiting_on_background = False
 
@@ -488,6 +520,22 @@ class SessionProcess:
             )
         self._pending_prompts = keep + self._pending_prompts
 
+    async def _recover_in_flight_after_exit(self) -> None:
+        """Recover unanswered prompts and clear in-flight state as one step.
+
+        Runs on the read task. Without the prompt lock a prompt registered by a
+        concurrent `send_message` could be wiped here — id cleared while the
+        worker already received the line — so the recovery and the clear are
+        done under the same lock registration uses.
+        """
+        async with self._prompt_critical():
+            self._recover_unanswered_prompts()
+            self._in_flight_prompt_ids.clear()
+            self._worker_turn_active = False
+            self._settle_prepare_replay_waiters(False)
+            self._waiting_on_background = False
+            self._background_tasks = []
+
     @property
     def pending_prompt_count(self) -> int:
         """Number of prompts held for after the current turn."""
@@ -502,19 +550,23 @@ class SessionProcess:
                 # The idle window belongs to the pending restart; it drains after
                 # the replacement worker is up (see _apply_deferred_restart).
                 return
-            prompt_id, raw = self._pending_prompts[0]
+            prompt_id, raw = self._pending_prompts.pop(0)
             try:
                 await self.send_message(raw)
             except Exception:
                 # The user's message must not vanish because a write failed: put
-                # it back and let the next idle edge try again.
+                # it back in front (FIFO with respect to prompts enqueued after
+                # it). The entry was removed before sending so the hold queue
+                # never shows a prompt as still waiting while it is delivered —
+                # a client reacting to idle would otherwise see it queued and
+                # send it again. Skip the restore if the prompt was re-queued
+                # meanwhile (worker exit recovery).
                 logger.exception(
                     f"Failed to send held prompt {prompt_id} to session {self.session_id}"
                 )
+                if all(held_id != prompt_id for held_id, _ in self._pending_prompts):
+                    self._pending_prompts.insert(0, (prompt_id, raw))
                 return
-            # Remove exactly the entry we sent, not whatever moved to index 0
-            # while send_message was awaiting.
-            self._pending_prompts = [p for p in self._pending_prompts if p[0] != prompt_id]
 
     @property
     def waiting_on_background(self) -> bool:
@@ -641,6 +693,22 @@ class SessionProcess:
         ):
             self._retrying = False
 
+    async def _go_idle_or_drain(self, *, reason: str) -> None:
+        """End a turn: run a held prompt, or broadcast idle and settle debts.
+
+        Emitting idle while a held prompt is about to run announces a state
+        that holds only until the (awaited) broadcast returns — clients react to
+        it by refreshing or by sending the next prompt themselves. When a held
+        prompt can run (no deferred restart owes the idle window), it goes
+        first; the read loop is serial, so deciding here needs no extra lock.
+        """
+        if self._pending_prompts and self._deferred_restart_reason is None:
+            await self.drain_pending_prompt()
+            return
+        await self._emit_status("idle", reason=reason)
+        self._settle_deferred_restart()
+        await self.drain_pending_prompt()
+
     async def _track_worker_turn(self, message: JSONRPCOutMessage) -> None:
         """Track top-level worker turns, including autonomous follow-up turns.
 
@@ -658,9 +726,10 @@ class SessionProcess:
                 await self._emit_status("busy", reason="worker_turn")
         elif isinstance(event, TurnEnd):
             self._worker_turn_active = False
-            if not self.is_busy and self._status.state == "busy":
-                await self._emit_status("idle", reason="worker_turn_end")
-                await self.drain_pending_prompt()
+            # A turn ending is not the session going idle: a prompt may still
+            # be in flight (is_busy covers both), and held prompts run next.
+            if self._status.state == "busy" and not self.is_busy:
+                await self._go_idle_or_drain(reason="worker_turn_end")
 
     async def cancel_turn(self, reason: str) -> None:
         """Stop the running turn exactly as the stop button does."""
@@ -730,10 +799,15 @@ class SessionProcess:
     ) -> None:
         deadline = time.monotonic() + CANCEL_WATCHDOG_S
         while True:
-            prompt_live = bool(prompt_ids & self._in_flight_prompt_ids)
-            turn_live = worker_turn_seq is not None and (
-                self._worker_turn_active and self._worker_turn_seq == worker_turn_seq
-            )
+            # One snapshot of the liveness inputs, re-read every iteration: the
+            # in-flight ids and the turn flag/counter must describe the same
+            # instant, or a turn that ended and a new one that began could be
+            # read as the cancelled turn still running (or as already over).
+            in_flight = frozenset(self._in_flight_prompt_ids)
+            turn_active = self._worker_turn_active
+            turn_seq = self._worker_turn_seq
+            prompt_live = any(prompt_id in in_flight for prompt_id in prompt_ids)
+            turn_live = worker_turn_seq is not None and turn_active and turn_seq == worker_turn_seq
             if not (prompt_live or turn_live):
                 return
             remaining = deadline - time.monotonic()
@@ -776,7 +850,7 @@ class SessionProcess:
         restart_started_at: float | None = None,
     ) -> None:
         """Start the KimoCLI subprocess."""
-        async with self._lock:
+        async with self._prompt_critical(), self._lock:
             await self._start_locked(
                 reason=reason,
                 detail=detail,
@@ -874,6 +948,12 @@ class SessionProcess:
         if watchdog is not None and watchdog is not asyncio.current_task():
             watchdog.cancel()
         self._cancel_watchdog_task = None
+        # Prompts registered while the stop is in progress belong to whatever
+        # runs next; only the ones already in flight are abandoned with this
+        # worker. `clear_in_flight` used to wipe both, so a prompt that
+        # registered during the termination wait lost its id although the
+        # worker had in fact received its line.
+        abandoned_at_stop = frozenset(self._in_flight_prompt_ids)
         self._expecting_exit = True
         if self._process is not None:
             if self._process.returncode is None:
@@ -891,7 +971,7 @@ class SessionProcess:
                 await self._read_task
             self._read_task = None
 
-        self.clear_in_flight()
+        self.clear_in_flight(keep=set(self._in_flight_prompt_ids) - abandoned_at_stop)
         self._settle_prepare_replay_waiters(False)
         self._background_tasks = []
         self._worker_id = None
@@ -949,7 +1029,7 @@ class SessionProcess:
     ) -> bool:
         """Restart and report whether a replacement was actually started."""
         started_at = time.perf_counter()
-        async with self._prompt_lock:
+        async with self._prompt_critical():
             if (
                 expected_generation is not None
                 and expected_generation != self._lifecycle_generation
@@ -1125,12 +1205,7 @@ class SessionProcess:
                         # to the error and sends a new prompt. Prompts the
                         # worker never answered are kept: they run once the
                         # replacement worker is up.
-                        self._recover_unanswered_prompts()
-                        self._in_flight_prompt_ids.clear()
-                        self._worker_turn_active = False
-                        self._settle_prepare_replay_waiters(False)
-                        self._waiting_on_background = False
-                        self._background_tasks = []
+                        await self._recover_in_flight_after_exit()
                         await self._broadcast(
                             JSONRPCErrorResponse(
                                 id=str(uuid4()),
@@ -1205,11 +1280,7 @@ class SessionProcess:
             raise
         except Exception as e:
             logger.warning(f"Unexpected error in read loop: {e.__class__.__name__} {e}")
-            self._recover_unanswered_prompts()
-            self._in_flight_prompt_ids.clear()
-            self._settle_prepare_replay_waiters(False)
-            self._waiting_on_background = False
-            self._background_tasks = []
+            await self._recover_in_flight_after_exit()
             await self._emit_status("error", reason="read_loop_error", detail=str(e))
             # The read loop was the only consumer of the worker's stdout.
             # Leaving the subprocess running would strand it: alive but
@@ -1277,9 +1348,7 @@ class SessionProcess:
                 # identical states, so the extra check is free when healthy.
                 if not self.is_busy and self._status.state == "busy":
                     self._waiting_on_background = False
-                    await self._emit_status("idle", reason="prompt_complete")
-                    self._settle_deferred_restart()
-                    await self.drain_pending_prompt()
+                    await self._go_idle_or_drain(reason="prompt_complete")
             case JSONRPCErrorResponse():
                 if (
                     waiter := self._prepare_replay_waiters.get(message.id)
@@ -1293,9 +1362,7 @@ class SessionProcess:
                     self._in_flight_prompt_ids.remove(message.id)
                 if not self.is_busy and self._status.state == "busy":
                     self._waiting_on_background = False
-                    await self._emit_status("idle", reason="prompt_error")
-                    self._settle_deferred_restart()
-                    await self.drain_pending_prompt()
+                    await self._go_idle_or_drain(reason="prompt_error")
             case _:
                 return
 
@@ -1698,7 +1765,7 @@ class SessionProcess:
 
     async def _rollback_failed_prompt(self, prompt_id: str) -> None:
         """Roll back one failed send without disturbing concurrent prompts."""
-        async with self._prompt_lock:
+        async with self._prompt_critical():
             self._in_flight_prompt_ids.discard(prompt_id)
             self._in_flight_prompt_raw.pop(prompt_id, None)
             if not self.is_busy:
@@ -1713,7 +1780,7 @@ class SessionProcess:
         attachment_locked = False
         try:
             in_message = JSONRPCInMessageAdapter.validate_json(message)
-            async with self._prompt_lock:
+            async with self._prompt_critical():
                 # Re-read under the same lock restart uses for its final busy
                 # check. Registration therefore happens either before a
                 # non-forced restart (which defers) or on its replacement.

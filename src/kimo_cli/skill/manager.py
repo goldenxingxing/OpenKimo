@@ -7,9 +7,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -57,6 +59,58 @@ _WINDOWS_LOCKS_GUARD = threading.Lock()
 def _windows_lock(lock_path: Path) -> threading.Lock:
     with _WINDOWS_LOCKS_GUARD:
         return _WINDOWS_LOCKS.setdefault(lock_path, threading.Lock())
+
+
+def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    """Kill *process* and every child it spawned.
+
+    On Windows the direct child of a ``shell=True`` command is ``cmd.exe``;
+    killing only it leaves ``npm``/``node`` running with the stdout pipe still
+    open, so a following ``communicate()`` blocks and the skill lock stays held.
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _run_with_process_tree(
+    command: list[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` whose timeout kills the whole process tree first."""
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        shell=os.name == "nt",
+        env=env,
+        # Own process group/session so the timeout path can reach npm's children.
+        start_new_session=os.name != "nt",
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(process)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.communicate(timeout=5)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 class SkillState(TypedDict):
@@ -169,11 +223,19 @@ class SkillManager:
         self._recover_backups()
 
     @contextmanager
-    def _mutation_lock(self, name: str):
-        """Cross-process lock for one logical skill or the shared state."""
+    def _mutation_lock(self, name: str | None):
+        """Cross-process lock for one logical skill, or the shared state when *name* is None.
+
+        Skill and state locks live in separate namespaces: a skill may legitimately
+        be named ``state``, and sharing its lock file with every global state write
+        would let a long dependency install block all enable/disable across processes.
+        """
         lock_dir = self.writable_dir.parent / ".skill-locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = lock_dir / f"{normalize_managed_skill_name(name)}.lock"
+        if name is None:
+            lock_path = lock_dir / "_state.lock"
+        else:
+            lock_path = lock_dir / f"skill-{normalize_managed_skill_name(name)}.lock"
         with lock_path.open("a+b") as lock_file:
             if os.name == "nt":
                 import msvcrt
@@ -187,7 +249,15 @@ class SkillManager:
                         lock_file.write(b"\0")
                         lock_file.flush()
                     lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    # `LK_LOCK` gives up after ~10s (one retry per second, ten
+                    # attempts), far shorter than a dependency install can hold
+                    # this lock; poll until it is free instead of failing.
+                    while True:
+                        try:
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.1)
                     try:
                         yield
                     finally:
@@ -236,11 +306,21 @@ class SkillManager:
             except ValueError:
                 continue
             with self._mutation_lock(key):
+                # Another process may have recovered this backup between the glob
+                # and the lock: re-check before touching it.
+                if not backup.exists():
+                    continue
                 destination = self.writable_dir / destination_name
                 if destination.exists():
-                    shutil.rmtree(backup)
+                    try:
+                        shutil.rmtree(backup)
+                    except FileNotFoundError:
+                        continue
                 else:
-                    os.replace(backup, destination)
+                    try:
+                        os.replace(backup, destination)
+                    except FileNotFoundError:
+                        continue
 
     def _load_state(self) -> SkillState:
         if not self.state_file.is_file():
@@ -386,8 +466,20 @@ class SkillManager:
 
     @staticmethod
     def _describe(path: Path) -> tuple[str, str, str | None]:
-        content = (path / "SKILL.md").read_text(encoding="utf-8", errors="replace")
-        frontmatter = parse_frontmatter(content) or {}
+        # A single hand-dropped SKILL.md with malformed frontmatter must not make
+        # the whole listing (and get()) fail; fall back to the directory name.
+        try:
+            content = (path / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+            frontmatter = parse_frontmatter(content) or {}
+            if not isinstance(frontmatter, dict):
+                raise ValueError("frontmatter is not a mapping")
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Skill {path} has an unreadable or malformed SKILL.md: {error}",
+                path=path,
+                error=exc,
+            )
+            return path.name, "No description provided.", None
         name = str(frontmatter.get("name") or path.name)
         description = str(frontmatter.get("description") or "No description provided.")
         return name, description, SkillManager._declared_category(frontmatter)
@@ -466,15 +558,10 @@ class SkillManager:
                 "--no-fund",
             ]
             try:
-                result = subprocess.run(
+                result = _run_with_process_tree(
                     command,
                     cwd=directory,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
                     timeout=_DEPENDENCY_INSTALL_TIMEOUT_SECONDS,
-                    check=False,
-                    shell=os.name == "nt",
                     env={**os.environ, "npm_config_update_notifier": "false"},
                 )
             except subprocess.TimeoutExpired as exc:
@@ -489,6 +576,10 @@ class SkillManager:
             return self.get(name)
 
     def list_skills(self) -> list[ManagedSkill]:
+        return [skill for _dir_key, skill in self._list_rows()]
+
+    def _list_rows(self) -> list[tuple[str | None, ManagedSkill]]:
+        """Listed rows paired with their own directory key (``None`` for orphans)."""
         state = self._load_state()
         disabled = set(state["disabled"])
         deleted = set(state["deleted"])
@@ -496,8 +587,9 @@ class SkillManager:
         enabled_set = set(enabled_list) if enabled_list is not None else None
         builtins = self._directories(self.builtin_dir)
         writable = self._directories(self.writable_dir)
-        result: list[ManagedSkill] = []
+        rows: list[tuple[str | None, ManagedSkill]] = []
         listed: set[str] = set()
+        listed_skeys: set[str] = set()
         for key in sorted(builtins.keys() | writable.keys()):
             listed.add(key)
             builtin = builtins.get(key)
@@ -506,24 +598,28 @@ class SkillManager:
             assert selected is not None
             name, description, category = self._describe(selected)
             skey = state_key(name)
-            is_deleted = key in deleted and override is None
+            listed_skeys.add(skey)
+            is_deleted = skey in deleted and override is None
             dependencies = self._dependencies(selected, installable=override is not None)
-            result.append(
-                ManagedSkill(
-                    name=name,
-                    description=description,
-                    origin="builtin" if builtin else "user",
-                    enabled=(
-                        skey not in disabled
-                        and skey not in deleted
-                        and not is_deleted
-                        and (enabled_set is None or skey in enabled_set)
+            rows.append(
+                (
+                    key,
+                    ManagedSkill(
+                        name=name,
+                        description=description,
+                        origin="builtin" if builtin else "user",
+                        enabled=(
+                            skey not in disabled
+                            and skey not in deleted
+                            and not is_deleted
+                            and (enabled_set is None or skey in enabled_set)
+                        ),
+                        deleted=is_deleted,
+                        modified=builtin is not None and override is not None,
+                        files=self._files(selected),
+                        category=category,
+                        dependencies=dependencies,
                     ),
-                    deleted=is_deleted,
-                    modified=builtin is not None and override is not None,
-                    files=self._files(selected),
-                    category=category,
-                    dependencies=dependencies,
                 )
             )
 
@@ -540,28 +636,33 @@ class SkillManager:
         #
         # Keyed by directory name, collected above: a skill's frontmatter name
         # is free-form and need not be a valid managed-skill key, so
-        # re-normalising it here would raise on perfectly good skills.
+        # re-normalising it here would raise on perfectly good skills. A state
+        # key belonging to a row already listed is not an orphan either — it
+        # shares that row's display name but not its directory name.
         if not builtins:
-            return result
+            return rows
 
-        for key in sorted(disabled - listed):
-            result.append(
-                ManagedSkill(
-                    name=key,
-                    description=(
-                        "Disabled. No managed copy of this skill is installed — it may live "
-                        "in a user or project skills directory, or have been removed by an "
-                        "upgrade. Enable to stop suppressing it."
+        for key in sorted(disabled - listed - listed_skeys):
+            rows.append(
+                (
+                    None,
+                    ManagedSkill(
+                        name=key,
+                        description=(
+                            "Disabled. No managed copy of this skill is installed — it may live "
+                            "in a user or project skills directory, or have been removed by an "
+                            "upgrade. Enable to stop suppressing it."
+                        ),
+                        origin="user",
+                        enabled=False,
+                        deleted=False,
+                        modified=False,
+                        files=(),
+                        category=None,
                     ),
-                    origin="user",
-                    enabled=False,
-                    deleted=False,
-                    modified=False,
-                    files=(),
-                    category=None,
                 )
             )
-        return result
+        return rows
 
     def name_index(self) -> dict[str, str]:
         """Map normalized *directory* name to the *displayed* skill name.
@@ -590,23 +691,20 @@ class SkillManager:
             index[key] = name
         return index
 
-    def _lookup_rows(
-        self, skills: list[ManagedSkill]
-    ) -> dict[str, tuple[ManagedSkill, str, str | None]]:
+    def _lookup_rows(self) -> dict[str, tuple[ManagedSkill, str, str | None]]:
         """Index listed rows by directory key, state key, and displayed name.
 
         ``skill.name`` comes from free-form frontmatter (for example ``写作助手``),
         so it must never be passed through ``normalize_managed_skill_name``
         unguarded. Returns ``alias -> (skill, state_key, directory_key)``.
-        """
-        dir_by_name: dict[str, str] = {}
-        for dkey, display_name in self.name_index().items():
-            dir_by_name.setdefault(display_name, dkey)
 
+        Each row keeps its own directory key rather than being mapped back through
+        its displayed name: two directories may declare the same frontmatter
+        ``name``, and collapsing them would leave one directory unresolvable.
+        """
         lookup: dict[str, tuple[ManagedSkill, str, str | None]] = {}
-        for skill in skills:
+        for dir_key, skill in self._list_rows():
             skey = state_key(skill.name)
-            dir_key = dir_by_name.get(skill.name)
             entry = (skill, skey, dir_key)
             aliases = {skill.name, skill.name.strip(), skey, skill.name.casefold()}
             if dir_key is not None:
@@ -615,23 +713,42 @@ class SkillManager:
                 lookup.setdefault(alias, entry)
         return lookup
 
+    def _resolve_entry(self, name: str) -> tuple[ManagedSkill, str, str | None] | None:
+        """Resolve *name* (display name, alias, directory key or state key) to its row."""
+        lookup = self._lookup_rows()
+        for candidate in self._lookup_candidates(name):
+            entry = lookup.get(candidate)
+            if entry is not None:
+                return entry
+        return None
+
+    def _resolve_state_key(self, name: str) -> str:
+        entry = self._resolve_entry(name)
+        return entry[1] if entry is not None else state_key(name)
+
+    def _resolve_directory_key(self, name: str) -> str:
+        entry = self._resolve_entry(name)
+        if entry is not None and entry[2] is not None:
+            return entry[2]
+        # Unmatched names keep the original contract: invalid syntax raises
+        # ValueError (HTTP 400), an unknown valid name KeyError (HTTP 404).
+        return normalize_managed_skill_name(name)
+
     @staticmethod
     def _lookup_candidates(name: str) -> tuple[str, ...]:
         return (name, name.strip(), state_key(name), name.casefold())
 
     def get(self, name: str) -> ManagedSkill:
-        lookup = self._lookup_rows(self.list_skills())
-        for candidate in self._lookup_candidates(name):
-            entry = lookup.get(candidate)
-            if entry is not None:
-                return entry[0]
+        entry = self._resolve_entry(name)
+        if entry is not None:
+            return entry[0]
         # Unmatched names keep the original error contract: invalid managed
         # syntax raises ValueError (HTTP 400), unknown valid names KeyError (404).
         normalize_managed_skill_name(name)
         raise KeyError(name)
 
     def read_file(self, name: str, relative_path: str) -> str:
-        key = normalize_managed_skill_name(name)
+        key = self._resolve_directory_key(name)
         selected = self._directories(self.writable_dir).get(key) or self._directories(
             self.builtin_dir
         ).get(key)
@@ -645,8 +762,8 @@ class SkillManager:
         return target.read_text(encoding="utf-8")
 
     def disable(self, name: str) -> None:
-        key = state_key(name)
-        with self._mutation_lock("state"):
+        key = self._resolve_state_key(name)
+        with self._mutation_lock(None):
             state = self._load_state()
             state["disabled"] = sorted(set(state["disabled"]) | {key})
             enabled = state.get("enabled")
@@ -655,8 +772,8 @@ class SkillManager:
             self._save_state(state)
 
     def enable(self, name: str) -> None:
-        key = state_key(name)
-        with self._mutation_lock("state"):
+        key = self._resolve_state_key(name)
+        with self._mutation_lock(None):
             state = self._load_state()
             state["disabled"] = sorted(set(state["disabled"]) - {key})
             state["deleted"] = sorted(set(state["deleted"]) - {key})
@@ -666,18 +783,25 @@ class SkillManager:
             self._save_state(state)
 
     def delete(self, name: str) -> None:
-        key = normalize_managed_skill_name(name)
-        skill = self.get(name)
+        entry = self._resolve_entry(name)
+        if entry is None:
+            normalize_managed_skill_name(name)
+            raise KeyError(name)
+        skill, skey, dir_key = entry
+        key = dir_key or normalize_managed_skill_name(name)
+        # Hold the skill lock across the state write: acquiring only the state
+        # lock afterwards let a concurrent install+enable slip in between and be
+        # tombstoned by this stale state update. Order is always skill -> state.
         with self._mutation_lock(key):
             writable = self._directories(self.writable_dir).get(key)
             if writable:
                 shutil.rmtree(writable)
-        with self._mutation_lock("state"):
-            state = self._load_state()
-            if skill.origin == "builtin":
-                state["deleted"] = sorted(set(state["deleted"]) | {key})
-            state["disabled"] = sorted(set(state["disabled"]) - {key})
-            self._save_state(state)
+            with self._mutation_lock(None):
+                state = self._load_state()
+                if skill.origin == "builtin":
+                    state["deleted"] = sorted(set(state["deleted"]) | {skey})
+                state["disabled"] = sorted(set(state["disabled"]) - {skey})
+                self._save_state(state)
 
     def bulk_action(
         self,
@@ -693,9 +817,11 @@ class SkillManager:
         lands in one revision.
         """
         skills = self.list_skills()
-        lookup = self._lookup_rows(skills)
+        lookup = self._lookup_rows()
+        builtin_keys = set(self._directories(self.builtin_dir))
         keys: list[str] = []
         dir_keys: list[str] = []
+        tombstones: set[str] = set()
         missing: list[str] = []
         for name in names:
             entry = None
@@ -709,8 +835,11 @@ class SkillManager:
             _skill, skey, dkey = entry
             if skey not in keys:
                 keys.append(skey)
-            if dkey is not None and dkey not in dir_keys:
-                dir_keys.append(dkey)
+            if dkey is not None:
+                if dkey not in dir_keys:
+                    dir_keys.append(dkey)
+                if dkey in builtin_keys:
+                    tombstones.add(skey)
 
         if action == "delete":
             # Drop the writable overrides first: the state write below is what
@@ -722,7 +851,7 @@ class SkillManager:
                     if writable:
                         shutil.rmtree(writable)
 
-        with self._mutation_lock("state"):
+        with self._mutation_lock(None):
             had_state_file = self.state_file.is_file()
             state = self._load_state()
             disabled = set(state["disabled"])
@@ -747,9 +876,9 @@ class SkillManager:
                     state["enabled"] = sorted(set(enabled) | batch)
             else:
                 # Only built-ins are tombstoned; a user-installed skill is gone
-                # with its directory. Mirrors `delete`.
-                builtins = set(self._directories(self.builtin_dir))
-                deleted |= set(dir_keys) & builtins
+                # with its directory. Mirrors `delete`. Tombstones are state keys,
+                # the same key space `enable`, `is_enabled` and `list_skills` use.
+                deleted |= tombstones
                 disabled -= batch
                 if enabled is not None:
                     state["enabled"] = sorted(set(enabled) - batch)
@@ -759,32 +888,53 @@ class SkillManager:
         return BulkSkillResult(applied=tuple(keys), missing=tuple(missing))
 
     def restore(self, name: str) -> None:
-        key = normalize_managed_skill_name(name)
-        if key not in self._directories(self.builtin_dir):
+        entry = self._resolve_entry(name)
+        if entry is None:
+            normalize_managed_skill_name(name)
             raise ValueError("Only built-in skills can be restored")
-        with self._mutation_lock(key):
-            writable = self._directories(self.writable_dir).get(key)
+        _skill, skey, dir_key = entry
+        if dir_key is None or dir_key not in self._directories(self.builtin_dir):
+            raise ValueError("Only built-in skills can be restored")
+        with self._mutation_lock(dir_key):
+            writable = self._directories(self.writable_dir).get(dir_key)
             if writable:
                 shutil.rmtree(writable)
-        with self._mutation_lock("state"):
+        with self._mutation_lock(None):
             state = self._load_state()
-            state["disabled"] = sorted(set(state["disabled"]) - {key})
-            state["deleted"] = sorted(set(state["deleted"]) - {key})
+            # State entries use the state key, which differs from the directory
+            # key whenever SKILL.md declares a frontmatter name; directory-key
+            # entries written by older builds are cleared as well.
+            cleared = {skey, dir_key}
+            state["disabled"] = sorted(set(state["disabled"]) - cleared)
+            state["deleted"] = sorted(set(state["deleted"]) - cleared)
             enabled = state.get("enabled")
             if enabled is not None:
                 # Restoring means "available again". With the opt-in
                 # enabled list, removing it from disabled is not enough.
-                state["enabled"] = sorted(set(enabled) | {key})
+                state["enabled"] = sorted(set(enabled) | {skey})
             self._save_state(state)
 
     def write_skill_md(self, name: str, content: str) -> ManagedSkill:
-        key = normalize_managed_skill_name(name)
+        entry = self._resolve_entry(name)
+        if entry is not None:
+            skill, _skey, dir_key = entry
+            key = dir_key or normalize_managed_skill_name(name)
+            existing_name = skill.name
+        else:
+            key = normalize_managed_skill_name(name)
+            existing_name = key
         frontmatter = parse_frontmatter(content) or {}
         edited_name = frontmatter.get("name")
-        if edited_name is not None and (
-            not isinstance(edited_name, str) or normalize_managed_skill_name(edited_name) != key
-        ):
-            raise ValueError("Editing SKILL.md cannot change the skill name")
+        if edited_name is not None:
+            if not isinstance(edited_name, str):
+                raise ValueError("Editing SKILL.md cannot change the skill name")
+            # Compare against the skill's own declared name, not the directory
+            # key: names discovery accepts need not be managed names, so leaving
+            # one untouched must not read as a rename.
+            if edited_name.strip() != existing_name.strip() and (
+                state_key(edited_name) != state_key(existing_name)
+            ):
+                raise ValueError("Editing SKILL.md cannot change the skill name")
         builtins = self._directories(self.builtin_dir)
         writable = self._directories(self.writable_dir)
         source = writable.get(key) or builtins.get(key)
