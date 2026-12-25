@@ -239,6 +239,8 @@ class Runtime:
     """Per-agent foreground shell working directory. Updated from the real shell's
     final ``$PWD`` after each foreground Shell call (never mutates process cwd).
     Subagents have their own Runtime, so their shell cwd stays isolated."""
+    startup_toolset: Any = None
+    """Toolset created by ``load_agent`` during startup; reachable from the abort path."""
 
     def __post_init__(self) -> None:
         if self.shell_cwd is None:
