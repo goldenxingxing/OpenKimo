@@ -87,8 +87,13 @@ async def test_the_import_does_not_block_the_event_loop(
     event_loop_thread = threading.get_ident()
     extracted_in: list[int] = []
 
+    original_extract = vis_sessions._extract_and_flatten
+
     def _record_extract(zf: zipfile.ZipFile, session_dir: Path) -> None:
         extracted_in.append(threading.get_ident())
+        # The import validates the flattened layout after extraction, so the
+        # spy still has to do the real extraction.
+        original_extract(zf, session_dir)
 
     monkeypatch.setattr(vis_sessions, "_extract_and_flatten", _record_extract)
 

@@ -104,7 +104,7 @@ def _needs_dummy_kdf(stored_hash: str) -> bool:
     if stored_hash.startswith("sha256$"):
         return True
     # bcrypt row: only an active passlib backend runs a KDF for it.
-    return _crud._pwd_context is None
+    return stored_hash.startswith("$2") and _crud._pwd_context is None
 
 
 @router.post("/login", summary="Log in and obtain a session cookie")

@@ -221,7 +221,9 @@ def test_evidence_and_proposals_run_off_the_event_loop(
 
 def _fake_session(tmp_path: Path) -> Any:
     return SimpleNamespace(
-        owner_id=None,
+        # Owned by the fixture's logged-in user: archive now uses the same
+        # access policy as /api/sessions, where ownerless sessions are denied.
+        owner_id="u1",
         kimo_cli_session=SimpleNamespace(
             context_file=tmp_path / "context.jsonl",
             work_dir=tmp_path,
