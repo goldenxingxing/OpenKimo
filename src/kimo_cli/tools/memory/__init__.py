@@ -300,14 +300,15 @@ class Params(BaseModel):
             except json.JSONDecodeError:
                 decoded = None
             if isinstance(decoded, dict):
-                return {**data, "operation": cast(dict[str, object], decoded)}
-            if operation in _OP_NAMES:
+                operation = decoded
+            elif operation in _OP_NAMES:
                 fields = {key: val for key, val in data.items() if key != "operation"}
                 # The named operation wins over a stray top-level `op`: letting
                 # `{"operation": "list", "op": "delete"}` become a delete would
                 # turn a read into a write.
                 return {"operation": {**fields, "op": operation}}
-            return data
+            else:
+                return data
         if isinstance(operation, dict):
             fields = cast(dict[str, object], operation)
             if "op" not in fields:
@@ -581,9 +582,22 @@ class Memory(CallableTool2[Params]):
                 brief="Not found",
             )
 
+        existing = read_entries(self._persistent_file)
+        verdict = classify_entry(candidate.content, candidate.kind, existing)
+        is_merge = verdict.action == "merge" and verdict.target_id is not None
+        add_op = AddOp(
+            op="add",
+            kind=cast("EntryKind", candidate.kind),
+            scope="persistent",
+            content=candidate.content,
+            key=candidate.key,
+        )
+        # A candidate that merges into an existing entry needs merge consent with
+        # the replaced text shown, not the plain add prompt, and must write pinned
+        # to that target so a concurrent store change cannot redirect the merge.
         rejection = await self._request_persistent_approval(
-            "add",
-            f"Keep this suggested memory?\n\n[{candidate.kind}] {candidate.content}",
+            "merge" if is_merge else "add",
+            _describe_add(add_op, verdict, existing),
         )
         if rejection is not None:
             return rejection
@@ -596,6 +610,8 @@ class Memory(CallableTool2[Params]):
                 content=candidate.content,
                 key=candidate.key,
             ),
+            dedup=is_merge,
+            expect_target_id=verdict.target_id if is_merge else None,
         )
         self._candidate_file.take(candidate.id)
         return _ok(
@@ -709,9 +725,24 @@ class Memory(CallableTool2[Params]):
         consolidating onto the wrong set is worse than not consolidating. What
         is this application's is asking first and saying what happened.
         """
+        entries = read_entries(self._persistent_file)
+        replaced_lines: list[str] = []
+        for handle in op.replacing:
+            try:
+                target = resolve_handle(entries, handle)
+            except AmbiguousHandleError:
+                target = None
+            preview = _preview(target.content) if target is not None else "(unresolved handle)"
+            replaced_lines.append(f"  - {handle}: {preview}")
+        description = (
+            f"Merge {len(op.replacing)} persistent memory entries into one?\n\n"
+            "Entries being retired:\n"
+            + "\n".join(replaced_lines)
+            + f"\n\nNew merged content:\n{op.content}"
+        )
         rejection = await self._request_persistent_approval(
             "consolidate",
-            f"Merge {len(op.replacing)} persistent memory entries into one",
+            description,
         )
         if rejection is not None:
             return rejection

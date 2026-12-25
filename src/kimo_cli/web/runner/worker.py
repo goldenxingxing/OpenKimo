@@ -21,6 +21,7 @@ from uuid import UUID
 from kimo_cli import logger
 from kimo_cli.app import KimoCLI, enable_logging
 from kimo_cli.cli.mcp import get_global_mcp_config_file
+from kimo_cli.config import load_config
 from kimo_cli.exception import MCPConfigError
 from kimo_cli.session_lease import claim_session_lease
 from kimo_cli.utils.logging import open_original_stderr
@@ -56,6 +57,29 @@ def read_session_overrides(session_dir: Path) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         return {}
     return cast("dict[str, Any]", cfg)
+
+
+def resolve_session_model_override(overrides: dict[str, Any]) -> str | None:
+    """Return a valid per-session model override, or None to use the default model.
+
+    A model persisted in an older ``session_config.json`` may later be deleted
+    from global config. Unlike an explicit CLI ``--model`` typo (which fails
+    fast in ``KimoCLI.create``), a stale session override must not brick the
+    session: fall back to ``config.default_model`` (signalled by ``None``).
+    """
+    model = overrides.get("model")
+    if not (isinstance(model, str) and model):
+        return None
+    config = load_config()
+    if model in config.models:
+        return model
+    logger.warning(
+        "Session model '{model}' in session_config.json is no longer in global config; "
+        "falling back to default model '{default}'.",
+        model=model,
+        default=config.default_model or "(none configured)",
+    )
+    return None
 
 
 async def run_worker(session_id: UUID) -> None:
@@ -97,10 +121,7 @@ async def run_worker(session_id: UUID) -> None:
     # path); None → falls back to global config / default agent.
     _cfg = read_session_overrides(session.dir)
     session_thinking: bool | None = _cfg.get("thinking")
-    session_model: str | None = None
-    _model = _cfg.get("model")
-    if isinstance(_model, str) and _model:
-        session_model = _model
+    session_model = resolve_session_model_override(_cfg)
     agent_file: Path | None = None
     _agent_spec_path = _cfg.get("agent_spec_path")
     if isinstance(_agent_spec_path, str) and _agent_spec_path:

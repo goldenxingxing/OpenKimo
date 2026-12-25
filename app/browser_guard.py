@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -788,16 +789,41 @@ class BrowserCDPGuard:
                 logger.error(f"关闭 WebSocket 连接失败: {e}")
         self.ws_connections.clear()
 
-        # 关闭浏览器进程
-        if self.browser_process:
+        # 关闭并回收浏览器进程；只 kill 不 wait 会把僵尸进程留到容器 PID 耗尽。
+        proc = self.browser_process
+        if proc is not None:
             try:
-                self.browser_process.terminate()
-                await asyncio.sleep(0.1)  # 给进程一些时间来终止
-                if self.browser_process.poll() is None:
-                    self.browser_process.kill()
-            except Exception as e:
-                logger.error(f"停止浏览器进程失败: {e}")
-            self.browser_process = None
+                try:
+                    proc.terminate()
+                    await asyncio.sleep(0.1)  # 给进程一些时间来终止
+                    poll = getattr(proc, "poll", None)
+                    exited = (
+                        (poll() is not None) if callable(poll) else (proc.returncode is not None)
+                    )
+                    if not exited:
+                        proc.kill()
+                except Exception as e:
+                    logger.error(f"停止浏览器进程失败: {e}")
+
+                # Popen.wait(timeout) 是阻塞调用，与启动重试/监控退出一致放到线程里；
+                # 若传入的是 async wait() 的 Process 接口则直接 await。超时后再强杀回收。
+                try:
+                    if inspect.iscoroutinefunction(proc.wait):
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=5)
+                        except TimeoutError:
+                            proc.kill()
+                            await asyncio.wait_for(proc.wait(), timeout=5)
+                    else:
+                        try:
+                            await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
+                        except (subprocess.TimeoutExpired, TimeoutError):
+                            proc.kill()
+                            await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
+                except Exception as e:
+                    logger.error(f"回收浏览器进程失败: {e}")
+            finally:
+                self.browser_process = None
 
         logger.info("监控已停止")
 

@@ -59,6 +59,7 @@ export const SlashCommandMenu = ({
                     key={option.id}
                     ref={isActive ? activeItemRef : null}
                     type="button"
+                    tabIndex={-1}
                     role="option"
                     aria-selected={isActive}
                     className={cn(
@@ -69,6 +70,8 @@ export const SlashCommandMenu = ({
                     )}
                     onMouseDown={(event) => {
                       event.preventDefault();
+                    }}
+                    onClick={() => {
                       onSelect(option);
                     }}
                     onMouseEnter={() => onHover(index)}

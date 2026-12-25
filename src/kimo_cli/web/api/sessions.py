@@ -497,7 +497,7 @@ async def session_activity(
     """
     from kimo_cli.web.user_auth import get_current_user_sse
 
-    user = get_current_user_sse(request)
+    user = await asyncio.to_thread(get_current_user_sse, request)
     mine = user["id"] if user is not None else None
     owners: dict[UUID, bool] = {}
 
@@ -550,7 +550,33 @@ async def get_session(
         ensure_session_access(session, http_request)
         session_process = runner.get_session(session_id)
         session.is_running = session_process is not None and session_process.is_running
-        session.status = session_process.status if session_process else None
+        background_tasks = background_interrupted = 0
+        if session.session_dir is not None:
+            background_tasks, background_interrupted = await asyncio.to_thread(
+                background_status_counts, Path(session.session_dir)
+            )
+        if session_process:
+            session.status = session_process.status.model_copy(
+                update={
+                    "background_tasks": background_tasks,
+                    "background_interrupted": background_interrupted,
+                }
+            )
+        elif background_tasks or background_interrupted:
+            # Mirror list_sessions: surface background state without a live process.
+            session.status = SessionStatus(
+                session_id=session.session_id,
+                state="stopped",
+                seq=0,
+                worker_id=None,
+                reason=None,
+                detail=None,
+                updated_at=datetime.now(UTC),
+                background_tasks=background_tasks,
+                background_interrupted=background_interrupted,
+            )
+        else:
+            session.status = None
     return session
 
 
@@ -1552,6 +1578,21 @@ async def update_session(
                 )
             await _persist_updates()
             await session_process.restart_worker(reason="model_update")
+    elif request.model is not None and session_process is not None:
+        # Serialize with a concurrent WS prompt start so the worker cannot
+        # read session_config.json before the override lands on disk.
+        async with _prompt_lock_for(session_process):
+            if session_process.is_running:
+                if session_process.is_busy and session_process.status.state != "error":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Session is busy generating a response. "
+                        "Please wait for it to complete before switching model.",
+                    )
+                await _persist_updates()
+                await session_process.restart_worker(reason="model_update")
+            else:
+                await _persist_updates()
     else:
         await _persist_updates()
 
@@ -1742,7 +1783,8 @@ async def generate_session_title(
     if not user_message or not assistant_response:
         first_turn = await asyncio.to_thread(extract_first_turn_from_wire, session_dir)
         if first_turn:
-            user_message, assistant_response = first_turn
+            user_message = user_message or first_turn[0]
+            assistant_response = assistant_response or first_turn[1]
 
     # If still no user message, return default title
     if not user_message:

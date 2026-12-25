@@ -396,16 +396,22 @@ function EvidenceSection({
   const [groups, setGroups] = useState<EvidenceGroup[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const evidenceRequestRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const requestId = evidenceRequestRef.current + 1;
+    evidenceRequestRef.current = requestId;
     setLoading(true);
     setError(null);
     try {
-      setGroups(await getEvidence(appliedPattern));
+      const result = await getEvidence(appliedPattern);
+      if (requestId !== evidenceRequestRef.current) return;
+      setGroups(result);
     } catch (err) {
+      if (requestId !== evidenceRequestRef.current) return;
       setError(err instanceof Error ? err.message : t("evolution.loadFailed"));
     } finally {
-      setLoading(false);
+      if (requestId === evidenceRequestRef.current) setLoading(false);
     }
   }, [appliedPattern, t]);
 

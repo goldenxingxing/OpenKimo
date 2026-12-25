@@ -27,7 +27,10 @@ _FAMILY_ORDER: tuple[DurableIntentFamily, ...] = ("remember", "preference", "fix
 # remember this" contains a perfectly good positive marker.
 _NEGATIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:do\s*n[o']?t|don't|never|no\s+need\s+to|stop|avoid|without)\s+"
+        r"\b(?:do\s*n[o']?t|don['’]?t|did\s+not|didn['’]?t|does\s+not|doesn['’]?t|"
+        r"won['’]?t|will\s+not|can['’]?t|cannot|can\s+not|should\s+not|shouldn['’]?t|"
+        r"could\s+not|couldn['’]?t|would\s+not|wouldn['’]?t|"
+        r"never|no\s+need\s+to|stop|avoid|without)\s+"
         r"(?:ever\s+)?(?:remember|memoriz|memoris|record|save|store|persist|"
         r"keep|note|write\s+down|write\s+to|add\s+to)",
         re.IGNORECASE,

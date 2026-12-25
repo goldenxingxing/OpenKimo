@@ -64,11 +64,11 @@ class Print:
         loop = asyncio.get_running_loop()
         remove_sigint = install_sigint_handler(loop, _handler)
 
-        if command is None and not sys.stdin.isatty() and self.input_format == "text":
-            command = sys.stdin.read().strip()
-            logger.info("Read command from stdin: {command}", command=command)
-
         try:
+            if command is None and not sys.stdin.isatty() and self.input_format == "text":
+                command = (await asyncio.to_thread(sys.stdin.read)).strip()
+                logger.info("Read command from stdin: {command}", command=command)
+
             while True:
                 if command is None:
                     if self.input_format == "text":
@@ -428,7 +428,7 @@ class Print:
             logger.error("Interrupted by user")
             print("Interrupted by user")
             return ExitCode.FAILURE
-        except (KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
             # Not an internal error: re-raise without the "Unknown error" banner.
             raise
         except BaseException as e:

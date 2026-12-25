@@ -365,6 +365,10 @@ class SessionProcess:
         # replacement. Kept separate from `_lock` so subclass start/stop hooks
         # (notably container cleanup) remain polymorphic and deadlock-free.
         self._prompt_lock = asyncio.Lock()
+        # Serializes drain_pending_prompt's check-send-pop sequence across the
+        # read loop and restart/websocket tasks. Distinct from `_prompt_lock`
+        # because send_message acquires `_prompt_lock` internally.
+        self._drain_prompt_lock = asyncio.Lock()
         # Attachment selection, `.sent` reservation and delivery are one
         # transaction. Otherwise a concurrent prompt can consume another
         # prompt's reservation or clear its rollback receipt.
@@ -491,21 +495,26 @@ class SessionProcess:
 
     async def drain_pending_prompt(self) -> None:
         """Send the next held prompt once no turn is running."""
-        if self.is_busy or not self._pending_prompts:
-            return
-        if self._deferred_restart_reason is not None:
-            # The idle window belongs to the pending restart; it drains after
-            # the replacement worker is up (see _apply_deferred_restart).
-            return
-        prompt_id, raw = self._pending_prompts[0]
-        try:
-            await self.send_message(raw)
-        except Exception:
-            # The user's message must not vanish because a write failed: put
-            # it back and let the next idle edge try again.
-            logger.exception(f"Failed to send held prompt {prompt_id} to session {self.session_id}")
-            return
-        self._pending_prompts.pop(0)
+        async with self._drain_prompt_lock:
+            if self.is_busy or not self._pending_prompts:
+                return
+            if self._deferred_restart_reason is not None:
+                # The idle window belongs to the pending restart; it drains after
+                # the replacement worker is up (see _apply_deferred_restart).
+                return
+            prompt_id, raw = self._pending_prompts[0]
+            try:
+                await self.send_message(raw)
+            except Exception:
+                # The user's message must not vanish because a write failed: put
+                # it back and let the next idle edge try again.
+                logger.exception(
+                    f"Failed to send held prompt {prompt_id} to session {self.session_id}"
+                )
+                return
+            # Remove exactly the entry we sent, not whatever moved to index 0
+            # while send_message was awaiting.
+            self._pending_prompts = [p for p in self._pending_prompts if p[0] != prompt_id]
 
     @property
     def waiting_on_background(self) -> bool:

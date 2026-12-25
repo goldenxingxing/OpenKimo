@@ -586,29 +586,26 @@ class ACPSession:
     async def _send_tool_call_part(self, part: ToolCallPart):
         """Send tool call part (streaming arguments)."""
         assert self._turn_state is not None
-        if (
-            not self._id
-            or not self._conn
-            or not part.arguments_part
-            or self._turn_state.last_tool_call is None
-        ):
+        state = (
+            self._turn_state.tool_calls.get(part.tool_call_id) if part.tool_call_id else None
+        ) or self._turn_state.last_tool_call
+        if not self._id or not self._conn or not part.arguments_part or state is None:
             return
 
-        # Append new arguments part to the last tool call
-        self._turn_state.last_tool_call.append_args_part(part.arguments_part)
+        # Route by tool_call_id when present so interleaved parallel tool calls
+        # do not append fragments to the most recent call by mistake.
+        state.append_args_part(part.arguments_part)
 
         # Update the tool call with new content and title
         update = acp.schema.ToolCallProgress(
             session_update="tool_call_update",
-            tool_call_id=self._turn_state.last_tool_call.acp_tool_call_id,
-            title=self._turn_state.last_tool_call.get_title(),
+            tool_call_id=state.acp_tool_call_id,
+            title=state.get_title(),
             status="in_progress",
             content=[
                 acp.schema.ContentToolCallContent(
                     type="content",
-                    content=acp.schema.TextContentBlock(
-                        type="text", text=self._turn_state.last_tool_call.args
-                    ),
+                    content=acp.schema.TextContentBlock(type="text", text=state.args),
                 )
             ],
         )

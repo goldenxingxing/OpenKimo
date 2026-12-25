@@ -172,6 +172,9 @@ def _parse_tool_call_part(payload: str) -> ToolCallPart:
         arguments_part = value
     if isinstance(arguments_part, (dict, list)):
         arguments_part = json.dumps(arguments_part, separators=(",", ":"))
+    elif arguments_part is not None and not isinstance(arguments_part, str):
+        # Non-string scalars (e.g. `0`, `true`) can be streamed argument chunks.
+        arguments_part = json.dumps(arguments_part)
     return ToolCallPart(arguments_part=None if arguments_part in (None, "") else arguments_part)
 
 

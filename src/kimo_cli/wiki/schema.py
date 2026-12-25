@@ -138,15 +138,15 @@ def resolve_page_path(root: Path, logical_path: str) -> Path:
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip("\r\n") != "---":
         raise UnsafeWikiPage("Wiki pages must start with YAML frontmatter")
     for index, line in enumerate(lines[1:], start=1):
-        if line.strip() == "---":
+        if line.rstrip("\r\n") == "---":
             raw = "".join(lines[1:index])
             body = "".join(lines[index + 1 :])
             try:
                 parsed = yaml.safe_load(raw)
-            except yaml.YAMLError as exc:
+            except (yaml.YAMLError, RecursionError) as exc:
                 raise UnsafeWikiPage("invalid Wiki YAML frontmatter") from exc
             if not isinstance(parsed, dict):
                 raise UnsafeWikiPage("Wiki frontmatter must be a mapping")

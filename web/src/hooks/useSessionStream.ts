@@ -4166,6 +4166,7 @@ export function useSessionStream(
       setAwaitingFirstResponse(false);
       setStatus("error");
       clearStepRetryStatus();
+      completeStreamingMessages();
       rejectPendingMessages(connectionError);
     }
   }, [

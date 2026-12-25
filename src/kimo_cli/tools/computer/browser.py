@@ -282,6 +282,20 @@ class ComputerBrowser(CallableTool2[Params]):
             return shared.fail(
                 "action='pointer' 需要 pointer_action", brief="Missing pointer action"
             )
+        # Fail on missing action arguments before asking approval or binding (or
+        # launching) a browser: the driver would reject them anyway.
+        if params.action == "navigate" and not params.url:
+            return shared.fail("action='navigate' 需要 url", brief="Missing url")
+        if params.action == "click" and not params.ref and (params.x is None or params.y is None):
+            return shared.fail(
+                "action='click' 需要 ref 或完整的 x/y 坐标", brief="Missing click target"
+            )
+        if params.action == "type" and not params.text:
+            return shared.fail("action='type' 需要 text", brief="Missing text")
+        if params.action == "select" and not (params.value or params.label):
+            return shared.fail(
+                "action='select' 需要 value 或 label", brief="Missing option value/label"
+            )
         exempt_read = self._exempt_read(params)
         # An exempt read skipped the gate, so it must not bind. With the gate off
         # nothing is gated and there is no consent to protect, so recovery stays.
@@ -289,6 +303,32 @@ class ComputerBrowser(CallableTool2[Params]):
         if err := await self._maybe_approve(params):
             return err
         try:
+            if params.action == "page":
+                # The driver's ``page`` locates by pid/window_id, not target_id/tab_id:
+                # never overwrite the cached tab binding with ids this query never used.
+                if params.pid is None and params.window_id is None:
+                    return shared.fail(
+                        "action='page' 需要 pid/window_id 定位窗口，不支持按 target_id/tab_id 定位",
+                        brief="page needs pid/window_id",
+                    )
+                page_args: dict[str, Any] = {"action": params.page_action or "text"}
+                if params.css_selector:
+                    page_args["css_selector"] = params.css_selector
+                if params.pid is not None:
+                    page_args["pid"] = params.pid
+                if params.window_id is not None:
+                    page_args["window_id"] = params.window_id
+                page_result = await shared.call("page", page_args)
+                if page_err := shared.check_result(page_result, what="page"):
+                    return page_err
+                return shared.ok(
+                    text=shared.clip_tree(shared.result_text(page_result)),
+                    message="browser page ok",
+                    images=list(getattr(page_result, "images", None) or []),
+                    capabilities=self._capabilities,
+                    max_dim=params.max_image_dimension or self._max_dim,
+                    brief="browser page",
+                )
             ids: dict[str, str] = {}
             # ``prepare`` first: it is its own outcome, and checking the ids
             # before it made prepare+target_id+tab_id fall through to the
@@ -299,12 +339,16 @@ class ComputerBrowser(CallableTool2[Params]):
                 if err:
                     return err
                 self._ids = dict(ids) or None
-                return shared.ok(
-                    text=shared.result_text(
-                        await shared.call("get_browser_state", {**ids, "include_snapshot": False})
+                text = "prepared"
+                if ids:
+                    state = await shared.call(
+                        "get_browser_state", {**ids, "include_snapshot": False}
                     )
-                    if ids
-                    else "prepared",
+                    if state_err := shared.check_result(state, what="get_browser_state"):
+                        return state_err
+                    text = shared.result_text(state)
+                return shared.ok(
+                    text=text,
                     message=f"browser prepared: {ids}",
                     capabilities=self._capabilities,
                     brief="Browser prepared",
@@ -331,17 +375,7 @@ class ComputerBrowser(CallableTool2[Params]):
                     ids["target_id"] = params.target_id
             self._ids = dict(ids) or None
 
-            if params.action == "page":
-                args: dict[str, Any] = {"action": params.page_action or "text"}
-                if params.css_selector:
-                    args["css_selector"] = params.css_selector
-                if params.pid is not None:
-                    args["pid"] = params.pid
-                if params.window_id is not None:
-                    args["window_id"] = params.window_id
-                result = await shared.call("page", args)
-                tool = "page"
-            elif params.action == "read":
+            if params.action == "read":
                 args = {**ids, "include_snapshot": True, "include_screenshot": params.screenshot}
                 if params.query:
                     args["query"] = params.query

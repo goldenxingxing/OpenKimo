@@ -39,6 +39,10 @@ def replace_tools(
         )
 
 
+#: Bound for post-timeout terminal cleanup/output RPCs against a stalled client.
+_POST_TIMEOUT_RPC_SECONDS = 5.0
+
+
 class HideOutputDisplayBlock(DisplayBlock):
     """A special DisplayBlock that indicates output should be hidden in ACP clients."""
 
@@ -68,12 +72,15 @@ class Terminal(CallableTool2[ShellParams]):
             return await self._shell_tool(params)
 
         builder = ToolResultBuilder()
+
+        if not params.command:
+            # Return before adding HideOutputDisplayBlock so ACP clients receive
+            # the error text instead of an empty failed update.
+            return builder.error("Command cannot be empty.", brief="Empty command")
+
         # Hide tool output because we use `TerminalToolCallContent` which already streams output
         # directly to the user.
         builder.display(HideOutputDisplayBlock())
-
-        if not params.command:
-            return builder.error("Command cannot be empty.", brief="Empty command")
 
         # Same rewrites as local execution (`Shell.preprocess_command`): without
         # them `>nul` is not rewritten on Windows and a command behaves
@@ -105,7 +112,10 @@ class Terminal(CallableTool2[ShellParams]):
             resp = await self._acp_conn.create_terminal(
                 command=command,
                 session_id=self._acp_session_id,
-                output_byte_limit=builder.max_chars,
+                # Client limit is in bytes while builder.max_chars counts
+                # characters; budget 4 bytes per char so the character budget
+                # is the limit that triggers first for multi-byte UTF-8.
+                output_byte_limit=builder.max_chars * 4,
             )
             terminal_id = resp.terminal_id
 
@@ -138,27 +148,37 @@ class Terminal(CallableTool2[ShellParams]):
                 # Best-effort kill: a dropped connection here must not mask the
                 # timeout result; `release_terminal` in `finally` still runs.
                 with suppress(Exception):
-                    await self._acp_conn.kill_terminal(
+                    async with asyncio.timeout(_POST_TIMEOUT_RPC_SECONDS):
+                        await self._acp_conn.kill_terminal(
+                            session_id=self._acp_session_id,
+                            terminal_id=terminal_id,
+                        )
+
+            output_response: acp.schema.TerminalOutputResponse | None = None
+            try:
+                async with asyncio.timeout(_POST_TIMEOUT_RPC_SECONDS):
+                    output_response = await self._acp_conn.terminal_output(
                         session_id=self._acp_session_id,
                         terminal_id=terminal_id,
                     )
-
-            output_response = await self._acp_conn.terminal_output(
-                session_id=self._acp_session_id,
-                terminal_id=terminal_id,
-            )
-            builder.write(output_response.output)
-            # wait_for_terminal_exit is authoritative; only fall back to the
-            # output snapshot when the wait never produced a result (timeout).
-            if exit_status is None and output_response.exit_status:
-                exit_status = output_response.exit_status
+            except TimeoutError:
+                # A stalled client must not hang the post-timeout cleanup; only
+                # the timeout path can tolerate losing the output snapshot.
+                if not timed_out:
+                    raise
+            if output_response is not None:
+                builder.write(output_response.output)
+                # wait_for_terminal_exit is authoritative; only fall back to the
+                # output snapshot when the wait never produced a result (timeout).
+                if exit_status is None and output_response.exit_status:
+                    exit_status = output_response.exit_status
 
             exit_code = exit_status.exit_code if exit_status else None
             exit_signal = exit_status.signal if exit_status else None
 
             truncated_note = (
                 " Output was truncated by the client output limit."
-                if output_response.truncated
+                if output_response is not None and output_response.truncated
                 else ""
             )
 

@@ -310,7 +310,8 @@ const LITERAL_REGION =
   /(^|\n)```[a-z]*\n[\s\S]*?\n```|`[^`\n]+`|~~[\s\S]*?~~/g;
 
 /** Existing markdown links and images — never touch their contents. */
-const MARKDOWN_LINK = /\[[^\]]*\]\([^)\s]*\)|!\[[^\]]*\]\([^)\s]*\)/g;
+const MARKDOWN_LINK =
+  /!?\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
 
 /** Custom scheme handled by the OpenPathAnchor markdown component. */
 export const OPEN_PATH_SCHEME = "open-path://";
@@ -385,7 +386,7 @@ export function linkifyPathsMarkdown(
     edits.push({
       start: rawStart,
       end: rawStart + cleaned.length,
-      replacement: `[${cleaned}](${encodeOpenPathHref(resolved)})`,
+      replacement: `[${cleaned.replace(/\[|\]/g, "\\$&")}](${encodeOpenPathHref(resolved)})`,
     });
   }
   if (edits.length === 0) return markdown;
@@ -402,6 +403,55 @@ export function linkifyPathsMarkdown(
   return parts.join("");
 }
 
+export type StandalonePathOptions = {
+  /**
+   * Accept a path that contains spaces. Only for explicitly delimited spans
+   * (inline code, markdown link destinations): in plain prose whitespace ends
+   * a mention, but a code span's backticks bound it — `` `dir/My Report.md` ``
+   * is one token even though it contains a space.
+   */
+  allowWhitespace?: boolean;
+};
+
+/** Line breaks / tabs never belong inside a single path mention. */
+const WHITESPACE_BREAK = /[\r\n\t]/;
+
+/** One or more whitespace characters — splits a whitespace-bearing path into chunks. */
+const WHITESPACE_SPLIT = /\s+/;
+
+/**
+ * A whitespace-bearing path inside an explicitly delimited span. Requires a
+ * directory component, a path-like first token (so a code span holding a
+ * shell command like `head -5 output/report.md` never links), no URL scheme,
+ * and a letter-led file extension (or a trailing separator for a directory).
+ */
+function isWhitespaceBearingPath(
+  text: string,
+  workDir?: string | null,
+): boolean {
+  if (WHITESPACE_BREAK.test(text)) return false;
+  if (text.length > 512) return false;
+  if (text.includes("@") || text.startsWith("//")) return false;
+  if (URL_PREFIX.test(text)) return false;
+  if (!PATH_SEPARATOR.test(text)) return false;
+  const absolute =
+    text.startsWith("/") ||
+    text.startsWith("~/") ||
+    WINDOWS_ABSOLUTE.test(text);
+  if (!(absolute || workDir)) return false;
+  // The first whitespace-separated chunk must itself look like the start of a
+  // path (carry a separator), which rejects prose and shell commands whose
+  // first token is a word.
+  const firstChunk = text.split(WHITESPACE_SPLIT)[0] ?? "";
+  if (!PATH_SEPARATOR.test(firstChunk)) return false;
+  const isDirectory = TRAILING_SEPARATOR.test(text);
+  const segments = text.split(PATH_SEPARATOR).filter(Boolean);
+  const lastSegment = segments.pop() ?? "";
+  if (segments.length === 0) return false;
+  if (isDirectory) return true;
+  return hasLetterLedExtension(lastSegment) || hasKnownFileExtension(lastSegment);
+}
+
 /**
  * Whether a standalone string (e.g. the content of an inline code span) is
  * itself one path mention. Used to make backticked paths clickable: absolute
@@ -414,9 +464,19 @@ export function linkifyPathsMarkdown(
 export function isLikelyStandalonePath(
   text: string,
   workDir?: string | null,
+  options?: StandalonePathOptions,
 ): boolean {
   const trimmed = text.trim();
   if (trimmed !== text || text.length < 2) return false;
+
+  if (options?.allowWhitespace && HAS_WHITESPACE.test(text)) {
+    // `《dir/My Report.md》` inside a code span cites the same file.
+    const token = stripCitationMarks(text);
+    if (token !== text) {
+      return isLikelyStandalonePath(token, workDir, options);
+    }
+    return isWhitespaceBearingPath(text, workDir);
+  }
 
   // A relative mention is acceptable only with a work directory to resolve
   // against. Bare filenames need a whitelisted extension; a path with
@@ -517,7 +577,7 @@ export function resolveLocalLinkPath(
 ): string | null {
   if (!href || isOpenPathHref(href)) return null;
   const decoded = decodePercentEscapes(href);
-  if (!isLikelyStandalonePath(decoded, workDir)) {
+  if (!isLikelyStandalonePath(decoded, workDir, { allowWhitespace: true })) {
     return null;
   }
   return resolveMentionedPath(decoded, workDir ?? null);

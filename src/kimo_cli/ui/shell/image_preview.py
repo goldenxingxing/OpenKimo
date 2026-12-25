@@ -52,7 +52,7 @@ def detect_protocol(env: Mapping[str, str] | None = None) -> ImageProtocol | Non
 
     if env.get("KITTY_WINDOW_ID") or "kitty" in term:
         return "kitty"
-    if term_program in {"iTerm.app", "WezTerm"}:
+    if term_program in {"iTerm.app", "WezTerm", "mintty"}:
         return "iterm2"
     # WezTerm also exports TERM_PROGRAM=WezTerm; some terminals only set TERM.
     if "wezterm" in term.lower():

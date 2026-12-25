@@ -39,10 +39,10 @@ def get_editor_command(configured: str = "") -> list[str] | None:
         value = os.environ.get(var)
         if value:
             try:
-                return shlex.split(value)
+                if cmd := shlex.split(value):
+                    return cmd
             except ValueError:
                 logger.warning("Invalid {} value: {}", var, value)
-                continue
 
     for cmd, binary in _EDITOR_CANDIDATES:
         if shutil.which(binary):

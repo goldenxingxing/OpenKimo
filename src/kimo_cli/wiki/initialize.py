@@ -91,13 +91,19 @@ def _copy_template_exclusive(name: str, destination: Path, root: Path) -> None:
     if destination.exists() or destination.is_symlink():
         _assert_regular_file(destination, root)
         return
+    data = _template_bytes(name)
     try:
-        with destination.open("xb") as output:
-            output.write(_template_bytes(name))
+        output = destination.open("xb")
     except FileExistsError:
         _assert_regular_file(destination, root)
-    else:
-        _assert_regular_file(destination, root)
+        return
+    try:
+        with output:
+            output.write(data)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    _assert_regular_file(destination, root)
 
 
 def _template_bytes(name: str) -> bytes:

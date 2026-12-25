@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 import re
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -34,6 +35,7 @@ _PASTED_TEXT_PLACEHOLDER_RE = re.compile(
 
 _TEXT_PASTE_CHAR_THRESHOLD = get_env_int("KIMO_CLI_PASTE_CHAR_THRESHOLD", 1000)
 _TEXT_PASTE_LINE_THRESHOLD = get_env_int("KIMO_CLI_PASTE_LINE_THRESHOLD", 15)
+_PASTED_TEXT_MAX_ENTRIES = 128
 
 
 def sanitize_surrogates(text: str) -> str:
@@ -251,13 +253,15 @@ class PastedTextEntry:
 
 class PastedTextPlaceholderHandler:
     def __init__(self) -> None:
-        self._entries: dict[int, PastedTextEntry] = {}
+        self._entries: OrderedDict[int, PastedTextEntry] = OrderedDict()
         self._next_id = 1
 
     def create_placeholder(self, text: str) -> str:
         normalized = sanitize_surrogates(normalize_pasted_text(text))
         entry = PastedTextEntry(paste_id=self._next_id, text=normalized)
         self._entries[entry.paste_id] = entry
+        while len(self._entries) > _PASTED_TEXT_MAX_ENTRIES:
+            self._entries.popitem(last=False)
         self._next_id += 1
         return entry.token
 
@@ -268,7 +272,10 @@ class PastedTextPlaceholderHandler:
         return self.create_placeholder(normalized)
 
     def entry_for_id(self, paste_id: int) -> PastedTextEntry | None:
-        return self._entries.get(paste_id)
+        entry = self._entries.get(paste_id)
+        if entry is not None:
+            self._entries.move_to_end(paste_id)
+        return entry
 
     def iter_entries_for_command(
         self, command: str

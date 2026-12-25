@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -49,6 +50,7 @@ class EnterPlanMode(CallableTool2[Params]):
     def __init__(self) -> None:
         super().__init__()
         self._toggle_callback: Callable[[], Awaitable[bool]] | None = None
+        self._set_plan_mode_callback: Callable[[bool], Awaitable[bool] | bool] | None = None
         self._plan_file_path_getter: Callable[[], Path | None] | None = None
         self._plan_mode_checker: Callable[[], bool] | None = None
         self._is_auto_approve: Callable[[], bool] | None = None
@@ -61,12 +63,33 @@ class EnterPlanMode(CallableTool2[Params]):
         is_auto_approve: Callable[[], bool] | None = None,
         *,
         is_yolo: Callable[[], bool] | None = None,
+        set_plan_mode_callback: Callable[[bool], Awaitable[bool] | bool] | None = None,
     ) -> None:
         """Late-bind soul callbacks after KimoSoul is constructed."""
         self._toggle_callback = toggle_callback
+        if set_plan_mode_callback is None:
+            # KimoSoul passes its bound `toggle_plan_mode`; derive the soul's
+            # explicit setter so we never invert a state changed during wait().
+            soul = getattr(toggle_callback, "__self__", None)
+            set_plan_mode_callback = getattr(soul, "set_plan_mode_from_manual", None)
+        self._set_plan_mode_callback = set_plan_mode_callback
         self._plan_file_path_getter = plan_file_path_getter
         self._plan_mode_checker = plan_mode_checker
         self._is_auto_approve = is_auto_approve or is_yolo
+
+    async def _ensure_plan_mode_on(self) -> None:
+        """Set plan mode ON without toggling off a concurrently enabled mode."""
+        if self._set_plan_mode_callback is not None:
+            result = self._set_plan_mode_callback(True)
+            if inspect.isawaitable(result):
+                await result
+            return
+        # Fallback when only a toggle callback was supplied: if plan mode is
+        # already ON, do nothing rather than flipping it back OFF.
+        if self._plan_mode_checker and self._plan_mode_checker():
+            return
+        if self._toggle_callback is not None:
+            await self._toggle_callback()
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -88,7 +111,7 @@ class EnterPlanMode(CallableTool2[Params]):
             from kimo_cli.telemetry import track
 
             track("plan_enter_resolved", outcome="auto_approved")
-            await self._toggle_callback()
+            await self._ensure_plan_mode_on()
             plan_path = self._plan_file_path_getter()
             return ToolReturnValue(
                 is_error=False,
@@ -170,7 +193,7 @@ class EnterPlanMode(CallableTool2[Params]):
             from kimo_cli.telemetry import track
 
             track("plan_enter_resolved", outcome="accepted")
-            await self._toggle_callback()
+            await self._ensure_plan_mode_on()
             plan_path = self._plan_file_path_getter()
             return ToolReturnValue(
                 is_error=False,

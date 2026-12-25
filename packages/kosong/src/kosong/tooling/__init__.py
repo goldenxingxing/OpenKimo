@@ -171,7 +171,10 @@ class Tool(BaseModel):
 
     @model_validator(mode="after")
     def _validate_parameters(self) -> Self:
-        jsonschema.validate(self.parameters, jsonschema.Draft202012Validator.META_SCHEMA)
+        try:
+            jsonschema.validate(self.parameters, jsonschema.Draft202012Validator.META_SCHEMA)
+        except jsonschema.ValidationError as e:
+            raise ValueError(str(e)) from e
         return self
 
 

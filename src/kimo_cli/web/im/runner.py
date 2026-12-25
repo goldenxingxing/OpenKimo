@@ -181,4 +181,4 @@ class ImTurnRunner:
 
     async def drop_session(self, channel_id: int, external_id: str) -> None:
         async with self._lock_for(channel_id, external_id):
-            db.drop_binding(channel_id, external_id)
+            await asyncio.to_thread(db.drop_binding, channel_id, external_id)

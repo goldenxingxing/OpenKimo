@@ -19,6 +19,7 @@ Output policy:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -32,6 +33,13 @@ _MAX_B64_INLINE = 2_500_000
 
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
 _AUDIO_SUFFIXES = {".wav", ".mp3", ".opus", ".m4a", ".aac", ".ogg"}
+
+_IMAGE_MIME_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 
 
 def _sniff_image_mime(b64: str) -> str:
@@ -168,15 +176,17 @@ class MessageParser:
             text_bits.append("[图片下载失败]")
             return
         b64 = base64.b64encode(data).decode("ascii")
+        mime = _sniff_image_mime(b64)
         if len(b64) <= _MAX_B64_INLINE:
             parts.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:{_sniff_image_mime(b64)};base64,{b64}"},
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
                 }
             )
         else:
-            path = self._save(data, "image.jpg")
+            suffix = _IMAGE_MIME_SUFFIXES.get(mime, ".jpg")
+            path = await asyncio.to_thread(self._save, data, f"image{suffix}")
             text_bits.append(
                 f"[用户发送了一张图片，已保存到: {path}，请用 ReadMediaFile 工具查看内容]"
             )
@@ -195,7 +205,7 @@ class MessageParser:
         if not data:
             text_bits.append(f"[附件 {file_name} 下载失败]")
             return
-        path = self._save(data, file_name)
+        path = await asyncio.to_thread(self._save, data, file_name)
         suffix = Path(file_name).suffix.lower()
         if suffix in _VIDEO_SUFFIXES:
             text_bits.append(

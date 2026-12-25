@@ -18,15 +18,18 @@ class SessionMap:
     def _load(self) -> None:
         try:
             if self.path.exists():
-                self._map = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                # 合法 JSON 也可能是 null/list/数字；非对象一律回退空映射。
+                self._map = data if isinstance(data, dict) else {}
+        except Exception as e:
+            print(f"[session_map] load failed ({self.path}): {e}", flush=True)
             self._map = {}
 
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # 原子写：先写同目录临时文件再 os.replace，避免进程中途崩溃把
-            # JSON 截成半个文件——下次 _load() 会静默重置为 {}，丢掉全部映射。
+            # JSON 截成半个文件——下次 _load() 会记录错误并重置为 {}，丢掉全部映射。
             tmp = self.path.with_name(self.path.name + ".tmp")
             tmp.write_text(
                 json.dumps(self._map, ensure_ascii=False, indent=2),

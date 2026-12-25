@@ -4,28 +4,30 @@ import { App } from "./App.tsx";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import "./index.css";
 
-class ErrorBoundary extends Component<
+export class ErrorBoundary extends Component<
   { children: ReactNode },
-  { error: Error | null }
+  { error: unknown }
 > {
-  state: { error: Error | null } = { error: null };
+  state: { error: unknown } = { error: null };
 
-  static getDerivedStateFromError(error: Error) {
-    return { error };
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error ?? new Error("Unknown error") };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
+  componentDidCatch(error: unknown, info: ErrorInfo) {
     console.error("Uncaught error:", error, info);
   }
 
   render() {
-    if (this.state.error) {
+    if (this.state.error !== null) {
       return (
         <div className="flex h-screen items-center justify-center bg-background text-foreground">
           <div className="max-w-md space-y-4 text-center">
             <h1 className="text-lg font-semibold">Something went wrong</h1>
             <pre className="rounded border bg-muted p-3 text-xs text-left overflow-auto max-h-48 whitespace-pre-wrap">
-              {this.state.error.message}
+              {this.state.error instanceof Error
+                ? this.state.error.message
+                : String(this.state.error)}
             </pre>
             <button
               onClick={() => window.location.reload()}

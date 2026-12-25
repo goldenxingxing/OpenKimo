@@ -178,12 +178,50 @@ def _device_model() -> str:
     return "Unknown"
 
 
+_DEVICE_ID_READ_RETRIES = 10
+_DEVICE_ID_READ_INTERVAL_S = 0.005
+
+
+def _read_device_id(path: Path) -> str:
+    """Read a plausible device id from disk, or "" while absent/partial."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not value or len(value) > 128:
+        return ""
+    if not value.isprintable() or any(ch.isspace() for ch in value):
+        return ""
+    return value
+
+
 def get_device_id() -> str:
     path = _device_id_path()
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
     device_id = uuid.uuid4().hex
-    path.write_text(device_id, encoding="utf-8")
+    try:
+        # Exclusive create: only one concurrent first launch can write the file.
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(device_id)
+    except FileExistsError:
+        # Another process may have created the file and not finished writing
+        # yet; give its writer a short bounded window before reading.
+        for attempt in range(_DEVICE_ID_READ_RETRIES + 1):
+            existing = _read_device_id(path)
+            if existing:
+                return existing
+            if attempt < _DEVICE_ID_READ_RETRIES:
+                time.sleep(_DEVICE_ID_READ_INTERVAL_S)
+        # Still empty/invalid after retries (e.g. stale empty file). Replace
+        # atomically and re-read so the return matches what is on disk.
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(device_id, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            with suppress(OSError):
+                tmp_path.unlink()
+        return _read_device_id(path) or device_id
+
     _ensure_private_file(path)
     from kimo_cli.telemetry import track
 
@@ -475,6 +513,11 @@ class OAuthManager:
                 return ref
             if ref.key not in migrated_keys:
                 load_tokens(ref)
+                # load_tokens swallows OSError from _save_to_file and still
+                # returns the keyring token; only point config at "file" once
+                # the file actually exists so a failed migration is not orphaned.
+                if _load_from_file(ref.key) is None:
+                    return ref
                 migrated_keys.add(ref.key)
             changed = True
             return OAuthRef(storage="file", key=ref.key)

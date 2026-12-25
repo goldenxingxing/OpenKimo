@@ -142,6 +142,9 @@ def mcp_add(
                 err=True,
             )
             raise typer.Exit(code=1)
+        if not server_args[0].strip():
+            typer.echo("The MCP server command must not be empty.", err=True)
+            raise typer.Exit(code=1)
         if header:
             typer.echo("--header is only valid for http transport.", err=True)
             raise typer.Exit(code=1)
@@ -165,7 +168,14 @@ def mcp_add(
                 err=True,
             )
             raise typer.Exit(code=1)
-        server_config = {"url": server_args[0], "transport": "http"}
+        url = server_args[0].strip()
+        if not url or not url.lower().startswith(("http://", "https://")):
+            typer.echo(
+                "A valid http(s) URL is required for http transport.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        server_config = {"url": url, "transport": "http"}
         if header:
             server_config["headers"] = _parse_key_value_pairs(
                 header, "header", separator=":", strip_whitespace=True

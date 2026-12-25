@@ -40,6 +40,32 @@ def validate_skill_url(url: str) -> str:
 _BLOCKED_HOST_SUFFIXES = (".internal", ".local", ".localhost")
 
 
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        # inet_aton also covers integer, hex, octal and short IPv4 forms such
+        # as 2130706433, 0x7f000001 and 127.1 that ip_address() rejects.
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
+
+
+def _is_internal_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    return (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+    )
+
+
 def _reject_internal_host(hostname: str) -> None:
     """Refuse hosts that point back into the machine or the local network.
 
@@ -50,22 +76,96 @@ def _reject_internal_host(hostname: str) -> None:
     host = hostname.strip("[]").lower()
     if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
         raise ValueError(f"Skill source host is not allowed: {hostname}")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return
-    if (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-    ):
+    address = _parse_ip_literal(host)
+    if address is not None and _is_internal_address(address):
         raise ValueError(f"Skill source address is not allowed: {hostname}")
 
 
+def _resolve_allowed_ips(hostname: str) -> list[str]:
+    """Resolve a host and return the public IPs verified for connecting."""
+    host = hostname.strip("[]").lower()
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        if _is_internal_address(literal):
+            raise ValueError(f"Skill source address is not allowed: {hostname}")
+        return [str(literal)]
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve skill source host: {hostname}") from exc
+    if not infos:
+        raise ValueError(f"Could not resolve skill source host: {hostname}")
+    ips: list[str] = []
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if _is_internal_address(address):
+            raise ValueError(f"Skill source address is not allowed: {hostname}")
+        ips.append(str(address))
+    return ips
+
+
+def _reject_internal_resolved_host(hostname: str) -> None:
+    """Resolve a hostname and reject private/internal addresses (SSRF)."""
+    _resolve_allowed_ips(hostname)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that only connects to pre-validated IPs.
+
+    ``self.host`` (original domain) is kept for the TLS SNI, certificate check
+    and Host header; only the TCP connect target is the verified IP.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        *args: object,
+        pinned: dict[str, list[str]],
+        **kwargs: object,
+    ) -> None:
+        super().__init__(host, *args, **kwargs)  # type: ignore[arg-type]
+        self._pinned = pinned
+
+    def connect(self) -> None:
+        key = self.host.lower()
+        addresses = self._pinned.get(key)
+        if addresses is None:
+            addresses = _resolve_allowed_ips(key)
+        last_error: OSError | None = None
+        for ip in addresses:
+            try:
+                sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+            except OSError as exc:
+                last_error = exc
+                continue
+            try:
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            except Exception:
+                sock.close()
+                raise
+            return
+        raise last_error if last_error is not None else OSError("No address to connect to")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned: dict[str, list[str]]) -> None:
+        super().__init__()
+        self._pinned = pinned
+
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=self._context,
+            pinned=self._pinned,
+        )
+
+
 class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, pinned: dict[str, list[str]] | None = None) -> None:
+        super().__init__()
+        self._pinned = pinned if pinned is not None else {}
+
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -76,36 +176,20 @@ class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         validate_skill_url(newurl)
+        hostname = urlparse(newurl).hostname or ""
+        self._pinned[hostname.lower()] = _resolve_allowed_ips(hostname)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _reject_internal_resolved_host(hostname: str) -> None:
-    """Resolve a hostname and reject private/internal addresses (SSRF)."""
-    try:
-        infos = socket.getaddrinfo(hostname.strip("[]"), None, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(f"Could not resolve skill source host: {hostname}") from exc
-    if not infos:
-        raise ValueError(f"Could not resolve skill source host: {hostname}")
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if (
-            address.is_private
-            or address.is_loopback
-            or address.is_link_local
-            or address.is_reserved
-            or address.is_multicast
-            or address.is_unspecified
-        ):
-            raise ValueError(f"Skill source address is not allowed: {hostname}")
 
 
 def download_skill_archive(url: str) -> bytes:
     validate_skill_url(url)
-    hostname = urlparse(url).hostname or ""
-    if not hostname.replace(".", "").isdigit():
-        _reject_internal_resolved_host(hostname)
-    opener = urllib.request.build_opener(_HTTPSRedirectHandler())
+    hostname = (urlparse(url).hostname or "").lower()
+    pinned = {hostname: _resolve_allowed_ips(hostname)}
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPSHandler(pinned),
+        _HTTPSRedirectHandler(pinned),
+    )
     request = urllib.request.Request(url, headers={"User-Agent": "OpenKimo/skill-installer"})
     maximum = ArchiveLimits().max_archive_bytes
     with opener.open(request, timeout=20) as response:
@@ -154,7 +238,6 @@ class InstallSkill(CallableTool2[Params]):
 
         try:
             data = await asyncio.to_thread(download_skill_archive, params.source_url)
-            skill_name = await asyncio.to_thread(inspect_archive_name, data)
         except Exception as exc:
             return ToolError(message=str(exc), brief="Skill download failed")
 
@@ -164,7 +247,10 @@ class InstallSkill(CallableTool2[Params]):
                 data,
                 replace=params.replace,
             )
-        except FileExistsError:
+        except FileExistsError as exc:
+            skill_name = (
+                exc.args[0] if exc.args else await asyncio.to_thread(inspect_archive_name, data)
+            )
             return ToolError(
                 message=f"Skill '{skill_name}' already exists. Retry with replace=true.",
                 brief="Skill already exists",

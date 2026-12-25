@@ -435,13 +435,13 @@ def _global_by_basename(root: Path, name: str) -> Path | None:
 
 def _resolve_path(path: str) -> Path:
     """Resolve and validate a path (file or directory)."""
-    resolved = Path(path).expanduser()
     try:
-        resolved = resolved.resolve()
+        resolved = Path(path).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         # resolve() is non-strict, so FileNotFoundError is not what a bad path
-        # raises: symlink loops (RuntimeError), embedded NUL (ValueError)
-        # and permission errors (OSError) all need the same 400.
+        # raises: expanduser with no home or symlink loops (RuntimeError),
+        # embedded NUL (ValueError) and permission errors (OSError) all need
+        # the same 400.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid path: {path}",
@@ -707,9 +707,9 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     # A relative variant means the work directory itself, so try the
     # complete relative path anchored at work_root before anything fuzzier.
     for variant in variants:
-        if Path(variant).expanduser().is_absolute():
-            continue
         try:
+            if Path(variant).expanduser().is_absolute():
+                continue
             candidate = _anchor_at_work_root(variant, work_root)
         except (OSError, RuntimeError, ValueError):
             # Same degrade-not-500 rule as the resolves above.
@@ -729,6 +729,11 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
             # Same degrade-not-500 rule as the resolves above: expanduser can
             # raise RuntimeError (no home directory) and resolve raises it on
             # a symlink loop; the basename search may still find the file.
+            continue
+        if len(work_relative.parts) < 2:
+            # A bare filename adds no directory context to ancestor re-anchoring
+            # (an unrelated ``../missing.txt`` would beat the real match); bare
+            # names are handled by the dedicated basename search below.
             continue
         for ancestor in work_root.parents:
             try:

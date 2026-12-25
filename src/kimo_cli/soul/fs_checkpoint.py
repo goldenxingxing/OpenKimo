@@ -121,6 +121,8 @@ class FsCheckpointer:
         removed in a checkpointer-managed repo; in no other repo do we ever
         operate.
         """
+        if not await self._ensure_usable():
+            return False
         head = self._snapshots.get(checkpoint_id)
         if head is None:
             logger.warning(

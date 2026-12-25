@@ -28,6 +28,12 @@ _MAX_B64_INLINE = 2_500_000
 
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
 _AUDIO_SUFFIXES = {".wav", ".mp3", ".opus", ".m4a", ".aac", ".ogg"}
+_MIME_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 
 
 def _sniff_image_mime(b64: str) -> str:
@@ -172,7 +178,8 @@ class MessageParser:
                 }
             )
         else:
-            path = self._save(data, "image.jpg")
+            ext = _MIME_SUFFIXES.get(_sniff_image_mime(b64), ".jpg")
+            path = self._save(data, f"image{ext}")
             text_bits.append(
                 f"[用户发送了一张图片，已保存到: {path}，请用 ReadMediaFile 工具查看内容]"
             )

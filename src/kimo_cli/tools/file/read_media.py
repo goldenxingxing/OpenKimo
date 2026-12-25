@@ -75,7 +75,6 @@ def _extract_image_size(data: bytes) -> tuple[int, int] | None:
         return None
     try:
         with Image.open(BytesIO(data)) as image:
-            image.load()
             return image.size
     except Exception:
         return None

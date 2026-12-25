@@ -319,6 +319,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
   const [defaultModel, setDefaultModel] = useState<string>("");
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [tomlContent, setTomlContent] = useState<string>("");
+  const [savedTomlContent, setSavedTomlContent] = useState<string>("");
   const [tomlPath, setTomlPath] = useState<string>("");
   const [isEditingToml, setIsEditingToml] = useState(false);
   const [isSavingToml, setIsSavingToml] = useState(false);
@@ -354,6 +355,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
     try {
       const toml: ConfigToml = await apiClient.config.getConfigTomlApiConfigTomlGet();
       setTomlContent(toml.content);
+      setSavedTomlContent(toml.content);
       setTomlPath(toml.path);
       setTomlError(null);
     } catch (err) {
@@ -373,6 +375,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
       });
       if (resp.success) {
         toast.success(t("models.saved"));
+        setSavedTomlContent(tomlContent);
         setIsEditingToml(false);
         loadModels();
       } else {
@@ -399,8 +402,15 @@ export function AdminPage({ currentUser }: AdminPageProps) {
     }
   }, [activeTab, loadModels, loadToml]);
 
+  const closeTomlEditor = useCallback(() => {
+    setIsEditingToml(false);
+    setTomlContent(savedTomlContent);
+    setTomlError(null);
+  }, [savedTomlContent]);
+
   const handleToggleActive = useCallback(
     async (user: AdminUser) => {
+      if (togglingUserId !== null) return;
       setTogglingUserId(user.id);
       try {
         const updated = await updateUser(user.id, { is_active: !user.is_active });
@@ -416,7 +426,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
         setTogglingUserId(null);
       }
     },
-    [t],
+    [t, togglingUserId],
   );
 
   const handleDeleteConfirm = useCallback(async () => {
@@ -703,8 +713,8 @@ export function AdminPage({ currentUser }: AdminPageProps) {
             <Dialog
               open={isEditingToml}
               onOpenChange={(open) => {
-                setIsEditingToml(open);
-                if (!open) setTomlError(null);
+                if (open) setIsEditingToml(true);
+                else closeTomlEditor();
               }}
             >
               <DialogContent className="max-w-3xl">
@@ -728,7 +738,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
                   )}
                 </div>
                 <DialogFooter>
-                  <Button type="button" variant="outline" onClick={() => setIsEditingToml(false)} disabled={isSavingToml}>
+                  <Button type="button" variant="outline" onClick={closeTomlEditor} disabled={isSavingToml}>
                     {t("actions.cancel")}
                   </Button>
                   <Button type="button" onClick={handleSaveToml} disabled={isSavingToml || !tomlPath}>
@@ -873,7 +883,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
                               variant="ghost"
                               size="icon-sm"
                               title={user.is_active ? t("users.disableUser") : t("users.enableUser")}
-                              disabled={isSelf || isToggling}
+                              disabled={isSelf || togglingUserId !== null}
                               onClick={() => handleToggleActive(user)}
                             >
                               {isToggling ? (
@@ -930,7 +940,8 @@ export function AdminPage({ currentUser }: AdminPageProps) {
       <AlertDialog
         open={!!deleteTargetUser}
         onOpenChange={(open) => {
-          if (!open) setDeleteTargetUser(null);
+          if (open || isDeleting) return;
+          setDeleteTargetUser(null);
         }}
       >
         <AlertDialogContent>
@@ -949,7 +960,10 @@ export function AdminPage({ currentUser }: AdminPageProps) {
             <AlertDialogAction
               className="bg-destructive text-white hover:bg-destructive/90"
               disabled={isDeleting}
-              onClick={handleDeleteConfirm}
+              onClick={(event) => {
+                event.preventDefault();
+                handleDeleteConfirm();
+              }}
             >
               {isDeleting ? (
                 <><Loader2 className="animate-spin size-4" />{t("users.delete.deleting")}</>

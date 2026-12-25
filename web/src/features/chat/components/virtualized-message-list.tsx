@@ -73,6 +73,9 @@ export type VirtualizedMessageListHandle = {
 /** Close enough to the bottom that a catch-up scroll would land where we already are. */
 const CATCHUP_SETTLED_GAP_PX = 1;
 
+/** Touch displacement at or below this (px) is tap jitter, not a reader drag. */
+const TOUCH_MOVE_THRESHOLD_PX = 2;
+
 /**
  * Viewport blank (px) below the last rendered message that, together with
  * unrendered messages still below, counts as the virtualization anomaly.
@@ -694,13 +697,18 @@ function VirtualizedMessageListComponent(
         const y = event.touches[0]?.clientY ?? null;
         // Finger moving down = the viewport travels up through the content,
         // i.e. a negative scroll delta.
+        const rawScrollDelta =
+          lastTouchY !== null && y !== null ? lastTouchY - y : 0;
+        // Touchscreen taps routinely jitter the finger by 1–2px; filter that
+        // noise out of both the nested-scroll check and reader intent below.
         const scrollDelta =
-          lastTouchY !== null && y !== null ? lastTouchY - y : null;
+          Math.abs(rawScrollDelta) > TOUCH_MOVE_THRESHOLD_PX
+            ? rawScrollDelta
+            : 0;
         // A drag inside a nested scrollable region scrolls that region, not
         // the conversation. Keep tracking the finger so the move that runs
         // the region into its own boundary is judged from where it happens.
         if (
-          scrollDelta !== null &&
           scrollDelta !== 0 &&
           nestedScrollableCanConsume(event.target, element, scrollDelta)
         ) {
@@ -709,10 +717,10 @@ function VirtualizedMessageListComponent(
         }
         // Mirror the wheel handler: only touch input that can actually move
         // the conversation viewport is reader intent. A horizontal swipe or a
-        // tap's sub-pixel jitter produces no vertical delta, and dragging
+        // tap's tiny jitter produces no meaningful vertical delta, and dragging
         // toward the bottom while already settled there cannot leave it —
         // neither may disarm catch-up.
-        if (scrollDelta !== null && scrollDelta !== 0) {
+        if (scrollDelta !== 0) {
           if (scrollDelta < 0) {
             takeControl();
             markAway();
@@ -733,13 +741,21 @@ function VirtualizedMessageListComponent(
         if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (!SCROLL_NAVIGATION_KEYS.has(event.key)) return;
         if (isInteractiveKeyTarget(event.target)) return;
-        takeControl();
         if (
           event.key === "ArrowUp" ||
           event.key === "PageUp" ||
           event.key === "Home"
         ) {
+          takeControl();
           markAway();
+        } else {
+          // Mirror wheel/touch: a downward key pressed while already settled
+          // at the bottom cannot move the viewport, so it is not reader intent.
+          const gapToBottom =
+            element.scrollHeight - element.scrollTop - element.clientHeight;
+          if (gapToBottom > CATCHUP_SETTLED_GAP_PX) {
+            takeControl();
+          }
         }
       };
       const onPointerDown = (event: PointerEvent) => {

@@ -204,6 +204,7 @@
   "plugins": {
     "urlRequired": "请输入插件 URL。",
     "urlScheme": "URL 必须以 http:// 或 https:// 开头",
+    "urlSchemeRule": "URL 必须使用 https://（本机 localhost、127.0.0.1 或 [::1] 可用 http://）。",
     "imported": "插件“{{name}}”导入成功",
     "importFailed": "导入插件失败。",
     "importTitle": "导入插件",

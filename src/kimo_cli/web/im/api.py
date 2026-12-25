@@ -6,7 +6,9 @@ serialized back (``has_secret`` tells the UI whether one is set).
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from collections.abc import Callable
+from typing import Any, ParamSpec, TypeVar
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
@@ -99,16 +101,27 @@ def _to_out(row: db.ImChannelRow, manager: ImBridgeManager) -> ChannelOut:
 
 
 # ---------------------------------------------------------------------- #
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+async def _run_db(fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    """Run blocking sqlite work in the default thread pool, never on the loop."""
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
 @router.get("/channels")
 async def list_channels(request: Request) -> list[ChannelOut]:
     manager = get_bridge_manager(request)
-    return [_to_out(c, manager) for c in db.list_channels()]
+    rows = await _run_db(db.list_channels)
+    return [_to_out(c, manager) for c in rows]
 
 
 @router.post("/channels", status_code=status.HTTP_201_CREATED)
 async def create_channel(body: ChannelCreate, request: Request) -> ChannelOut:
     manager = get_bridge_manager(request)
-    row = db.create_channel(
+    row = await _run_db(
+        db.create_channel,
         type=body.type,
         name=body.name,
         app_id=body.app_id,
@@ -117,14 +130,16 @@ async def create_channel(body: ChannelCreate, request: Request) -> ChannelOut:
         config=body.config.model_dump() if body.config else None,
     )
     await manager.restart_channel(row.id)
-    return _to_out(db.get_channel(row.id) or row, manager)
+    fresh = await _run_db(db.get_channel, row.id)
+    return _to_out(fresh or row, manager)
 
 
 @router.patch("/channels/{channel_id}")
 async def patch_channel(channel_id: int, body: ChannelPatch, request: Request) -> ChannelOut:
     manager = get_bridge_manager(request)
     secret = body.app_secret if body.app_secret else None
-    row = db.update_channel(
+    row = await _run_db(
+        db.update_channel,
         channel_id,
         name=body.name,
         app_id=body.app_id,
@@ -144,37 +159,37 @@ async def patch_channel(channel_id: int, body: ChannelPatch, request: Request) -
 async def delete_channel(channel_id: int, request: Request) -> None:
     manager = get_bridge_manager(request)
     await manager.remove_channel(channel_id)
-    db.delete_channel(channel_id)
+    await _run_db(db.delete_channel, channel_id)
 
 
 @router.get("/channels/{channel_id}/whitelist")
 async def get_whitelist(channel_id: int) -> WhitelistOut:
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    return WhitelistOut(open_ids=db.get_whitelist(channel_id))
+    return WhitelistOut(open_ids=await _run_db(db.get_whitelist, channel_id))
 
 
 @router.put("/channels/{channel_id}/whitelist", status_code=status.HTTP_204_NO_CONTENT)
 async def put_whitelist(channel_id: int, body: WhitelistOut) -> None:
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
     cleaned = [e.strip() for e in body.open_ids if e.strip()]
-    db.set_whitelist(channel_id, cleaned)
+    await _run_db(db.set_whitelist, channel_id, cleaned)
 
 
 @router.get("/channels/{channel_id}/bindings")
 async def get_bindings(channel_id: int) -> list[BindingOut]:
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    return [BindingOut(**b) for b in db.list_bindings(channel_id)]
+    return [BindingOut(**b) for b in await _run_db(db.list_bindings, channel_id)]
 
 
 @router.get("/channels/{channel_id}/pending")
 async def get_pending(channel_id: int) -> list[PendingOut]:
     """Strangers who messaged the bot and await one-click authorization."""
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    return [PendingOut(**p) for p in db.list_pending(channel_id)]
+    return [PendingOut(**p) for p in await _run_db(db.list_pending, channel_id)]
 
 
 @router.post(
@@ -183,10 +198,10 @@ async def get_pending(channel_id: int) -> list[PendingOut]:
 )
 async def approve_pending(channel_id: int, external_id: str) -> None:
     """Authorize a pending sender: adds them to the whitelist."""
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    db.add_whitelist(channel_id, external_id)
-    db.delete_pending(channel_id, external_id)
+    await _run_db(db.add_whitelist, channel_id, external_id)
+    await _run_db(db.delete_pending, channel_id, external_id)
 
 
 @router.delete(
@@ -195,6 +210,6 @@ async def approve_pending(channel_id: int, external_id: str) -> None:
 )
 async def dismiss_pending(channel_id: int, external_id: str) -> None:
     """Drop a pending entry without authorizing (the sender can re-appear)."""
-    if db.get_channel(channel_id) is None:
+    if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    db.delete_pending(channel_id, external_id)
+    await _run_db(db.delete_pending, channel_id, external_id)

@@ -112,7 +112,8 @@ async def _cancel_and_reap(task: asyncio.Task[None]) -> None:
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=_WIRE_HOOK_CANCEL_GRACE_S)
     except asyncio.CancelledError:
-        if not task.cancelled():
+        cur = asyncio.current_task()
+        if cur is not None and cur.cancelling():
             raise
     except Exception:
         pass
@@ -196,6 +197,11 @@ class HookEngine:
         subscriptions = {subscription.id: subscription for subscription in self._wire_subs}
         subscriptions.update({subscription.id: subscription for subscription in subs})
         self._wire_subs = list(subscriptions.values())
+        self._rebuild_index()
+
+    def replace_wire_subscriptions(self, subs: list[WireHookSubscription]) -> None:
+        """Replace the entire set of wire subscriptions (idempotent)."""
+        self._wire_subs = list({subscription.id: subscription for subscription in subs}.values())
         self._rebuild_index()
 
     def set_callbacks(
@@ -445,9 +451,9 @@ class HookEngine:
             return HookResult(action="allow", timed_out=True)
         except asyncio.CancelledError:
             # Cancellation belongs to the caller, but the background request is
-            # ours: never leave it running (or its pending handle) behind.
-            hook_task.cancel()
-            await asyncio.gather(hook_task, return_exceptions=True)
+            # ours: never leave it running (or its pending handle) behind. Bound
+            # the cleanup so a callback ignoring cancellation cannot stall us.
+            await _cancel_and_reap(hook_task)
             raise
         except Exception as e:
             await _cancel_and_reap(hook_task)

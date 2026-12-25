@@ -22,6 +22,6 @@ def extract_reasoning(obj: Any, keys: tuple[str, ...] = DEFAULT_REASONING_KEYS) 
     """
     for key in keys:
         value = getattr(obj, key, None)
-        if value:
+        if isinstance(value, str) and value:
             return value
     return None

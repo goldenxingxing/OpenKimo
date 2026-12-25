@@ -286,6 +286,51 @@ describe("isLikelyStandalonePath", () => {
     assert.equal(isLikelyStandalonePath("7.4.8.1", workDir), false);
     assert.equal(isLikelyStandalonePath("SYS-047", workDir), false);
   });
+
+  it("accepts a code-span path containing spaces only when whitespace is allowed", () => {
+    const spaced =
+      "output/scratch/patent_TP05448_review_20261223/TPJ05448-New Specification-20261222_评审报告_20261223.md";
+    // Plain prose / default behaviour: whitespace still ends a mention.
+    assert.equal(isLikelyStandalonePath(spaced, workDir), false);
+    // Inline code spans are delimited by backticks, so the whole string is one token.
+    assert.equal(
+      isLikelyStandalonePath(spaced, workDir, { allowWhitespace: true }),
+      true,
+    );
+    assert.equal(
+      isLikelyStandalonePath("/Users/qunwei/proj/My Report.md", undefined, {
+        allowWhitespace: true,
+      }),
+      true,
+    );
+    assert.equal(
+      isLikelyStandalonePath("output/projects/评审 意见台账/", workDir, {
+        allowWhitespace: true,
+      }),
+      true,
+    );
+  });
+
+  it("keeps prose and shell commands with spaces inert even when whitespace is allowed", () => {
+    const opts = { allowWhitespace: true };
+    assert.equal(
+      isLikelyStandalonePath("head -5 output/report.md", workDir, opts),
+      false,
+    );
+    assert.equal(
+      isLikelyStandalonePath("see output/report.md for details", workDir, opts),
+      false,
+    );
+    assert.equal(isLikelyStandalonePath("main.py 再总结", workDir, opts), false);
+    assert.equal(
+      isLikelyStandalonePath("https://example.com/a b.md", workDir, opts),
+      false,
+    );
+    assert.equal(
+      isLikelyStandalonePath("output/my dir/report.md", undefined, opts),
+      false,
+    );
+  });
 });
 
 describe("windows backslash paths", () => {

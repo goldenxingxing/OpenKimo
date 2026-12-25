@@ -220,7 +220,18 @@ export function QuestionDialog({
         ...answers,
         [currentQuestion.question]: answer,
       };
-      savedSelectionsRef.current.delete(currentQuestionIndex);
+      const answeredOptionIndex = options.findIndex(
+        (o) => o.label === answer,
+      );
+      savedSelectionsRef.current.set(currentQuestionIndex, {
+        selectedIndex: isMultiSelect
+          ? selectedIndex
+          : answeredOptionIndex >= 0
+            ? answeredOptionIndex
+            : otherIndex,
+        multiSelected: isMultiSelect ? new Set(multiSelected) : new Set(),
+        otherText: !isMultiSelect && answeredOptionIndex < 0 ? answer : otherText,
+      });
       // Keep local state in sync immediately, even if the final async submit fails.
       setAnswers(newAnswers);
 
@@ -256,6 +267,12 @@ export function QuestionDialog({
       totalQuestions,
       onQuestionResponse,
       restoreForQuestion,
+      selectedIndex,
+      multiSelected,
+      otherText,
+      options,
+      isMultiSelect,
+      otherIndex,
     ],
   );
 

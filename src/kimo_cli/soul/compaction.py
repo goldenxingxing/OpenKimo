@@ -372,6 +372,13 @@ def _tool_call_path(arguments: str | None) -> str | None:
     return path if isinstance(path, str) and path else None
 
 
+def _is_failed_tool_result(message: Message | None) -> bool:
+    if message is None:
+        return True
+    first_text = next((p for p in message.content if isinstance(p, TextPart)), None)
+    return first_text is not None and first_text.text.startswith("<system>ERROR:")
+
+
 def _carried_details(to_compact: Sequence[Message], to_preserve: Sequence[Message]) -> str:
     """Blocks appended to a summary, computed from the messages rather than recalled
     by the model: the files read and modified — merged with those listed by an
@@ -381,23 +388,27 @@ def _carried_details(to_compact: Sequence[Message], to_preserve: Sequence[Messag
     read: dict[str, None] = {}
     modified: dict[str, None] = {}
     carried_request = ""
+    results_by_id = {m.tool_call_id: m for m in to_compact if m.role == "tool" and m.tool_call_id}
 
     def _mark(files: dict[str, None], path: str) -> None:
         files.pop(path, None)
         files[path] = None  # most recent last
 
     for message in to_compact:
-        for part in message.content:
-            if not isinstance(part, TextPart):
-                continue
-            for kind, body in _DETAIL_BLOCK.findall(part.text):
-                if kind == "latest_user_request":
-                    carried_request = body
+        if _is_compaction_summary(message):
+            for part in message.content:
+                if not isinstance(part, TextPart):
                     continue
-                for line in body.splitlines():
-                    if line.startswith("- "):
-                        _mark(read if kind == "files_read" else modified, line[2:])
+                for kind, body in _DETAIL_BLOCK.findall(part.text):
+                    if kind == "latest_user_request":
+                        carried_request = body
+                        continue
+                    for line in body.splitlines():
+                        if line.startswith("- "):
+                            _mark(read if kind == "files_read" else modified, line[2:])
         for tool_call in message.tool_calls or ():
+            if _is_failed_tool_result(results_by_id.get(tool_call.id)):
+                continue
             name = tool_call.function.name
             if name not in _FILE_READ_TOOLS | _FILE_WRITE_TOOLS:
                 continue

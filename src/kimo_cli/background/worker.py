@@ -106,13 +106,20 @@ def terminate_process_tree_windows(pid: int, *, force: bool) -> None:
     args = ["taskkill", "/PID", str(pid), "/T"]
     if force:
         args.append("/F")
-    subprocess.run(
-        args,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-        timeout=_PROCESS_WAIT_TIMEOUT_S,
-    )
+    try:
+        subprocess.run(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=_PROCESS_WAIT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "taskkill timed out for pid {pid} (force={force}); continuing cleanup",
+            pid=pid,
+            force=force,
+        )
 
 
 def _signal_process_group_posix(pgid: int, sig: int) -> None:
@@ -316,7 +323,11 @@ async def run_background_task_worker(
 
         # Signal the process group even when the leader has already exited:
         # SIGTERM-ignoring descendants still need the later SIGKILL.
-        _signal_process_group_posix(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        await asyncio.to_thread(
+            _signal_process_group_posix,
+            process.pid,
+            signal.SIGKILL if force else signal.SIGTERM,
+        )
 
     async def _wait_for_process_bounded() -> None:
         if process is None or process.returncode is not None:

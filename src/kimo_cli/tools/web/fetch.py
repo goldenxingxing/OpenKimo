@@ -1,9 +1,11 @@
 import asyncio
+import inspect
 import ipaddress
 import os
 import socket
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import override
+from typing import Any, cast, override
 from urllib.parse import urlparse
 
 import aiohttp
@@ -24,6 +26,12 @@ _BLOCKED_HOSTS = {
     "0.0.0.0",
     "[::1]",
 }
+
+# Hard cap on the response bytes read into memory and decoded/parsed (5 MiB).
+# aiohttp's ``response.content`` yields bytes after Content-Encoding decoding, so
+# bounding what we accumulate here also bounds gzip inflation.
+MAX_FETCH_BYTES = 5 * 1024 * 1024
+_FETCH_CHUNK_SIZE = 64 * 1024
 
 
 # Always blocked, even when KIMO_FETCH_ALLOW_PRIVATE_IPS is enabled.
@@ -114,6 +122,8 @@ def _is_safe_url(url: str) -> bool:
             # Not an IP, check DNS resolution
             try:
                 addr = socket.getaddrinfo(host, parsed.port or 80)
+                if not addr:
+                    return False
                 for _, _, _, _, sockaddr in addr:
                     if _is_blocked_ip(
                         ipaddress.ip_address(sockaddr[0]),
@@ -121,7 +131,8 @@ def _is_safe_url(url: str) -> bool:
                     ):
                         return False
             except socket.gaierror:
-                pass
+                # Fail closed: an unresolvable host must not be judged safe.
+                return False
         return True
     except Exception:
         return False
@@ -243,6 +254,43 @@ _BROWSER_HEADERS = {
 }
 
 
+async def _read_response_text_bounded(response: Any) -> str:
+    """Stream at most ``MAX_FETCH_BYTES`` of (decoded) response body into memory."""
+    content = getattr(response, "content", None)
+    iter_chunked = cast(
+        "Callable[[int], AsyncIterator[bytes]] | None",
+        getattr(content, "iter_chunked", None),
+    )
+    if callable(iter_chunked):
+        buf = bytearray()
+        async for chunk in iter_chunked(_FETCH_CHUNK_SIZE):
+            if not chunk:
+                continue
+            remaining = MAX_FETCH_BYTES - len(buf)
+            if len(chunk) >= remaining:
+                buf.extend(chunk[:remaining])
+                break
+            buf.extend(chunk)
+        charset = getattr(response, "charset", None) or "utf-8"
+        try:
+            return bytes(buf).decode(charset, errors="replace")
+        except (LookupError, ValueError):
+            return bytes(buf).decode("utf-8", errors="replace")
+    # Fallback for minimal mocks without a stream interface.
+    return (await response.text())[:MAX_FETCH_BYTES]
+
+
+async def _playwright_route_handler(route: Any) -> None:
+    """Abort unsafe requests before they leave Chromium; continue safe ones."""
+    request = getattr(route, "request", None)
+    url = getattr(request, "url", "") or ""
+    scheme = urlparse(url).scheme.lower()
+    if scheme not in ("http", "https") or not await asyncio.to_thread(_is_safe_url, url):
+        await route.abort()
+        return
+    await route.continue_()
+
+
 class FetchURL(CallableTool2[Params]):
     name: str = "FetchURL"
     description: str = load_desc(Path(__file__).parent / "fetch.md", {})
@@ -312,7 +360,7 @@ class FetchURL(CallableTool2[Params]):
                         brief=f"HTTP {response.status} error",
                     )
 
-                resp_text = await response.text()
+                resp_text = await _read_response_text_bounded(response)
 
                 content_type = response.headers.get(aiohttp.hdrs.CONTENT_TYPE, "").lower()
                 if content_type.startswith(("text/plain", "text/markdown")):
@@ -401,6 +449,13 @@ class FetchURL(CallableTool2[Params]):
                         viewport={"width": 1920, "height": 1080},
                     )
                     page = await context.new_page()
+                    # Validate every request before it leaves the browser (covers
+                    # redirects and subresources, not just the post-goto URL).
+                    route_fn = getattr(page, "route", None)
+                    if callable(route_fn):
+                        maybe_awaitable = route_fn("**/*", _playwright_route_handler)
+                        if inspect.isawaitable(maybe_awaitable):
+                            await maybe_awaitable
                     await page.goto(
                         params.url,
                         wait_until="domcontentloaded",
@@ -416,7 +471,7 @@ class FetchURL(CallableTool2[Params]):
                         )
                     # Wait a moment for any lazy-loaded content
                     await page.wait_for_timeout(2000)
-                    content = await page.content()
+                    content = (await page.content())[:MAX_FETCH_BYTES]
                 finally:
                     await browser.close()
         except Exception as e:

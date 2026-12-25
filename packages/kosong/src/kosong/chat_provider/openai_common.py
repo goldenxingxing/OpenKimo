@@ -203,8 +203,12 @@ async def close_response_stream(response: object) -> None:
     on a Ctrl-C-heavy session adds up.
     """
     close = getattr(response, "close", None)
-    if close is None:
+    if close is None or not callable(close):
         return
-    result = close()
-    if inspect.isawaitable(result):
-        await result
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        # A teardown failure must never mask the primary stream error in finally.
+        return

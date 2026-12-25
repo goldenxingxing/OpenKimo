@@ -397,14 +397,21 @@ class Shell(CallableTool2[Params]):
                 args = ["taskkill", "/PID", str(process.pid), "/T"]
                 if force:
                     args.append("/F")
-                await asyncio.to_thread(
-                    subprocess.run,
-                    args,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                    timeout=_PROCESS_WAIT_TIMEOUT_S,
-                )
+                try:
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        args,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=_PROCESS_WAIT_TIMEOUT_S,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    logger.warning(
+                        "taskkill failed for shell process {pid}: {error}",
+                        pid=process.pid,
+                        error=exc,
+                    )
                 return
             with contextlib.suppress(ProcessLookupError):
                 await process.kill()

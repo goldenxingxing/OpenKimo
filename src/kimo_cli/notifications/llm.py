@@ -67,12 +67,12 @@ def build_notification_message(
 def extract_notification_ids(history: Sequence[Message]) -> set[str]:
     ids: set[str] = set()
     for message in history:
-        if message.role != "user":
+        if not is_notification_message(message):
             continue
-        for part in message.content:
-            if not isinstance(part, TextPart):
-                continue
-            for match in _NOTIFICATION_ID_RE.finditer(part.text):
+        part = message.content[0]
+        if isinstance(part, TextPart):
+            match = _NOTIFICATION_ID_RE.search(part.text)
+            if match is not None:
                 ids.add(match.group(1))
     return ids
 

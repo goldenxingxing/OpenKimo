@@ -219,6 +219,11 @@ export function CreateSessionDialog({
       if (cached) {
         if (requestId === agentRequestRef.current) {
           setAgents(cached);
+          setAgentName((current) =>
+            current && !cached.some((agent) => agent.name === current)
+              ? null
+              : current,
+          );
         }
         return;
       }

@@ -1118,8 +1118,9 @@ class KimoToolset:
             server_info.tools = kept
 
         for _server_name, tool in to_remove:
-            self._tool_dict.pop(tool.name, None)
-            self._hidden_tools.discard(tool.name)
+            if self._tool_dict.get(tool.name) is tool:
+                del self._tool_dict[tool.name]
+                self._hidden_tools.discard(tool.name)
 
     async def wait_for_mcp_tools(self) -> None:
         """Wait for background MCP tool loading to finish."""

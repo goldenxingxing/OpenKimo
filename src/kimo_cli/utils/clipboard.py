@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import unquote, urlsplit
 
 import pyperclip
 from PIL import Image, ImageGrab
@@ -81,6 +82,13 @@ def grab_media_from_clipboard() -> ClipboardResult | None:
         image = _grab_image_linux()
         if image is not None:
             return ClipboardResult(images=(image,), file_paths=())
+        file_paths = _grab_uri_list_linux()
+        images, non_image_paths = _classify_file_paths(file_paths)
+        if images or non_image_paths:
+            return ClipboardResult(
+                images=tuple(images),
+                file_paths=tuple(non_image_paths),
+            )
         return None
 
     # 3. On Windows and other platforms, use Pillow's default implementation.
@@ -155,6 +163,55 @@ def _grab_image_linux() -> Image.Image | None:
         # Otherwise, a real error (e.g. tool broken) — try next candidate.
 
     return None
+
+
+def _parse_uri_list(text: str) -> list[Path]:
+    """Parse an RFC 2483 ``text/uri-list`` payload into local file paths.
+
+    Blank lines, ``#`` comments, and non-file URIs (e.g. ``https://``) are ignored.
+    Percent-encoded characters in ``file://`` paths are decoded.
+    """
+    paths: list[Path] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            url = urlsplit(line)
+        except ValueError:
+            continue
+        if url.scheme.lower() != "file":
+            continue
+        if url.netloc and url.netloc.lower() != "localhost":
+            continue
+        path = unquote(url.path)
+        if path:
+            paths.append(Path(path))
+    return paths
+
+
+def _grab_uri_list_linux() -> list[Path]:
+    """Read ``text/uri-list`` file paths from the Linux clipboard via xclip/wl-paste."""
+    xclip_args = ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"]
+    wlpaste_args = ["wl-paste", "-t", "text/uri-list"]
+
+    if os.getenv("WAYLAND_DISPLAY"):
+        candidates = (wlpaste_args, xclip_args)
+    else:  # X11 or headless — xclip first, matching _grab_image_linux
+        candidates = (xclip_args, wlpaste_args)
+
+    for args in candidates:
+        if shutil.which(args[0]) is None:
+            continue
+        try:
+            p = subprocess.run(args, capture_output=True, timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        if p.returncode == 0 and p.stdout:
+            paths = _parse_uri_list(p.stdout.decode("utf-8", errors="replace"))
+            if paths:
+                return paths
+    return []
 
 
 def _classify_file_paths(

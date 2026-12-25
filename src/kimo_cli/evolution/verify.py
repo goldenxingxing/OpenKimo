@@ -227,7 +227,16 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     long-running grandchildren (e.g. evaluation scripts) to launchd.
     """
     if os.name == "nt":
-        proc.kill()
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)

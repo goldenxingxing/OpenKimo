@@ -55,7 +55,7 @@ export function isDuplicateRender(
   last: MessageLike | undefined,
   incoming: MessageLike,
 ): boolean {
-  if (!last || last.role !== incoming.role) return false;
+  if (last?.role !== "assistant" || incoming.role !== "assistant") return false;
   if (last.variant !== incoming.variant) return false;
   if (incoming.variant === "thinking") {
     return Boolean(incoming.thinking) && last.thinking === incoming.thinking;

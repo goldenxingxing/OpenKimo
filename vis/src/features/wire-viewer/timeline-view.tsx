@@ -35,7 +35,7 @@ type TooltipPayload =
       hasError: boolean;
       argsSummary: string;
     }
-  | { kind: "thinking"; isThinking: boolean; charCount: number }
+  | { kind: "thinking"; isThinking: boolean; charCount: number; mixed?: boolean }
   | {
       kind: "approval";
       sender: string;
@@ -44,7 +44,7 @@ type TooltipPayload =
     }
   | { kind: "subagent"; taskToolCallId: string; eventCount: number; subagentType?: string; agentId?: string };
 
-interface TimelineBar {
+export interface TimelineBar {
   label: string;
   eventIndex: number;
   startSec: number;
@@ -79,7 +79,7 @@ interface TokenDataPoint {
   eventIndex: number;
 }
 
-interface BuildTimelineResult {
+export interface BuildTimelineResult {
   bars: TimelineBar[];
   totalSec: number;
   compactionMarkers: CompactionMarker[];
@@ -91,7 +91,59 @@ type SortMode = "hierarchy" | "chronological";
 
 // ─── Build Timeline ─────────────────────────────────────────────────────────
 
-function buildTimeline(events: WireEvent[]): BuildTimelineResult {
+/** Merge overlapping depth>=2 intervals and report only real gaps between them (> minGapSec). */
+export function computeIdleGaps(
+  bars: Pick<TimelineBar, "startSec" | "endSec" | "depth">[],
+  minGapSec = 2.0,
+): GapIndicator[] {
+  const toolBars = bars
+    .filter((b) => b.depth >= 2 && b.endSec > b.startSec)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  const gaps: GapIndicator[] = [];
+  let currentEnd: number | null = null;
+  for (const bar of toolBars) {
+    if (currentEnd === null) {
+      currentEnd = bar.endSec;
+      continue;
+    }
+    if (bar.startSec > currentEnd) {
+      const gap = bar.startSec - currentEnd;
+      if (gap > minGapSec) {
+        gaps.push({
+          startSec: currentEnd,
+          endSec: bar.startSec,
+          durationSec: gap,
+          depth: 2,
+        });
+      }
+      currentEnd = bar.endSec;
+    } else {
+      // Overlapping or touching interval extends the active union span.
+      currentEnd = Math.max(currentEnd, bar.endSec);
+    }
+  }
+  return gaps;
+}
+
+/** Compute zoomed window preserving newDuration by panning (not shrinking) at edges.
+ *  Returns null when zooming out should reset to full range, or when newDuration < 0.01. */
+export function computeZoomWindow(
+  rangeStart: number,
+  rangeDuration: number,
+  totalSec: number,
+  factor: number,
+): { newStart: number; newEnd: number } | null {
+  const center = rangeStart + rangeDuration / 2;
+  const newDuration = Math.min(totalSec, rangeDuration * factor);
+  if (newDuration < 0.01) return null;
+
+  const newStart = Math.max(0, Math.min(center - newDuration / 2, totalSec - newDuration));
+  const newEnd = Math.min(totalSec, newStart + newDuration);
+  return { newStart, newEnd };
+}
+
+export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
   if (events.length === 0)
     return { bars: [], totalSec: 0, compactionMarkers: [], tokenData: [], gaps: [] };
 
@@ -135,6 +187,7 @@ function buildTimeline(events: WireEvent[]): BuildTimelineResult {
   let genIndex = 0;
   let genCharCount = 0;
   let genIsThinking = false;
+  let genMixed = false;
 
   // ── Track sub-agents ──
   const subagentData = new Map<string, { startTime: number; endTime: number; eventIndex: number; eventCount: number; subagentType?: string; agentId?: string }>();
@@ -144,7 +197,7 @@ function buildTimeline(events: WireEvent[]): BuildTimelineResult {
       const dur = t - genStart;
       if (dur > 0.001) {
         bars.push({
-          label: genIsThinking ? "Thinking" : "Generation",
+          label: !genMixed && genIsThinking ? "Thinking" : "Generation",
           eventIndex: genIndex,
           startSec: genStart,
           endSec: t,
@@ -154,13 +207,15 @@ function buildTimeline(events: WireEvent[]): BuildTimelineResult {
           dashed: true,
           tooltipData: {
             kind: "thinking",
-            isThinking: genIsThinking,
+            isThinking: !genMixed && genIsThinking,
             charCount: genCharCount,
+            mixed: genMixed,
           },
         });
       }
       genStart = null;
       genCharCount = 0;
+      genMixed = false;
     }
   };
 
@@ -358,6 +413,9 @@ function buildTimeline(events: WireEvent[]): BuildTimelineResult {
         genIndex = e.index;
         genCharCount = 0;
         genIsThinking = e.type === "ThinkPart";
+        genMixed = false;
+      } else if ((e.type === "ThinkPart") !== genIsThinking) {
+        genMixed = true;
       }
       const text =
         e.type === "TextPart"
@@ -473,25 +531,7 @@ function buildTimeline(events: WireEvent[]): BuildTimelineResult {
       : 0;
 
   // ── Compute gaps ──
-  const gaps: GapIndicator[] = [];
-  if (totalSec > 0) {
-    const toolBars = bars
-      .filter((b) => b.depth >= 2)
-      .sort((a, b) => a.startSec - b.startSec);
-    for (let i = 1; i < toolBars.length; i++) {
-      const prev = toolBars[i - 1];
-      const curr = toolBars[i];
-      const gap = curr.startSec - prev.endSec;
-      if (gap > 2.0) {
-        gaps.push({
-          startSec: prev.endSec,
-          endSec: curr.startSec,
-          durationSec: gap,
-          depth: 2,
-        });
-      }
-    }
-  }
+  const gaps: GapIndicator[] = totalSec > 0 ? computeIdleGaps(bars) : [];
 
   // Default sort: hierarchy
   bars.sort((a, b) => a.depth - b.depth || a.startSec - b.startSec);
@@ -622,7 +662,7 @@ function BarTooltipContent({ bar }: { bar: TimelineBar }) {
 
       {d.kind === "thinking" && (
         <div className="text-muted-foreground">
-          {d.isThinking ? "Extended thinking" : "Text generation"} &middot;{" "}
+          {d.mixed ? "Generation" : d.isThinking ? "Extended thinking" : "Text generation"} &middot;{" "}
           {d.charCount.toLocaleString()} chars
         </div>
       )}
@@ -852,17 +892,13 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
 
   const zoomBy = useCallback(
     (factor: number) => {
-      const center = rangeStart + rangeDuration / 2;
-      const newDuration = Math.min(totalSec, rangeDuration * factor);
-      if (newDuration < 0.01) return;
+      const next = computeZoomWindow(rangeStart, rangeDuration, totalSec, factor);
+      if (!next) return;
 
-      const newStart = Math.max(0, center - newDuration / 2);
-      const newEnd = Math.min(totalSec, newStart + newDuration);
-
-      if (newEnd - newStart >= totalSec * 0.99) {
+      if (next.newEnd - next.newStart >= totalSec * 0.99) {
         setViewRange(null);
       } else {
-        setViewRange([newStart, newEnd]);
+        setViewRange([next.newStart, next.newEnd]);
       }
     },
     [rangeStart, rangeDuration, totalSec],

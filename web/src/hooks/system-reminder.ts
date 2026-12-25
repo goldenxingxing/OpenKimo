@@ -8,8 +8,11 @@
  * writes is the part worth seeing.
  */
 
+// Each block's body must not span another reminder tag: a lazy body alone can
+// backtrack past an intermediate `</system-reminder>` and swallow user text
+// sitting between two reminders.
 const SYSTEM_REMINDER_ONLY =
-  /^\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/;
+  /^\s*(?:<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>\s*)+$/;
 
 /** Whether this turn's input is nothing but system reminders. */
 export function isSystemReminderOnly(text: string): boolean {

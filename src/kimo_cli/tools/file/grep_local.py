@@ -4,6 +4,8 @@ Be cautious that `KaosPath` is not used in this implementation.
 """
 
 import asyncio
+import hashlib
+import hmac
 import os
 import platform
 import re
@@ -30,6 +32,13 @@ from kimo_cli.utils.sensitive import is_sensitive_file, sensitive_file_warning
 #: ripgrep content lines look like ``path:linenum:text`` (match) or
 #: ``path-linenum-text`` (context): a separator, digits, then the same separator.
 _RG_LINE_RE = re.compile(r"^(.*?)([:\-])(\d+)\2")
+#: Right-anchored fallback for lines without rg's ``--null`` path separator, so a
+#: ``-2024-`` directory or ``:12:`` filename is not mistaken for the line number.
+_RG_LINE_RIGHT_RE = re.compile(r"^(.*)([:\-])(\d+)\2")
+_RG_PATH_PREFIX_RE = re.compile(r"^(.*)([:\-])(\d+)\2(.*)$")
+#: After rg's ``--null`` byte, numbered context lines start ``12-`` while match
+#: lines start ``12:``.
+_RG_CONTEXT_REST_RE = re.compile(r"^\d+-")
 
 
 class Params(BaseModel):
@@ -228,6 +237,25 @@ async def _download_and_install_rg(bin_name: str) -> Path:
             except (aiohttp.ClientError, TimeoutError) as exc:
                 raise RuntimeError("Failed to download ripgrep binary") from exc
 
+            # Verify the archive against the official per-asset SHA256 before
+            # extracting and executing it; fail closed on fetch or hash errors.
+            try:
+                async with session.get(f"{url}.sha256") as resp:
+                    resp.raise_for_status()
+                    checksum_text = await resp.text()
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                raise RuntimeError("Failed to download ripgrep checksum") from exc
+
+            checksum_parts = checksum_text.split()
+            expected_sha256 = checksum_parts[0].lower() if checksum_parts else ""
+            if len(expected_sha256) != 64 or any(
+                ch not in "0123456789abcdef" for ch in expected_sha256
+            ):
+                raise RuntimeError("Invalid ripgrep SHA256 checksum")
+            actual_sha256 = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            if not hmac.compare_digest(actual_sha256, expected_sha256):
+                raise RuntimeError("ripgrep archive SHA256 mismatch")
+
             # Extracted beside the target, then renamed onto it. Writing
             # `destination` directly truncates a binary that already worked:
             # a failed download, a kill mid-write, or a second process (the
@@ -295,6 +323,9 @@ def _build_rg_args(rg_path: str, params: Params, *, single_threaded: bool = Fals
     if params.output_mode != "content":
         args.extend(["--max-columns", "500"])
     args.append("--hidden")
+    # Emit a NUL byte between path and line body so the exact path can be
+    # recovered for sensitive-file filtering regardless of dashes/colons.
+    args.append("--null")
     if params.include_ignored:
         args.append("--no-ignore")
     for vcs_dir in (".git", ".svn", ".hg", ".bzr", ".jj", ".sl"):
@@ -392,6 +423,14 @@ def _is_eagain(stderr: str) -> bool:
     return "os error 11" in stderr or "Resource temporarily unavailable" in stderr
 
 
+def _mtime_or_zero(path: str) -> float:
+    """Best-effort mtime for sorting; files removed mid-scan sort last."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def _strip_path_prefix(output: str, search_base: str) -> str:
     """Strip search_base prefix from each line to produce relative paths.
 
@@ -408,14 +447,18 @@ def _strip_path_prefix(output: str, search_base: str) -> str:
             continue
         stripped = line[len(prefix) :]
         if os.sep != "/":
-            match = re.match(r"^(.*?)([:\-])(\d+)\2(.*)$", stripped)
-            if match:
-                path, separator, line_number, remainder = match.groups()
-                stripped = (
-                    path.replace("/", os.sep) + separator + line_number + separator + remainder
-                )
+            if "\0" in stripped:
+                path_part, _, tail = stripped.partition("\0")
+                stripped = path_part.replace("/", os.sep) + "\0" + tail
             else:
-                stripped = stripped.replace("/", os.sep)
+                match = _RG_PATH_PREFIX_RE.match(stripped)
+                if match:
+                    path, separator, line_number, remainder = match.groups()
+                    stripped = (
+                        path.replace("/", os.sep) + separator + line_number + separator + remainder
+                    )
+                else:
+                    stripped = stripped.replace("/", os.sep)
         stripped_lines.append(stripped)
     return "\n".join(stripped_lines)
 
@@ -474,6 +517,9 @@ class Grep(CallableTool2[Params]):
 
             output = stdout_buf.decode("utf-8", errors="replace")
             stderr_str = stderr_buf.decode("utf-8", errors="replace")
+            if params.output_mode == "files_with_matches":
+                # With --null, files_with_matches separates paths by NUL only.
+                output = output.replace("\0", "\n")
 
             # truncated_flag is set synchronously inside _read_stream at
             # the moment of truncation, so it's available even after timeout.
@@ -514,10 +560,7 @@ class Grep(CallableTool2[Params]):
             # Step 1: mtime sorting (files_with_matches only, skip on timeout)
             if not timed_out and params.output_mode == "files_with_matches":
                 lines = [x for x in output.split("\n") if x.strip()]
-                lines.sort(
-                    key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
-                    reverse=True,
-                )
+                lines.sort(key=_mtime_or_zero, reverse=True)
                 output = "\n".join(lines)
 
             # Step 2: shorten paths to relative (prefix stripping)
@@ -532,6 +575,7 @@ class Grep(CallableTool2[Params]):
             kept_lines: list[str] = []
             sensitive_path_set: set[str] = set()
             for line in out_lines:
+                rebuilt_line = line
                 if params.output_mode == "content":
                     # Match lines: "file.py:10:matched text"
                     # Context lines: "file.py-10-context text"
@@ -539,15 +583,22 @@ class Grep(CallableTool2[Params]):
                     if line == "--":
                         kept_lines.append(line)
                         continue
-                    m = _RG_LINE_RE.match(line)
-                    # Without line numbers the output is "path:content".
-                    # Treating the whole line as a path hides a sensitive
-                    # filename from is_sensitive_file() below.
-                    file_path = m.group(1) if m else line.split(":", 1)[0]
+                    if "\0" in line:
+                        # rg --null gives us the exact path before the NUL byte.
+                        file_path, _, rest = line.partition("\0")
+                        sep = "-" if params.line_number and _RG_CONTEXT_REST_RE.match(rest) else ":"
+                        rebuilt_line = f"{file_path}{sep}{rest}"
+                    else:
+                        m = _RG_LINE_RIGHT_RE.match(line)
+                        file_path = m.group(1) if m else line.split(":", 1)[0]
                 elif params.output_mode == "count_matches":
-                    # Count lines: "file.py:42"
-                    idx = line.rfind(":")
-                    file_path = line[:idx] if idx > 0 else line
+                    if "\0" in line:
+                        file_path, _, count_str = line.partition("\0")
+                        rebuilt_line = f"{file_path}:{count_str}"
+                    else:
+                        # Count lines: "file.py:42"
+                        idx = line.rfind(":")
+                        file_path = line[:idx] if idx > 0 else line
                 else:
                     # files_with_matches: pure path per line
                     file_path = line
@@ -557,15 +608,15 @@ class Grep(CallableTool2[Params]):
                         sensitive_path_set.add(file_path)
                         filtered_paths.append(file_path)
                 else:
-                    kept_lines.append(line)
+                    kept_lines.append(rebuilt_line)
 
             if filtered_paths:
                 # Remove trailing "--" separators left after filtering
                 while kept_lines and kept_lines[-1] == "--":
                     kept_lines.pop()
-                output = "\n".join(kept_lines)
                 warning = sensitive_file_warning(filtered_paths)
                 message = f"{message} {warning}" if message else warning
+            output = "\n".join(kept_lines)
 
             # Step 4: count_matches summary (before pagination, on full results)
             lines = output.split("\n")

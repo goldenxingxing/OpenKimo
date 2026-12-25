@@ -136,11 +136,15 @@ class ExitPlanMode(CallableTool2[Params]):
                 brief="Not initialized",
             )
 
-        # Read the plan file
+        # Read the plan file in one thread hop: a separate exists() precheck races
+        # a concurrent removal and lets FileNotFoundError escape the tool call.
         plan_path = self._plan_file_path_getter()
         plan_content: str | None = None
-        if plan_path and await asyncio.to_thread(plan_path.exists):
-            plan_content = await asyncio.to_thread(plan_path.read_text, encoding="utf-8")
+        if plan_path:
+            try:
+                plan_content = await asyncio.to_thread(plan_path.read_text, encoding="utf-8")
+            except OSError:
+                plan_content = None
 
         if plan_content is not None and not plan_content.strip():
             return ToolError(

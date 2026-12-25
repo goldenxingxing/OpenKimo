@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
-from kaos.path import KaosPath
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from pydantic import BaseModel, Field
 
@@ -157,10 +156,18 @@ class AgentTool(CallableTool2[Params]):
                 brief="Invalid model alias",
             )
 
-        # Validate path-like resume values before dispatching to foreground/background paths.
-        if params.resume:
-            resume_path = KaosPath(params.resume)
-            if resume_path.is_absolute() or ".." in resume_path._path.parts:
+        # Validate resume values with the same rules as SubagentStore.instance_dir
+        # before dispatching to foreground/background paths so traversal ids
+        # surface as ToolError instead of uncaught ValueError at launch time.
+        if params.resume is not None:
+            resume_id = params.resume.strip()
+            if (
+                not resume_id
+                or resume_id == "."
+                or ".." in resume_id
+                or "/" in resume_id
+                or "\\" in resume_id
+            ):
                 return ToolError(
                     message=(
                         f"Invalid agent id: {params.resume}. "
@@ -201,9 +208,10 @@ class AgentTool(CallableTool2[Params]):
             tool_call_id = tool_call.id
 
         requested_type = params.subagent_type or "coder"
-        resumed = params.resume is not None
-        if params.resume:
-            record = self._runtime.subagent_store.require_instance(params.resume)
+        resume_id = params.resume.strip() if params.resume else ""
+        resumed = bool(resume_id)
+        if resume_id:
+            record = self._runtime.subagent_store.require_instance(resume_id)
             if record.status in {"running_foreground", "running_background"}:
                 raise _LaunchError(
                     f"Agent instance {record.agent_id} is still {record.status} and cannot "
@@ -305,6 +313,8 @@ class AgentTool(CallableTool2[Params]):
             return ToolError(message=exc.message, brief="Agent failed")
         except FileNotFoundError as exc:
             return ToolError(message=str(exc), brief="Agent not found")
+        except ValueError as exc:
+            return ToolError(message=str(exc), brief="Invalid agent id")
         except KeyError as exc:
             return ToolError(message=str(exc), brief="Invalid subagent type")
         except RuntimeError as exc:
@@ -414,6 +424,8 @@ class AgentTool(CallableTool2[Params]):
             return ToolError(message=exc.message, brief=exc.brief)
         except FileNotFoundError as exc:
             return ToolError(message=str(exc), brief="Agent not found")
+        except ValueError as exc:
+            return ToolError(message=str(exc), brief="Invalid agent id")
         except KeyError as exc:
             return ToolError(message=str(exc), brief="Invalid subagent type")
         except RuntimeError as exc:

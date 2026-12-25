@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import aiohttp
@@ -23,6 +24,7 @@ from kimo_cli.config import (
     load_config,
     save_config,
 )
+from kimo_cli.exception import ConfigError
 from kimo_cli.ui.shell.console import console
 from kimo_cli.ui.shell.slash import registry
 
@@ -46,13 +48,17 @@ async def select_platform() -> Platform | None:
     return platform
 
 
-async def setup_platform(platform: Platform) -> bool:
+async def setup_platform(platform: Platform, config_file: Path | None = None) -> bool:
     result = await _setup_platform(platform)
     if not result:
         # error message already printed
         return False
 
-    _apply_setup_result(result)
+    try:
+        _apply_setup_result(result, config_file=config_file)
+    except (ConfigError, OSError) as exc:
+        console.print(f"[red]Failed to save config: {exc}[/red]")
+        return False
     thinking_label = "on" if result.thinking else "off"
     console.print("[green]✓ Setup complete![/green]")
     console.print(f"  Platform: [bold]{result.platform.name}[/bold]")
@@ -136,8 +142,8 @@ async def _setup_platform(platform: Platform) -> _SetupResult | None:
     )
 
 
-def _apply_setup_result(result: _SetupResult) -> None:
-    config = load_config()
+def _apply_setup_result(result: _SetupResult, config_file: Path | None = None) -> None:
+    config = load_config(config_file)
     provider_key = managed_provider_key(result.platform.id)
     model_key = managed_model_key(result.platform.id, result.selected_model.id)
     config.providers[provider_key] = LLMProvider(
@@ -160,7 +166,7 @@ def _apply_setup_result(result: _SetupResult) -> None:
     config.default_model = model_key
     config.default_thinking = result.thinking
 
-    save_config(config)
+    save_config(config, config_file)
 
 
 async def _prompt_choice(*, header: str, choices: list[str]) -> str | None:

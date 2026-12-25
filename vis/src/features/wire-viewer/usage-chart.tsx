@@ -247,11 +247,12 @@ export function UsageChart({ events, onScrollToIndex }: UsageChartProps) {
     const svg = svgRef.current;
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
-    const svgWidth = rect.width;
-    const clickX = e.clientX - rect.left;
-    // Convert to normalized x
-    const scale = chartWidth / svgWidth;
-    const scaledX = clickX * scale;
+    // viewBox is 600x80 with default preserveAspectRatio="xMidYMid meet":
+    // content is uniformly scaled and centered, leaving side/top letterbox margins.
+    const scale = Math.min(rect.width / chartWidth, rect.height / CHART_HEIGHT);
+    if (scale <= 0) return;
+    const offsetX = (rect.width - chartWidth * scale) / 2;
+    const scaledX = (e.clientX - rect.left - offsetX) / scale;
     const normalizedX = (scaledX - CHART_PADDING_X) / innerWidth;
     if (normalizedX < 0 || normalizedX > 1) return;
 

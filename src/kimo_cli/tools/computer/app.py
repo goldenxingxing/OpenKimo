@@ -121,6 +121,8 @@ class ComputerApp(CallableTool2[Params]):
                     "height": params.height,
                 }
             case "display":
+                if (params.display_action or "create") == "remove" and params.display_id is None:
+                    return shared.fail("display remove 需要 display_id", brief="Missing display_id")
                 args = {"action": params.display_action or "create"}
                 if params.width is not None:
                     args["width"] = params.width

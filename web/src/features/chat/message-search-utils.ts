@@ -54,27 +54,58 @@ export type SearchMatch = {
 /**
  * Search messages for a query and return matches with context
  */
+function toLowerWithIndexMap(text: string): {
+  lower: string;
+  starts: number[];
+  ends: number[];
+} {
+  let lower = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let origIndex = 0;
+  for (const ch of text) {
+    const lowerCh = ch.toLowerCase();
+    lower += lowerCh;
+    const nextOrig = origIndex + ch.length;
+    for (let i = 0; i < lowerCh.length; i++) {
+      starts.push(origIndex);
+      ends.push(nextOrig);
+    }
+    origIndex = nextOrig;
+  }
+  return { lower, starts, ends };
+}
+
 export function searchMessages(
   messages: LiveMessage[],
   query: string,
   contextChars = 50,
 ): SearchMatch[] {
-  if (!query.trim()) {
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) {
     return [];
   }
 
-  const lowerQuery = query.toLowerCase();
+  const lowerQuery = trimmedQuery.toLowerCase();
   const matches: SearchMatch[] = [];
 
   messages.forEach((message, index) => {
     const text = getSearchableText(message);
-    const lowerText = text.toLowerCase();
+    const { lower: lowerText, starts, ends } = toLowerWithIndexMap(text);
     const matchPos = lowerText.indexOf(lowerQuery);
 
     if (matchPos !== -1) {
+      // Map lowercase indices back to original string indices: toLowerCase()
+      // can expand characters (e.g. U+0130 -> i\u0307).
+      const origMatchStart = starts[matchPos] ?? matchPos;
+      const origMatchEnd =
+        ends[matchPos + lowerQuery.length - 1] ??
+        origMatchStart + trimmedQuery.length;
+      const matchLength = origMatchEnd - origMatchStart;
+
       // Extract snippet with context
-      const start = Math.max(0, matchPos - contextChars);
-      const end = Math.min(text.length, matchPos + query.length + contextChars);
+      const start = Math.max(0, origMatchStart - contextChars);
+      const end = Math.min(text.length, origMatchEnd + contextChars);
       let snippet = text.slice(start, end);
 
       // Add ellipsis if truncated
@@ -85,8 +116,8 @@ export function searchMessages(
         messageIndex: index,
         message,
         snippet,
-        matchStart: start > 0 ? matchPos - start + 3 : matchPos, // +3 for "..."
-        matchLength: query.length,
+        matchStart: start > 0 ? origMatchStart - start + 3 : origMatchStart, // +3 for "..."
+        matchLength,
       });
     }
   });

@@ -754,15 +754,16 @@ export function useSessions(): UseSessionsReturn {
           );
         } else {
           // Update active list and ensure it doesn't appear in archived list
-          setSessions((current) => {
-            const exists = current.some((s) => s.sessionId === sessionId);
-            if (!exists) {
-              return insertSessionByLastUpdated(current, sessionWithBackground);
-            }
-            return current.map((s) =>
-              s.sessionId === sessionId ? sessionWithBackground : s,
-            );
-          });
+          const current = sessionsRef.current;
+          const exists = current.some((s) => s.sessionId === sessionId);
+          const next = !exists
+            ? insertSessionByLastUpdated(current, sessionWithBackground)
+            : current.map((s) =>
+                s.sessionId === sessionId ? sessionWithBackground : s,
+              );
+          sessionsRef.current = next;
+          setSessions(next);
+          loadedCountRef.current = next.length;
           setArchivedSessions((current) =>
             current.filter((s) => s.sessionId !== sessionId),
           );
@@ -869,13 +870,15 @@ export function useSessions(): UseSessionsReturn {
         // with the new session already in its page (the server processed the
         // list request after the create). Dedupe so that interleaving cannot
         // produce two rows for one session.
-        setSessions((current) =>
-          current.some((s) => s.sessionId === session.sessionId)
-            ? current.map((s) =>
-                s.sessionId === session.sessionId ? session : s,
-              )
-            : [session, ...current],
-        );
+        const current = sessionsRef.current;
+        const next = current.some((s) => s.sessionId === session.sessionId)
+          ? current.map((s) =>
+              s.sessionId === session.sessionId ? session : s,
+            )
+          : [session, ...current];
+        sessionsRef.current = next;
+        setSessions(next);
+        loadedCountRef.current = next.length;
 
         // Select the new session
         setSelectedSessionId(session.sessionId);
@@ -1364,6 +1367,15 @@ export function useSessions(): UseSessionsReturn {
         await refreshArchivedSessions();
       }
 
+      // Reject on partial/total failure so callers report the error (toast)
+      // and keep multi-select mode instead of silently dropping failures.
+      const failedCount = results.length - successCount;
+      if (failedCount > 0) {
+        throw new Error(
+          `Failed to archive ${failedCount} of ${sessionIds.length} sessions`,
+        );
+      }
+
       return successCount;
     },
     [refreshArchivedSessions, bumpSessionRefreshGenerations],
@@ -1406,6 +1418,13 @@ export function useSessions(): UseSessionsReturn {
           current.filter((s) => !successfulIds.includes(s.sessionId)),
         );
         await refreshSessions();
+      }
+
+      const failedCount = results.length - successCount;
+      if (failedCount > 0) {
+        throw new Error(
+          `Failed to unarchive ${failedCount} of ${sessionIds.length} sessions`,
+        );
       }
 
       return successCount;
@@ -1479,6 +1498,13 @@ export function useSessions(): UseSessionsReturn {
         );
       }
 
+      const failedCount = results.length - successCount;
+      if (failedCount > 0) {
+        throw new Error(
+          `Failed to delete ${failedCount} of ${sessionIds.length} sessions`,
+        );
+      }
+
       return successCount;
     },
     [bumpSessionRefreshGenerations],
@@ -1505,9 +1531,17 @@ export function useSessions(): UseSessionsReturn {
         const sessionData = await response.json();
         const session = SessionFromJSON(sessionData);
 
-        // Invalidate in-flight list refreshes, then add to sessions list
+        // Invalidate in-flight list refreshes, then upsert into sessions list
         listMutationGenerationRef.current += 1;
-        setSessions((current) => [session, ...current]);
+        const current = sessionsRef.current;
+        const next = current.some((s) => s.sessionId === session.sessionId)
+          ? current.map((s) =>
+              s.sessionId === session.sessionId ? session : s,
+            )
+          : [session, ...current];
+        sessionsRef.current = next;
+        setSessions(next);
+        loadedCountRef.current = next.length;
 
         // Auto-select the new session
         setSelectedSessionId(session.sessionId);

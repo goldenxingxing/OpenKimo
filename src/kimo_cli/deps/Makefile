@@ -29,7 +29,7 @@ else ifeq ($(OS),Linux)
   else ifeq ($(ARCH),aarch64)
     RG_TARGET := aarch64-unknown-linux-gnu
   else ifeq ($(ARCH),armv7l)
-    RG_TARGET := arm-unknown-linux-gnueabihf
+    RG_TARGET := armv7-unknown-linux-gnueabihf
   else
     $(error Unsupported Linux architecture: $(ARCH))
   endif
@@ -61,6 +61,8 @@ ifeq ($(origin RG_SHA256), file)
     override RG_SHA256 := 253ad0fd5fef0d64cba56c70dccdacc1916d4ed70ad057cc525fcdb0c3bbd2a7
   else ifeq ($(RG_TARGET),aarch64-unknown-linux-gnu)
     override RG_SHA256 := 15f8cc2fab12d88491c54d49f38589922a9d6a7353c29b0a0856727bcdf80754
+  else ifeq ($(RG_TARGET),armv7-unknown-linux-gnueabihf)
+    override RG_SHA256 := 126182ae4c85892546aaabc406f2f9271c609ec7fd6603055783456b339a8f9e
   else ifeq ($(RG_TARGET),x86_64-pc-windows-msvc)
     override RG_SHA256 := 21a98bf42c4da97ca543c010e764cc6dec8b9b7538d05f8d21874016385e0860
   else ifeq ($(RG_TARGET),aarch64-pc-windows-msvc)
@@ -72,6 +74,10 @@ endif
 .PHONY: download-ripgrep
 download-ripgrep:
 	@echo "==> Ensuring ripgrep is installed"
+	@if [ -z "$(RG_SHA256)" ]; then \
+		echo "Error: RG_SHA256 is unset for $(RG_TARGET); refusing to download an unverified archive" >&2; \
+		exit 1; \
+	fi
 	@if [ -f "$(BIN_DIR)/rg$(RG_BIN_SUFFIX)" ]; then \
 		echo "rg already installed at $(BIN_DIR)/rg$(RG_BIN_SUFFIX)"; \
 	else \
@@ -91,7 +97,7 @@ download-ripgrep:
 			echo "Verifying ripgrep archive checksum"; \
 			RG_SHA256_EXPECT="$(RG_SHA256)" RG_ARCHIVE="$$ARCHIVE_PATH" python3 -c 'import hashlib,os,sys; got=hashlib.sha256(open(os.environ["RG_ARCHIVE"],"rb").read()).hexdigest(); sys.exit(0) if got==os.environ["RG_SHA256_EXPECT"] else sys.exit("checksum mismatch: "+got)' || exit 1; \
 		else \
-			echo "WARNING: RG_SHA256 is unset; the ripgrep archive is not verified" >&2; \
+			echo "Error: RG_SHA256 is unset; refusing unverified archive" >&2 && exit 1; \
 		fi; \
 		if [ "$(RG_ARCHIVE_EXT)" = "zip" ]; then \
 			ARCHIVE_PATH="$$ARCHIVE_PATH" TMP_DIR="$(TMP_DIR)" python3 -c "import os, zipfile; zipfile.ZipFile(os.environ['ARCHIVE_PATH']).extractall(os.environ['TMP_DIR'])"; \

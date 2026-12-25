@@ -350,7 +350,12 @@ def _build_global_config_unlocked() -> GlobalConfig:
         if not config.default_model and config.models:
             llm_provider = os.environ.get("LLM_PROVIDER", "").lower()
             for m_name, m in config.models.items():
-                if not llm_provider or m.provider == llm_provider:
+                provider = config.providers.get(m.provider)
+                if (
+                    not llm_provider
+                    or m.provider == llm_provider
+                    or (provider is not None and provider.type == llm_provider)
+                ):
                     config.default_model = m_name
                     break
             if not config.default_model:

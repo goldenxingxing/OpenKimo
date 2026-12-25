@@ -234,7 +234,7 @@ class JSONRPCEventMessage(_MessageBase):
     def _validate_params(cls, value: Any) -> Event:
         if is_event(value):
             return value
-        raise NotImplementedError("Event message deserialization is not implemented.")
+        raise ValueError("Event message deserialization is not implemented.")
 
 
 class JSONRPCRequestMessage(_MessageBase):
@@ -251,7 +251,7 @@ class JSONRPCRequestMessage(_MessageBase):
     def _validate_params(cls, value: Any) -> Request:
         if is_request(value):
             return value
-        raise NotImplementedError("Request message deserialization is not implemented.")
+        raise ValueError("Request message deserialization is not implemented.")
 
 
 type JSONRPCInMessage = (

@@ -207,6 +207,7 @@
   "plugins": {
     "urlRequired": "Plugin URL is required.",
     "urlScheme": "URL must start with http:// or https://",
+    "urlSchemeRule": "URL must use https:// (or http:// on localhost, 127.0.0.1, or [::1]).",
     "imported": "Plugin \"{{name}}\" imported successfully",
     "importFailed": "Failed to import plugin.",
     "importTitle": "Import Plugin",

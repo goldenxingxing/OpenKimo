@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Loader2, Plus, RefreshCcw, Save, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -248,16 +248,29 @@ function PersistentEntryItem({
   const { t, i18n } = useTranslation(["memory", "common"]);
   const [content, setContent] = useState(entry.content);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const dirty = content !== entry.content;
+  const canSave = dirty && content.trim().length > 0;
+
+  useEffect(() => {
+    if (!busyRef.current) {
+      setContent(entry.content);
+    }
+  }, [entry.content]);
 
   const handleSave = async () => {
+    const trimmed = content.trim();
+    if (!trimmed || busy) return;
+    busyRef.current = true;
     setBusy(true);
     try {
-      await onSave(content);
+      await onSave(trimmed);
+      setContent(trimmed);
       toast.success(t("persistent.updated"));
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -294,7 +307,11 @@ function PersistentEntryItem({
           >
             <Trash2 className="mr-1 h-3.5 w-3.5" /> {t("persistent.delete")}
           </Button>
-          <Button size="sm" onClick={handleSave} disabled={!dirty || busy}>
+          <Button
+            size="sm"
+            onClick={handleSave}
+            disabled={!canSave || busy}
+          >
             {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1 h-3.5 w-3.5" />}
             {t("common:actions.save")}
           </Button>

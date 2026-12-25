@@ -104,8 +104,7 @@ def _ansi_color_system() -> str:
     if color_term in ("truecolor", "24bit"):
         return "truecolor"
     term = os.environ.get("TERM", "").strip().lower()
-    _name, _hyphen, colors = term.rpartition("-")
-    if colors == "256color":
+    if "256color" in term.split("-"):
         return "256"
     return "standard"
 

@@ -44,11 +44,12 @@ def is_sensitive_file(path: str) -> bool:
 
 def sensitive_file_warning(paths: list[str]) -> str:
     """Generate a warning message for sensitive files that were skipped."""
-    names = sorted({PurePath(p).name for p in paths})
+    unique_paths = set(paths)
+    names = sorted({PurePath(p).name for p in unique_paths})
     file_list = ", ".join(names[:5])
-    if len(names) > 5:
-        file_list += f", ... ({len(names)} files total)"
+    if len(unique_paths) > 5:
+        file_list += f", ... ({len(unique_paths)} files total)"
     return (
-        f"Skipped {len(names)} sensitive file(s) ({file_list}) "
+        f"Skipped {len(unique_paths)} sensitive file(s) ({file_list}) "
         f"to protect secrets. These files may contain credentials or private keys."
     )

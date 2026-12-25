@@ -224,6 +224,8 @@ class ToolCall(BaseModel, MergeableMixin):
     def merge_in_place(self, other: Any) -> bool:
         if not isinstance(other, ToolCallPart):
             return False
+        if other.tool_call_id is not None and other.tool_call_id != self.id:
+            return False
         if self.function.arguments is None:
             self.function.arguments = other.arguments_part
         else:
@@ -242,6 +244,12 @@ class ToolCallPart(BaseModel, MergeableMixin):
     @override
     def merge_in_place(self, other: Any) -> bool:
         if not isinstance(other, ToolCallPart):
+            return False
+        if (
+            self.tool_call_id is not None
+            and other.tool_call_id is not None
+            and self.tool_call_id != other.tool_call_id
+        ):
             return False
         if self.arguments_part is None:
             self.arguments_part = other.arguments_part

@@ -29,7 +29,7 @@ interface ToolCallDetailProps {
   onNavigateToContext?: (toolCallId: string) => void;
 }
 
-function findPair(
+export function findPair(
   selected: WireEvent,
   events: WireEvent[],
 ): ToolCallPair | null {
@@ -74,7 +74,7 @@ function findPair(
 
   const durationSec =
     toolCall && toolResult
-      ? toolResult.timestamp - toolCall.timestamp
+      ? Math.max(0, toolResult.timestamp - toolCall.timestamp)
       : null;
 
   const rv = toolResult?.payload.return_value as

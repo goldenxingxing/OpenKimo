@@ -136,19 +136,28 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
 
   const toolGrouping = useMemo(() => buildToolGrouping(events), [events]);
 
+  // Precompute lowercase payload strings once per events load (avoids O(n) JSON.stringify per keystroke)
+  const payloadHaystacks = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const e of events) {
+      map.set(e.index, (JSON.stringify(e.payload) ?? "").toLowerCase());
+    }
+    return map;
+  }, [events]);
+
   // Search: build a set of matching event indices
   const searchMatchSet = useMemo(() => {
     const matches = new Set<number>();
     if (!searchQuery) return matches;
     const q = searchQuery.toLowerCase();
     for (const e of events) {
-      const haystack = JSON.stringify(e.payload).toLowerCase();
+      const haystack = payloadHaystacks.get(e.index) ?? "";
       if (haystack.includes(q) || e.type.toLowerCase().includes(q)) {
         matches.add(e.index);
       }
     }
     return matches;
-  }, [events, searchQuery]);
+  }, [events, payloadHaystacks, searchQuery]);
 
   // Error indices (in original events order)
   const errorIndices = useMemo(

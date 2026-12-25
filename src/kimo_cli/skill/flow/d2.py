@@ -273,12 +273,15 @@ def _parse_edge_statement(
     node_ids: list[str] = []
     edge_labels: list[str | None] = [None] * (len(parts) - 1)
     for idx, part in enumerate(parts):
-        if idx > 0:
-            target_text, label_text = _split_unquoted_once(part, ":")
-            part = target_text
-            if label_text is not None:
-                edge_labels[idx - 1] = _parse_label(label_text, line_no)
-        node_id = _parse_node_id(part, line_no, allow_inline_label=(idx == 0))
+        target_text, label_text = _split_unquoted_once(part, ":")
+        part = target_text
+        if label_text is not None:
+            if idx == 0:
+                raise FlowParseError(
+                    _line_error(line_no, "Inline label on first edge node is ambiguous")
+                )
+            edge_labels[idx - 1] = _parse_label(label_text, line_no)
+        node_id = _parse_node_id(part, line_no, allow_inline_label=False)
         node_ids.append(node_id)
 
     if any(_is_property_path(node_id) for node_id in node_ids):

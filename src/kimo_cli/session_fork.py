@@ -177,6 +177,8 @@ def truncate_wire_at_turn(wire_path: Path, turn_index: int) -> list[str]:
     """
     if not wire_path.exists():
         raise ValueError("wire.jsonl not found")
+    if turn_index < 0:
+        raise ValueError(f"turn_index {turn_index} out of range")
 
     lines: list[str] = []
     current_turn = -1  # Will become 0 on first TurnBegin
@@ -432,9 +434,17 @@ def _copy_referenced_videos(
         return
 
     referenced_videos: set[str] = set()
+    trailing_punct = ".,;:'。，；：、"
     for line in wire_lines:
         for match in re.finditer(r"uploads/([^\"\\<>\s]+)", line):
-            fname = match.group(1)
+            # Strip URL query/fragment and trailing markdown punctuation (e.g.
+            # the closing ')' of [v](uploads/a.mp4)) without eating balanced
+            # parentheses that are part of the filename itself.
+            fname = match.group(1).split("?", 1)[0].split("#", 1)[0].rstrip(trailing_punct)
+            while (fname.endswith(")") and fname.count(")") > fname.count("(")) or (
+                fname.endswith("]") and fname.count("]") > fname.count("[")
+            ):
+                fname = fname[:-1].rstrip(trailing_punct)
             mime, _ = mimetypes.guess_type(fname)
             if mime and mime.startswith("video/") and "/" not in fname and ".." not in fname:
                 referenced_videos.add(fname)

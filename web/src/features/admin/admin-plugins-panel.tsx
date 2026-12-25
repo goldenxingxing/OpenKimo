@@ -53,6 +53,26 @@ import { toast } from "sonner";
 // Import Plugin Dialog
 // ---------------------------------------------------------------------------
 
+const URL_SCHEME_RULE_KEY = "plugins.urlSchemeRule";
+const URL_SCHEME_RULE_DEFAULT =
+  "URL must use https:// (or http:// on localhost, 127.0.0.1, or [::1]).";
+
+// Keep in sync with the protocol check in registry-store.ts importPluginFromUrl.
+function isAllowedPluginUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, window.location.href);
+  } catch {
+    return false;
+  }
+  const isLoopbackHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]");
+  return parsed.protocol === "https:" || isLoopbackHttp;
+}
+
 type ImportPluginDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -79,9 +99,8 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
         setError(t("plugins.urlRequired"));
         return;
       }
-      const lowerUrl = trimmed.toLowerCase();
-      if (!(lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://"))) {
-        setError(t("plugins.urlScheme"));
+      if (!isAllowedPluginUrl(trimmed)) {
+        setError(t(URL_SCHEME_RULE_KEY, { defaultValue: URL_SCHEME_RULE_DEFAULT }));
         return;
       }
       setError(null);
@@ -92,7 +111,12 @@ function ImportPluginDialog({ open, onOpenChange, onImported }: ImportPluginDial
         onImported();
         handleClose();
       } catch (err) {
-        setError(err instanceof Error ? err.message : t("plugins.importFailed"));
+        const message = err instanceof Error ? err.message : "";
+        if (message.startsWith("Plugin URL must use https:")) {
+          setError(t(URL_SCHEME_RULE_KEY, { defaultValue: URL_SCHEME_RULE_DEFAULT }));
+        } else {
+          setError(message || t("plugins.importFailed"));
+        }
       } finally {
         setIsLoading(false);
       }

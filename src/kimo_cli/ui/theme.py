@@ -6,12 +6,47 @@ terminal themes only requires changing the active ``ThemeName``.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
 from prompt_toolkit.styles import Style as PTKStyle
 from rich.style import Style as RichStyle
+
+from kimo_cli import logger
+
+_PTK_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$")
+
+
+def _is_valid_ptk_style(value: str) -> bool:
+    """Validate a prompt_toolkit style string, including hex digit sanity."""
+    for token in value.split():
+        color = token[3:] if token.startswith(("fg:", "bg:")) else token
+        if color.startswith("#") and not _PTK_HEX_COLOR_RE.match(color):
+            return False
+    try:
+        PTKStyle.from_dict({"override": value})
+    except Exception:
+        return False
+    return True
+
+
+def _is_valid_rich_bgcolor(value: str) -> bool:
+    try:
+        RichStyle(bgcolor=value)
+    except Exception:  # ColorParseError is an Exception, not a ValueError
+        return False
+    return True
+
+
+def _is_valid_override(section: str, value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if section == "diff":
+        return _is_valid_rich_bgcolor(value)
+    return _is_valid_ptk_style(value)
+
 
 type ThemeName = Literal["dark", "light"]
 
@@ -265,7 +300,18 @@ def load_custom_theme(path: str | Path) -> CustomTheme:
         value = raw.get(key, {})
         if not isinstance(value, dict):
             raise ValueError(f"Theme section [{key}] must be a table, got {type(value).__name__}")
-        return {str(k): str(v) for k, v in value.items()}
+        overrides: dict[str, str] = {}
+        for k, v in value.items():
+            if not isinstance(v, str) or not _is_valid_override(key, v):
+                logger.warning(
+                    "Skipping invalid custom theme override [{}] {}={!r}; using default color",
+                    key,
+                    k,
+                    v,
+                )
+                continue
+            overrides[str(k)] = v
+        return overrides
 
     return CustomTheme(
         name=str(raw.get("name") or file.stem),
@@ -312,7 +358,15 @@ def get_diff_colors() -> DiffColors:
 
 
 def _rich_bg(value: str | None, fallback: RichStyle) -> RichStyle:
-    return RichStyle(bgcolor=value) if value is not None else fallback
+    if not isinstance(value, str) or not _is_valid_rich_bgcolor(value):
+        return fallback
+    return RichStyle(bgcolor=value)
+
+
+def _merge_ptk(base: dict[str, str], overrides: dict[str, str], section: str) -> dict[str, str]:
+    merged = dict(base)
+    merged.update({k: v for k, v in overrides.items() if _is_valid_override(section, v)})
+    return merged
 
 
 def get_task_browser_style() -> PTKStyle:
@@ -320,9 +374,7 @@ def get_task_browser_style() -> PTKStyle:
     custom = _active_custom
     if custom is None or not custom.task_browser:
         return PTKStyle.from_dict(base_dict)
-    merged = dict(base_dict)
-    merged.update(custom.task_browser)
-    return PTKStyle.from_dict(merged)
+    return PTKStyle.from_dict(_merge_ptk(base_dict, custom.task_browser, "task_browser"))
 
 
 def get_prompt_style() -> PTKStyle:
@@ -330,9 +382,7 @@ def get_prompt_style() -> PTKStyle:
     custom = _active_custom
     if custom is None or not custom.prompt:
         return PTKStyle.from_dict(d)
-    merged = dict(d)
-    merged.update(custom.prompt)
-    return PTKStyle.from_dict(merged)
+    return PTKStyle.from_dict(_merge_ptk(d, custom.prompt, "prompt"))
 
 
 def get_toolbar_colors() -> ToolbarColors:
@@ -340,7 +390,12 @@ def get_toolbar_colors() -> ToolbarColors:
     custom = _active_custom
     if custom is None or not custom.toolbar:
         return base
-    return replace(base, **{k: v for k, v in custom.toolbar.items() if hasattr(base, k)})
+    valid = {
+        k: v
+        for k, v in custom.toolbar.items()
+        if hasattr(base, k) and _is_valid_override("toolbar", v)
+    }
+    return replace(base, **valid)
 
 
 def get_mcp_prompt_colors() -> MCPPromptColors:
@@ -348,4 +403,7 @@ def get_mcp_prompt_colors() -> MCPPromptColors:
     custom = _active_custom
     if custom is None or not custom.mcp:
         return base
-    return replace(base, **{k: v for k, v in custom.mcp.items() if hasattr(base, k)})
+    valid = {
+        k: v for k, v in custom.mcp.items() if hasattr(base, k) and _is_valid_override("mcp", v)
+    }
+    return replace(base, **valid)

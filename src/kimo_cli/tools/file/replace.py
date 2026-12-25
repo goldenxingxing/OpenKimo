@@ -164,9 +164,16 @@ class StrReplaceFile(CallableTool2[Params]):
 
             # Check if any changes were made
             if content == original_content:
+                if total_replacements == 0:
+                    return ToolError(
+                        message=(
+                            "No replacements were made. The old string was not found in the file."
+                        ),
+                        brief="No replacements made",
+                    )
                 return ToolError(
-                    message="No replacements were made. The old string was not found in the file.",
-                    brief="No replacements made",
+                    message="Edits matched but resulted in no net change to the file.",
+                    brief="No net change",
                 )
 
             diff_blocks: list[DisplayBlock] = await build_diff_blocks(

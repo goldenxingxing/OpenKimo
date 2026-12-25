@@ -170,6 +170,13 @@ class GoogleGenAI:
                     config=config,
                 )
                 return GoogleGenAIStreamedMessage(response)
+        except ChatProviderError:
+            raise
+        except httpx.HTTPError as e:
+            # Media downloads during history conversion raise raw httpx errors;
+            # route them through the shared converter so timeouts, connection
+            # failures and HTTP status codes keep their retryable types.
+            raise convert_httpx_error(e) from e
         except Exception as e:  # genai_errors.APIError and others
             raise _convert_error(e) from e
 
@@ -282,10 +289,12 @@ class GoogleGenAIStreamedMessage:
     def usage(self) -> TokenUsage | None:
         if self._usage is None:
             return None
+        cached = self._usage.cached_content_token_count or 0
         return TokenUsage(
-            input_other=self._usage.prompt_token_count or 0,
+            # Gemini's prompt_token_count already includes cached_content_token_count.
+            input_other=max(0, (self._usage.prompt_token_count or 0) - cached),
             output=self._usage.candidates_token_count or 0,
-            input_cache_read=self._usage.cached_content_token_count or 0,
+            input_cache_read=cached,
             input_cache_creation=0,
         )
 

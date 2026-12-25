@@ -158,7 +158,7 @@ function getDownloadFilename(language?: string): string {
   return `code.${getDownloadExtension(language)}`;
 }
 
-function sanitizeCodeForLineNumbers(raw: string): {
+export function sanitizeCodeForLineNumbers(raw: string): {
   code: string;
   hadLineNumbers: boolean;
   numbers?: number[];
@@ -181,6 +181,19 @@ function sanitizeCodeForLineNumbers(raw: string): {
     return { code: text, hadLineNumbers: false };
 
   const re = LINE_NO_PATTERNS[bestIdx]!;
+
+  // Numeric prefixes must form a consecutive sequence (+1 per non-empty line),
+  // so tables/YAML like "12: a, 14: b" or "10: x, 20: y" are left untouched.
+  const matchedNumbers: number[] = [];
+  for (const { l } of nonEmpty) {
+    const m = l.match(re);
+    if (m) matchedNumbers.push(Number.parseInt(m[1]!, 10));
+  }
+  for (let i = 1; i < matchedNumbers.length; i++) {
+    if (matchedNumbers[i] !== matchedNumbers[i - 1]! + 1) {
+      return { code: text, hadLineNumbers: false };
+    }
+  }
 
   // Find the first matched line to infer the base number
   let firstIdx = -1;
@@ -306,7 +319,7 @@ export const CodeBlock = ({
     hadLineNumbers,
     numbers,
   } = useMemo(() => sanitizeCodeForLineNumbers(code ?? ""), [code]);
-  const copyText = sanitizedCode;
+  const copyText = code;
   const wantLineNumbers = showLineNumbers || hadLineNumbers;
   const cacheKey = useMemo(() => {
     if (!language) {

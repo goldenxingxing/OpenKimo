@@ -9,6 +9,7 @@ capability aligned with kimo-cli's TUI.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -32,9 +33,12 @@ _EMPTY_SESSION_ID = "__empty__"
 
 def _shorten_work_dir(work_dir: str, max_len: int = 30) -> str:
     """Abbreviate a work directory path for display."""
-    home = str(Path.home())
-    if work_dir.startswith(home):
-        work_dir = "~" + work_dir[len(home) :]
+    home = os.path.normpath(str(Path.home()))
+    home_root = home.rstrip(os.sep)
+    if work_dir == home:
+        work_dir = "~"
+    elif work_dir.startswith(home_root + os.sep):
+        work_dir = "~" + work_dir[len(home_root) :]
     if len(work_dir) <= max_len:
         return work_dir
     return "..." + work_dir[-(max_len - 3) :]

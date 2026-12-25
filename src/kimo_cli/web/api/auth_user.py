@@ -11,6 +11,7 @@ from fastapi.requests import Request
 from pydantic import BaseModel, Field
 
 from kimo_cli.utils.logging import logger
+from kimo_cli.web.db import crud as _crud
 from kimo_cli.web.db.crud import (
     create_user_session,
     delete_user_session,
@@ -58,20 +59,34 @@ class UserResponse(BaseModel):
     auth_mode: str = "password"
 
 
-# A stored-format PBKDF2 hash of a dummy password. Using a precomputed
-# stdlib-format value keeps the unknown-user path at exactly one KDF
+# Precomputed stored-format hashes of a dummy password, one per KDF backend.
+# Using a precomputed value keeps the unknown-user path at exactly one KDF
 # verification; lazily generating it made the first unknown-user request in
 # every process pay both a hash and a verification, leaking account existence
-# through timing. It never corresponds to a user row, and ``user is None``
-# still forces the 401 below.
-_DUMMY_PASSWORD_HASH = (
+# through timing. The scheme must match the backend new accounts use so
+# verify_password runs the identical branch — bcrypt (and its 72-byte
+# pre-check) when passlib is active, PBKDF2-600k otherwise. Neither value
+# corresponds to a user row, and ``user is None`` still forces the 401 below.
+_DUMMY_PBKDF2_HASH = (
     "pbkdf2_sha256$600000$3d1df93bf245b0b09de5ab4afc9289e3$"
     "d49deb31295ae26bde242d018a732620d6c58e440ddc2f4e205bf549b535e3cd"
 )
+_DUMMY_BCRYPT_HASH = "$2y$12$VYfiGGaEI4ISacguXjLZwOIKpxZU361rJjZoUBF6/KLGaSZwQ38Yu"
 
 
 def _dummy_password_hash() -> str:
-    return _DUMMY_PASSWORD_HASH
+    return _DUMMY_BCRYPT_HASH if _crud._pwd_context is not None else _DUMMY_PBKDF2_HASH
+
+
+def _verify_password_with_dummy(plain: str, stored_hash: str | None) -> bool:
+    """Run the real ``verify_password`` for known and unknown users alike.
+
+    Routing both through one helper against same-backend hash formats means
+    the 72-byte length pre-check and the KDF work match for every input
+    length, including >72-byte passwords on the bcrypt path.
+    """
+    target_hash = stored_hash if stored_hash is not None else _dummy_password_hash()
+    return verify_password(plain, target_hash)
 
 
 @router.post("/login", summary="Log in and obtain a session cookie")
@@ -103,14 +118,13 @@ def login(body: LoginRequest, response: Response) -> UserResponse:
             headers={"Retry-After": "1"},
         )
     try:
-        if user is None:
-            # Pay for a hash anyway. Returning without one answers an unknown
-            # username in microseconds while a known one costs a full bcrypt
-            # round — the responses are identical, but the clock says which
-            # accounts exist.
-            password_valid = verify_password(body.password, _dummy_password_hash())
-        else:
-            password_valid = verify_password(body.password, user["password_hash"])
+        # Pay for a hash even when user is None. Returning without one answers
+        # an unknown username in microseconds while a known one costs a full
+        # KDF round — the responses are identical, but the clock says which
+        # accounts exist.
+        password_valid = _verify_password_with_dummy(
+            body.password, user["password_hash"] if user is not None else None
+        )
     finally:
         _LOGIN_KDF_SLOTS.release()
     if user is None or not password_valid:

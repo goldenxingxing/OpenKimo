@@ -618,7 +618,11 @@ async def resolve_import_source(
     if target == current_session_id:
         return "Cannot import the current session into itself."
 
-    source_session = await Session.find(work_dir, target)
+    try:
+        source_session = await Session.find(work_dir, target)
+    except ValueError:
+        # Malformed session IDs (spaces, punctuation, non-ASCII, …) are invalid.
+        source_session = None
     if source_session is None:
         return f"'{target}' is not a valid file path or session ID."
 

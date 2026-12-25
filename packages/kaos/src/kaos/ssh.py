@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import posixpath
 import shlex
 import stat
@@ -16,6 +17,14 @@ from asyncssh.constants import (
     FILEXFER_TYPE_REGULAR,
     FILEXFER_TYPE_SOCKET,
     FILEXFER_TYPE_SYMLINK,
+    FX_DIR_NOT_EMPTY,
+    FX_FILE_ALREADY_EXISTS,
+    FX_NO_SUCH_FILE,
+    FX_NO_SUCH_PATH,
+    FX_NOT_A_DIRECTORY,
+    FX_OP_UNSUPPORTED,
+    FX_PERMISSION_DENIED,
+    FX_WRITE_PROTECT,
 )
 
 from kaos import AsyncReadable, AsyncWritable, Kaos, KaosProcess, StatResult, StrOrKaosPath
@@ -35,6 +44,17 @@ _FILEXFER_TYPE_TO_MODE = {
     FILEXFER_TYPE_CHAR_DEVICE: stat.S_IFCHR,
     FILEXFER_TYPE_BLOCK_DEVICE: stat.S_IFBLK,
     FILEXFER_TYPE_FIFO: stat.S_IFIFO,
+}
+
+_SFTP_TO_ERRNO = {
+    FX_NO_SUCH_FILE: errno.ENOENT,
+    FX_NO_SUCH_PATH: errno.ENOENT,
+    FX_PERMISSION_DENIED: errno.EACCES,
+    FX_WRITE_PROTECT: errno.EACCES,
+    FX_FILE_ALREADY_EXISTS: errno.EEXIST,
+    FX_DIR_NOT_EMPTY: errno.ENOTEMPTY,
+    FX_NOT_A_DIRECTORY: errno.ENOTDIR,
+    FX_OP_UNSUPPORTED: errno.EOPNOTSUPP,
 }
 
 
@@ -189,7 +209,8 @@ class SSHKaos:
         try:
             st = await self._sftp.stat(str(path), follow_symlinks=follow_symlinks)
         except asyncssh.SFTPError as e:
-            raise OSError(e.code, e.reason) from e
+            # SFTP status codes (SSH_FX_*) are not OS errno values.
+            raise OSError(_SFTP_TO_ERRNO.get(e.code, errno.EIO), e.reason) from e
 
         return StatResult(
             st_mode=_build_st_mode(st),

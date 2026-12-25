@@ -1,7 +1,7 @@
 import { memo, type ReactElement } from "react";
 import type { ChatStatus } from "ai";
 import type { TFunction } from "i18next";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { Loader } from "@/components/ai-elements/loader";
 import type { LiveMessage } from "@/hooks/types";
 import { cn } from "@/lib/utils";
@@ -282,20 +282,17 @@ export const ActivityStatusIndicator = memo(function ActivityStatusIndicatorComp
       )}
 
       {/* Description text */}
-      <AnimatePresence mode="wait">
-        {showDescription && (
-          <motion.span
-            key={description}
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 4 }}
-            transition={{ duration: 0.15 }}
-            className="text-xs text-muted-foreground select-none"
-          >
-            {description}
-          </motion.span>
-        )}
-      </AnimatePresence>
+      {showDescription && (
+        <motion.span
+          key={description}
+          initial={{ opacity: 0, y: -4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.15 }}
+          className="text-xs text-muted-foreground select-none"
+        >
+          {description}
+        </motion.span>
+      )}
     </output>
   );
 });
@@ -353,19 +350,16 @@ export const ToolbarActivityIndicator = memo(function ToolbarActivityIndicatorCo
       </div>
 
 
-      {/* Description text with animated transitions */}
-      <AnimatePresence mode="wait">
-        <motion.span
-          key={description}
-          initial={{ opacity: 0, y: -4 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: 4 }}
-          transition={{ duration: 0.15 }}
-          className="whitespace-nowrap"
-        >
-          {description}
-        </motion.span>
-      </AnimatePresence>
+      {/* Description text (enter-only animation: no AnimatePresence exit wait, which can stall on a stale child) */}
+      <motion.span
+        key={description}
+        initial={{ opacity: 0, y: -4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.15 }}
+        className="whitespace-nowrap"
+      >
+        {description}
+      </motion.span>
     </output>
   );
 });

@@ -137,15 +137,31 @@ class BackgroundTaskStore:
 
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def write_runtime(self, task_id: str, runtime: TaskRuntime, *, fsync: bool = True) -> None:
+    def write_runtime(
+        self,
+        task_id: str,
+        runtime: TaskRuntime,
+        *,
+        fsync: bool = True,
+        _lock_held: bool = False,
+    ) -> None:
+        """Persist runtime unless already terminal.
+
+        ``_lock_held=True`` is for internal callers already inside
+        ``_runtime_lock(task_id)`` (``flock`` is not reentrant across opens).
+        """
+        if _lock_held:
+            self._write_runtime_under_lock(task_id, runtime, fsync=fsync)
+            return
         with self._runtime_lock(task_id):
-            # A stale launch/recover/heartbeat snapshot must never resurrect or
-            # replace a terminal state. The lock makes this check-and-write atomic.
-            if is_terminal_status(self.read_runtime(task_id).status):
-                return
-            atomic_json_write(
-                runtime.model_dump(mode="json"), self.runtime_path(task_id), fsync=fsync
-            )
+            self._write_runtime_under_lock(task_id, runtime, fsync=fsync)
+
+    def _write_runtime_under_lock(self, task_id: str, runtime: TaskRuntime, *, fsync: bool) -> None:
+        # A stale launch/recover/heartbeat snapshot must never resurrect or
+        # replace a terminal state. The lock makes this check-and-write atomic.
+        if is_terminal_status(self.read_runtime(task_id).status):
+            return
+        atomic_json_write(runtime.model_dump(mode="json"), self.runtime_path(task_id), fsync=fsync)
 
     def read_runtime(self, task_id: str) -> TaskRuntime:
         path = self.runtime_path(task_id)

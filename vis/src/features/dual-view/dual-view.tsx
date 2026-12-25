@@ -150,6 +150,16 @@ function getContextToolCallIds(msg: ContextMessage): string[] {
   return ids;
 }
 
+export function buildContextToolCallIdMap(messages: ContextMessage[]): Map<string, number> {
+  const map = new Map<string, number>();
+  messages.forEach((msg, idx) => {
+    for (const id of getContextToolCallIds(msg)) {
+      if (!map.has(id)) map.set(id, idx);
+    }
+  });
+  return map;
+}
+
 export function DualView({ sessionId, refreshKey = 0, agentScope }: DualViewProps) {
   const [wireEvents, setWireEvents] = useState<WireEvent[]>([]);
   const [contextMessages, setContextMessages] = useState<ContextMessage[]>([]);
@@ -207,15 +217,10 @@ export function DualView({ sessionId, refreshKey = 0, agentScope }: DualViewProp
   }, [wireEvents]);
 
   // Build mapping: tool_call_id -> context message index
-  const contextToolCallIdToIndex = useMemo(() => {
-    const map = new Map<string, number>();
-    contextMessages.forEach((msg, idx) => {
-      for (const id of getContextToolCallIds(msg)) {
-        map.set(id, idx);
-      }
-    });
-    return map;
-  }, [contextMessages]);
+  const contextToolCallIdToIndex = useMemo(
+    () => buildContextToolCallIdMap(contextMessages),
+    [contextMessages],
+  );
 
   const handleHighlight = useCallback(
     (toolCallId: string, source: "wire" | "context") => {

@@ -23,7 +23,7 @@ def collect_events_with_origin(
     out: list[tuple[str, str, dict[str, Any]]],
     origin: str = MAIN_ORIGIN,
 ) -> None:
-    """Unwrap ``SubagentEvent`` recursively, keeping track of who emitted each event.
+    """Unwrap nested ``SubagentEvent`` envelopes, tracking who emitted each event.
 
     Appends ``(origin, type, payload)`` where *origin* is ``"main"`` for
     top-level events or the ``subagent_type`` of the innermost enclosing
@@ -38,22 +38,27 @@ def collect_events_with_origin(
     For nested subagents the *innermost* type wins — that is the agent that
     actually issued the call.
     """
-    if msg_type == "SubagentEvent":
-        inner: dict[str, Any] | None = payload.get("event")
-        if isinstance(inner, dict):
-            inner_type: str = inner.get("type", "")
-            raw_payload = inner.get("payload")
-            inner_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
-            if inner_type:
-                subagent_type = payload.get("subagent_type")
-                child = (
-                    subagent_type
-                    if isinstance(subagent_type, str) and subagent_type
-                    else _UNKNOWN_SUBAGENT
-                )
-                collect_events_with_origin(inner_type, inner_payload, out, child)
-    else:
-        out.append((origin, msg_type, payload))
+    # SubagentEvent nesting is a single-child chain, so tail-iteration with
+    # updated (msg_type, payload, origin) walks an explicit one-slot stack without
+    # a Python call frame per level (avoids RecursionError on deep envelopes).
+    while True:
+        if msg_type != "SubagentEvent":
+            out.append((origin, msg_type, payload))
+            return
+        inner = payload.get("event")
+        if not isinstance(inner, dict):
+            return
+        inner_type = inner.get("type", "")
+        if not inner_type:
+            return
+        raw_payload = inner.get("payload")
+        inner_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        subagent_type = payload.get("subagent_type")
+        origin = (
+            subagent_type if isinstance(subagent_type, str) and subagent_type else _UNKNOWN_SUBAGENT
+        )
+        msg_type = inner_type
+        payload = inner_payload
 
 
 def collect_events(

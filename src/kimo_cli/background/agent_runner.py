@@ -185,6 +185,10 @@ class BackgroundAgentRunner:
             # finished propagating. If we let an exception in the cleanup
             # block skip the pop, the entry leaks forever.
             try:
+                if not core_task.done():
+                    core_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await core_task
                 watchdog_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watchdog_task
@@ -271,7 +275,7 @@ class BackgroundAgentRunner:
             return
         output.stage("run_soul_finished")
 
-        if final_response is None:
+        if not final_response or not final_response.strip():
             self._manager._mark_task_failed(
                 self._task_id, "Agent completed but produced no output.", brief="Empty agent output"
             )
@@ -317,43 +321,51 @@ class BackgroundAgentRunner:
             if runtime.status in {"completed", "failed", "killed", "lost"}:
                 return
 
+            store = self._manager.store
             if prev is None or marker != prev:
                 prev = marker
                 last_progress = now
-                changed = False
-                if runtime.last_progress_at != now:
-                    runtime.last_progress_at = now
-                    changed = True
-                if runtime.stalled_at is not None:
-                    runtime.stalled_at = None
-                    runtime.stall_diagnostics = None
-                    changed = True
-                if changed:
-                    runtime.updated_at = now
-                    self._manager.store.write_runtime(self._task_id, runtime, fsync=False)
+                with store._runtime_lock(self._task_id):
+                    runtime = store.read_runtime(self._task_id)
+                    changed = False
+                    if runtime.last_progress_at != now:
+                        runtime.last_progress_at = now
+                        changed = True
+                    if runtime.stalled_at is not None:
+                        runtime.stalled_at = None
+                        runtime.stall_diagnostics = None
+                        changed = True
+                    if changed:
+                        runtime.updated_at = now
+                        store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
                 continue
 
             if runtime.status == "awaiting_approval":
                 last_progress = now
-                if runtime.stalled_at is not None or runtime.stall_diagnostics is not None:
-                    runtime.stalled_at = None
-                    runtime.stall_diagnostics = None
-                    runtime.updated_at = now
-                    self._manager.store.write_runtime(self._task_id, runtime, fsync=False)
+                with store._runtime_lock(self._task_id):
+                    runtime = store.read_runtime(self._task_id)
+                    if runtime.stalled_at is not None or runtime.stall_diagnostics is not None:
+                        runtime.stalled_at = None
+                        runtime.stall_diagnostics = None
+                        runtime.updated_at = now
+                        store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
                 continue
 
             idle_s = now - last_progress
-            if idle_s >= warn_s and runtime.stalled_at is None:
-                runtime.stalled_at = now
-                runtime.stall_diagnostics = {
-                    "idle_s": round(idle_s, 1),
-                    "elapsed_s": round(now - (runtime.started_at or now), 1),
-                    "last_progress_at": last_progress,
-                    "output_size_bytes": marker[1] + marker[3],
-                    "log_tail": _read_output_tail(output_path),
-                }
-                runtime.updated_at = now
-                self._manager.store.write_runtime(self._task_id, runtime, fsync=False)
+            if idle_s >= warn_s:
+                with store._runtime_lock(self._task_id):
+                    runtime = store.read_runtime(self._task_id)
+                    if runtime.stalled_at is None:
+                        runtime.stalled_at = now
+                        runtime.stall_diagnostics = {
+                            "idle_s": round(idle_s, 1),
+                            "elapsed_s": round(now - (runtime.started_at or now), 1),
+                            "last_progress_at": last_progress,
+                            "output_size_bytes": marker[1] + marker[3],
+                            "log_tail": _read_output_tail(output_path),
+                        }
+                        runtime.updated_at = now
+                        store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
             if idle_s >= kill_s:
                 raise _AgentStalledError(
                     f"Agent task stalled: no output/wire progress for {int(idle_s)}s; "

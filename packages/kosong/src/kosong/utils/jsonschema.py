@@ -31,6 +31,9 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
 
     def resolve_pointer(root: JsonDict, pointer: str) -> JsonType:
         """Resolve a JSON Pointer (e.g. ``#/$defs/User``) inside the schema."""
+        if pointer in ("#", "#/"):
+            # Root pointer refers to the whole schema itself, not an empty key.
+            return root
         parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.lstrip("#/").split("/")]
         current: JsonType = root
         try:
@@ -62,7 +65,11 @@ def deref_json_schema(schema: JsonDict) -> JsonDict:
                         # it to point at. Without this the whole function blew
                         # the stack, taking the tool's registration with it.
                         cyclic.add(ref_path)
-                        return node
+                        # Return a shallow copy so inlining a `$ref` that sits
+                        # inside its own target (e.g. root `$ref: "#"`) never
+                        # mutates the very dict stored inside `ref` and creates
+                        # a circular Python object graph.
+                        return dict(node)
                     # Resolve the local reference target.
                     target = resolve_pointer(root, ref_path)
                     # Recursively inline the target in case it contains more refs.
@@ -152,6 +159,21 @@ def _recurse_schema(node: JsonType) -> None:
     additional = node.get("additionalProperties")
     if isinstance(additional, dict):
         _normalize_property(additional)
+
+    pattern_props = node.get("patternProperties")
+    if isinstance(pattern_props, dict):
+        for value in pattern_props.values():
+            _normalize_property(value)
+
+    prefix_items = node.get("prefixItems")
+    if isinstance(prefix_items, list):
+        for value in prefix_items:
+            _normalize_property(value)
+
+    for key in ("contains", "propertyNames"):
+        subschema = node.get(key)
+        if isinstance(subschema, dict):
+            _normalize_property(subschema)
 
     for key in ("anyOf", "oneOf", "allOf"):
         branches = node.get(key)

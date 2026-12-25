@@ -20,9 +20,10 @@ from pydantic import BaseModel, Field, ValidationError
 from kimo_cli.web.user_auth import require_admin
 from kimo_cli.wiki.initialize import CATEGORY_DIRS
 from kimo_cli.wiki.locking import WikiBusyError
-from kimo_cli.wiki.manager import WikiManager, parse_log
-from kimo_cli.wiki.models import SourceRef
+from kimo_cli.wiki.manager import WikiManager, WikiRevisionMismatch, parse_log
+from kimo_cli.wiki.models import SourceRef, UnsafeWikiPage, UnsafeWikiPath
 from kimo_cli.wiki.transaction import WikiConflictError, WikiRecoveryRequired
+from kimo_cli.wiki.value_gate import contains_sensitive_text
 
 router = APIRouter(prefix="/api/admin/wiki", tags=["admin-wiki"])
 
@@ -71,7 +72,9 @@ async def _call[T](fn: Callable[[WikiManager], T]) -> T:
     except ValidationError as exc:
         message = "; ".join(str(error.get("msg", "")) for error in exc.errors())
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=message) from exc
-    except ValueError as exc:
+    except (UnsafeWikiPath, UnsafeWikiPage, WikiRevisionMismatch) as exc:
+        # Only client-input validation errors map to 422; plain ValueError
+        # (e.g. a corrupt global revision file) is a server fault and stays 500.
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
@@ -205,7 +208,7 @@ async def get_wiki_overview(
 @router.get("/search", summary="Search Wiki pages (admin only)")
 async def search_wiki(
     q: str = Query(min_length=1, max_length=500),
-    limit: int = Query(default=20, ge=1, le=50),
+    limit: int = Query(default=20, ge=1, le=20),
     admin: dict[str, Any] = Depends(require_admin),
 ) -> list[WikiSearchHit]:
     results = await _call(lambda manager: manager.search(q, limit))
@@ -285,6 +288,17 @@ async def put_wiki_page(
     body: WriteWikiPageRequest,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> WikiWriteResult:
+    # save_page raises plain ValueError for this client-input violation; map it
+    # to UnsafeWikiPage here so _call can leave other plain ValueErrors as 5xx.
+    if (
+        contains_sensitive_text(body.title)
+        or any(contains_sensitive_text(tag) for tag in body.tags)
+        or contains_sensitive_text(body.body)
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Wiki pages cannot contain credentials or secrets",
+        )
     result = await _call(
         lambda manager: manager.save_page(
             logical_path=path,

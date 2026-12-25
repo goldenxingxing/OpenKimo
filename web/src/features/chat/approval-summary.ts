@@ -54,6 +54,14 @@ function countLines(value: string): number {
   return body ? body.split("\n").length : 0;
 }
 
+const SUMMARY_LINE_COUNT = /^\((\d+) lines?\b/;
+
+/** Parse the real line count out of a huge-file summary description, if present. */
+function summaryLineCount(value: string): number | null {
+  const match = SUMMARY_LINE_COUNT.exec(value.trim());
+  return match ? Number(match[1]) : null;
+}
+
 function firstLine(value: string): { line: string; rest: number } {
   const lines = value.split("\n");
   const firstIndex = lines.findIndex((line) => line.trim().length > 0);
@@ -87,6 +95,13 @@ export function summarizeApproval(input: {
     let before = 0;
     let after = 0;
     for (const item of diffs) {
+      // Summary blocks describe huge files as "(N lines)" instead of real diff
+      // text, so countLines would misread each description as one line.
+      if (field(item, "is_summary") === true) {
+        before += summaryLineCount(text(item, "old_text")) ?? 0;
+        after += summaryLineCount(text(item, "new_text")) ?? 0;
+        continue;
+      }
       before += countLines(text(item, "old_text"));
       after += countLines(text(item, "new_text"));
     }

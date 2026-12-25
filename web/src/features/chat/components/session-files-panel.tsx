@@ -139,12 +139,20 @@ export function SessionFilesPanel({
     loadError?.sessionId === sessionId && loadError.path === currentPath
       ? loadError.message
       : null;
+  // currentPath changes a frame before loadDirectory's effect sets isLoading;
+  // until entries match currentPath we are effectively loading.
+  const effectiveLoading =
+    isLoading ||
+    (!(entriesAreCurrent || error) && Boolean(onListSessionDirectory));
   const [downloadError, setDownloadError] = useState<{
     sessionId: string;
+    path: string;
     message: string;
   } | null>(null);
   const visibleDownloadError =
-    downloadError?.sessionId === sessionId ? downloadError.message : null;
+    downloadError?.sessionId === sessionId && downloadError.path === currentPath
+      ? downloadError.message
+      : null;
   const requestIdRef = useRef(0);
 
   const loadDirectory = useCallback(
@@ -280,12 +288,13 @@ export function SessionFilesPanel({
       } catch (error) {
         setDownloadError({
           sessionId,
+          path: currentPath,
           message:
             error instanceof Error ? error.message : t("files.downloadFailed"),
         });
       }
     },
-    [onGetSessionFileUrl, sessionId, t],
+    [onGetSessionFileUrl, sessionId, currentPath, t],
   );
 
   const handleOpenDirectory = useCallback((path: string) => {
@@ -363,13 +372,13 @@ export function SessionFilesPanel({
               variant="ghost"
               size="icon-xs"
               onClick={handleRefresh}
-              disabled={isLoading || isRefreshing}
+              disabled={effectiveLoading || isRefreshing}
               aria-label={t("files.refresh")}
             >
               <RefreshCwIcon
                 className={cn(
                   "size-3.5",
-                  (isLoading || isRefreshing) && "animate-spin",
+                  (effectiveLoading || isRefreshing) && "animate-spin",
                 )}
               />
             </Button>
@@ -391,7 +400,7 @@ export function SessionFilesPanel({
             variant="secondary"
             size="xs"
             onClick={handleGoUp}
-            disabled={currentPath === "." || isLoading}
+            disabled={currentPath === "." || effectiveLoading}
           >
             <ChevronLeftIcon className="size-3.5" />
             {t("files.up")}
@@ -402,7 +411,7 @@ export function SessionFilesPanel({
               variant="ghost"
               size="xs"
               onClick={() => setCurrentPath(".")}
-              disabled={isLoading}
+              disabled={effectiveLoading}
             >
               {t("files.root")}
             </Button>
@@ -419,14 +428,14 @@ export function SessionFilesPanel({
 
       <ScrollArea className="min-h-0 flex-1 [&>[data-radix-scroll-area-viewport]>div]:!block">
         <div className="space-y-2 p-3">
-          {isLoading && visibleEntries.length === 0 ? (
+          {effectiveLoading && visibleEntries.length === 0 ? (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2Icon className="size-5 animate-spin" />
               <span>{t("files.loading")}</span>
             </div>
           ) : null}
 
-          {!isLoading && error ? (
+          {!effectiveLoading && error ? (
             <div className="rounded-xl border border-destructive/20 bg-destructive/5 p-4 text-sm">
               <div className="flex items-start gap-2">
                 <AlertTriangleIcon className="mt-0.5 size-4 text-destructive" />
@@ -457,7 +466,7 @@ export function SessionFilesPanel({
             </p>
           ) : null}
 
-          {!(isLoading || error) && entriesAreCurrent && entries.length === 0 ? (
+          {!(effectiveLoading || error) && entriesAreCurrent && entries.length === 0 ? (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed text-sm text-muted-foreground">
               <FolderIcon className="size-5" />
               <span>{t("files.emptyDir")}</span>

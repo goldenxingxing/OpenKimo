@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, NamedTuple, cast
 
 import aiohttp
@@ -241,6 +242,8 @@ def _parse_context_length(value: Any) -> int:
     if isinstance(value, int):
         return max(value, 0)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
         return max(int(value), 0)
     if isinstance(value, str):
         try:
@@ -263,7 +266,7 @@ async def _list_models(
         raise_for_status=True,
     ) as response:
         try:
-            resp_json = await response.json()
+            resp_json = await response.json(content_type=None)
         except ValueError as exc:  # includes json.JSONDecodeError
             raise ValueError(f"Invalid JSON in models response for {base_url}: {exc}") from exc
 

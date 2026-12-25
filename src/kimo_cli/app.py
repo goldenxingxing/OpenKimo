@@ -21,6 +21,7 @@ from kimo_cli.background.models import is_terminal_status
 from kimo_cli.cli import InputFormat, OutputFormat
 from kimo_cli.config import Config, LLMModel, LLMProvider, load_config
 from kimo_cli.constant import VERSION
+from kimo_cli.exception import ConfigError
 from kimo_cli.llm import augment_provider_with_env_vars, create_llm, model_display_name
 from kimo_cli.session import Session
 from kimo_cli.session_lease import SessionLease
@@ -267,63 +268,81 @@ class KimoCLI:
 
         bg_refresh_task = asyncio.create_task(_refresh_managed_models_silent(config))
 
-        model: LLMModel | None = None
-        provider: LLMProvider | None = None
+        runtime: Runtime | None = None
+        try:
+            model: LLMModel | None = None
+            provider: LLMProvider | None = None
 
-        # try to use config file
-        if not model_name and config.default_model:
-            # no --model specified && default model is set in config
-            model = config.models[config.default_model]
-            provider = config.providers[model.provider]
-        if model_name and model_name in config.models:
-            # --model specified && model is set in config
-            model = config.models[model_name]
-            provider = config.providers[model.provider]
+            if model_name and model_name not in config.models:
+                available = ", ".join(sorted(config.models)) or "(none configured)"
+                raise ConfigError(
+                    f"Model '{model_name}' not found in configuration. "
+                    f"Available models: {available}"
+                )
 
-        if not model:
-            model = LLMModel(provider="", model="", max_context_size=1_000_000)
-            provider = LLMProvider(type="openai_legacy", base_url="", api_key=SecretStr(""))
+            # try to use config file
+            if not model_name and config.default_model:
+                # no --model specified && default model is set in config
+                model = config.models[config.default_model]
+                provider = config.providers[model.provider]
+            if model_name and model_name in config.models:
+                # --model specified && model is set in config
+                model = config.models[model_name]
+                provider = config.providers[model.provider]
 
-        # try overwrite with environment variables
-        assert provider is not None
-        assert model is not None
-        env_overrides = augment_provider_with_env_vars(provider, model)
+            if not model:
+                model = LLMModel(provider="", model="", max_context_size=1_000_000)
+                provider = LLMProvider(type="openai_legacy", base_url="", api_key=SecretStr(""))
 
-        # determine thinking mode
-        thinking = config.default_thinking if thinking is None else thinking
+            # try overwrite with environment variables
+            assert provider is not None
+            assert model is not None
+            env_overrides = augment_provider_with_env_vars(provider, model)
 
-        # determine yolo mode
-        yolo = yolo if yolo else config.default_yolo
+            # determine thinking mode
+            thinking = config.default_thinking if thinking is None else thinking
 
-        # determine plan mode (only for new sessions, not restored)
-        if not resumed:
-            plan_mode = plan_mode if plan_mode else config.default_plan_mode
+            # determine yolo mode
+            yolo = yolo if yolo else config.default_yolo
 
-        llm = create_llm(
-            provider,
-            model,
-            thinking=thinking,
-            session_id=session.id,
-            oauth=oauth,
-        )
-        if llm is not None:
-            logger.info("Using LLM provider: {provider}", provider=provider)
-            logger.info("Using LLM model: {model}", model=model)
-            logger.info("Thinking mode: {thinking}", thinking=thinking)
+            # determine plan mode (only for new sessions, not restored)
+            if not resumed:
+                plan_mode = plan_mode if plan_mode else config.default_plan_mode
 
-        if startup_progress is not None:
-            startup_progress("Scanning workspace...")
+            llm = create_llm(
+                provider,
+                model,
+                thinking=thinking,
+                session_id=session.id,
+                oauth=oauth,
+            )
+            if llm is not None:
+                logger.info("Using LLM provider: {provider}", provider=provider)
+                logger.info("Using LLM model: {model}", model=model)
+                logger.info("Thinking mode: {thinking}", thinking=thinking)
 
-        runtime = await Runtime.create(
-            config,
-            oauth,
-            llm,
-            session,
-            yolo,
-            afk=afk,
-            runtime_afk=runtime_afk,
-            skills_dirs=skills_dirs,
-        )
+            if startup_progress is not None:
+                startup_progress("Scanning workspace...")
+
+            runtime = await Runtime.create(
+                config,
+                oauth,
+                llm,
+                session,
+                yolo,
+                afk=afk,
+                runtime_afk=runtime_afk,
+                skills_dirs=skills_dirs,
+            )
+        except BaseException:
+            if runtime is not None:
+                await _abort_startup(runtime, bg_refresh_task)
+            if not bg_refresh_task.done():
+                bg_refresh_task.cancel()
+            with contextlib.suppress(BaseException):
+                await bg_refresh_task
+            raise
+        assert runtime is not None
 
         def _initialize_runtime_state() -> None:
             runtime.ui_mode = ui_mode

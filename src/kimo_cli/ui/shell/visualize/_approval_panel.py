@@ -339,6 +339,10 @@ def show_approval_in_pager(panel: ApprovalRequestPanel) -> None:
                 rendered_any = True
                 idx += 1
             else:
+                text = str(getattr(block, "text", None) or block).rstrip("\n")
+                if text:
+                    console.print(Text(text, style="grey50"))
+                    rendered_any = True
                 idx += 1
 
         # Fallback: if nothing was rendered (e.g. type mismatch after deserialization),

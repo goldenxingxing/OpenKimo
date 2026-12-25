@@ -33,7 +33,6 @@ _SHAPES = {
     "(": ")",
     "{": "}",
 }
-_PIPE_LABEL_RE = re.compile(r"\|([^|]*)\|")
 _EDGE_LABEL_RE = re.compile(r"--\s*([^>-][^>]*)\s*-->")
 _ARROW_RE = re.compile(r"[-.=]+>")
 
@@ -81,21 +80,32 @@ def _try_parse_edge_line(line: str, line_no: int) -> tuple[_NodeSpec, str | None
     except FlowParseError:
         return None
 
-    normalized, label = _normalize_edge_line(line)
-    idx = _skip_ws(normalized, idx)
-    if ">" not in normalized[idx:]:
-        if "---" not in normalized[idx:]:
+    # Locate the connector right after the source node token (which is already
+    # outside any source label, quotes, or brackets). Never search from the end
+    # of the line: a destination label such as `B["count > 0"]` or `B[a > b]`
+    # contains `>` and would otherwise be mistaken for the arrow.
+    pos = _skip_ws(line, idx)
+    label: str | None = None
+    arrow_match = _ARROW_RE.match(line, pos)
+    if arrow_match is not None:
+        dst_start = _skip_ws(line, arrow_match.end())
+        if dst_start < len(line) and line[dst_start] == "|":
+            pipe_end = line.find("|", dst_start + 1)
+            if pipe_end != -1:
+                label = line[dst_start + 1 : pipe_end].strip() or None
+                dst_start = _skip_ws(line, pipe_end + 1)
+    else:
+        edge_match = _EDGE_LABEL_RE.match(line, pos)
+        if edge_match is not None:
+            label = edge_match.group(1).strip() or None
+            dst_start = _skip_ws(line, edge_match.end())
+        elif line.startswith("---", pos):
+            dst_start = _skip_ws(line, pos + 3)
+        else:
             return None
-        normalized = normalized[:idx] + normalized[idx:].replace("---", "-->", 1)
 
-    normalized = _ARROW_RE.sub("-->", normalized)
-    arrow_idx = normalized.rfind(">")
-    if arrow_idx == -1:
-        return None
-
-    dst_start = _skip_ws(normalized, arrow_idx + 1)
     try:
-        dst_spec, _ = _parse_node_token(normalized, dst_start, line_no)
+        dst_spec, _ = _parse_node_token(line, dst_start, line_no)
     except FlowParseError:
         return None
 
@@ -233,21 +243,6 @@ def _try_parse_node_line(line: str, line_no: int) -> _NodeSpec | None:
     except FlowParseError:
         return None
     return node_spec
-
-
-def _normalize_edge_line(line: str) -> tuple[str, str | None]:
-    label = None
-    normalized = line
-    pipe_match = _PIPE_LABEL_RE.search(normalized)
-    if pipe_match:
-        label = pipe_match.group(1).strip() or None
-        normalized = normalized[: pipe_match.start()] + normalized[pipe_match.end() :]
-    if label is None:
-        edge_match = _EDGE_LABEL_RE.search(normalized)
-        if edge_match:
-            label = edge_match.group(1).strip() or None
-            normalized = normalized[: edge_match.start()] + "-->" + normalized[edge_match.end() :]
-    return normalized, label
 
 
 def _infer_decision_nodes(

@@ -35,7 +35,14 @@ async def login(app: Shell, args: str) -> None:
     platform = await select_platform()
     if platform is None:
         return
-    ok = await setup_platform(platform)
+    config_file = soul.runtime.config.source_file
+    if config_file is None:
+        console.print(
+            "[yellow]Login persistence requires a config file; "
+            "restart without --config (use --config-file) instead.[/yellow]"
+        )
+        return
+    ok = await setup_platform(platform, config_file=config_file)
     if not ok:
         return
     from kimo_cli.telemetry import track

@@ -385,7 +385,12 @@ def _migrate_session_context_file(sessions_dir: Path, session_id: str) -> None:
     new_context_file = sessions_dir / session_id / "context.jsonl"
     if old_context_file.exists() and not new_context_file.exists():
         new_context_file.parent.mkdir(parents=True, exist_ok=True)
-        old_context_file.rename(new_context_file)
+        try:
+            old_context_file.rename(new_context_file)
+        except OSError:
+            if new_context_file.exists() or not old_context_file.exists():
+                return
+            raise
         logger.info(
             "Migrated session context file from {old} to {new}",
             old=old_context_file,

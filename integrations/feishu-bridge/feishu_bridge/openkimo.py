@@ -33,9 +33,8 @@ class OpenKimoClient:
 
     def _ws_url(self, session_id: str) -> str:
         base = self.base_url.replace("http://", "ws://").replace("https://", "wss://")
-        sep = "&" if "?" in base else "?"
-        token_q = f"token={self.token}" if self.token else ""
-        return f"{base}/api/sessions/{session_id}/stream{sep}{token_q}"
+        # 鉴权只走 Authorization: Bearer header；query token 服务端不读且会泄漏到日志。
+        return f"{base}/api/sessions/{session_id}/stream"
 
     async def create_session(self) -> str | None:
         try:
@@ -61,52 +60,66 @@ class OpenKimoClient:
         """发一条 prompt，收集文本回复直到 TurnEnd。user_input 为 str 或 part list。
 
         异常路径都会 raise RuntimeError（带原因），由调用方回复用户；绝不静默返回
-        空串——空串在调用方会被当成「未返回文本」，掩盖真实故障。
+        空串——空串在调用方会被当成「未返回文本」，掩盖真实故障。prompt 发送后
+        若在 TurnEnd 前断连（CLOSED/ERROR、连接异常或流结束），即使已收到部分
+        文本也会 raise RuntimeError，绝不把截断内容当正常回答返回。
         """
         parts: list[str] = []
         prompt_id = str(uuid.uuid4())
         sent = False
+        turn_finished = False
         turn_error: str | None = None
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.timeout)
-        ) as sess, sess.ws_connect(
-            self._ws_url(session_id), headers=self._headers(), heartbeat=30
-        ) as ws:
-            async for msg in ws:
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    parsed = self._parse_event(msg.data)
-                    if parsed is None:
-                        # JSONRPC 错误响应（如 prompt 校验失败）：{"error": {...}}
-                        err = self._parse_error(msg.data)
-                        if err is not None:
-                            raise RuntimeError(f"OpenKimo 返回错误: {err}")
-                        continue
-                    etype, payload = parsed
-                    if not sent:
-                        if etype == HISTORY_COMPLETE:
-                            await ws.send_json({
-                                "method": "prompt",
-                                "id": prompt_id,
-                                "params": {"user_input": user_input},
-                            })
-                            sent = True
-                        continue
-                    if etype == "ContentPart":
-                        pt = payload.get("type") if isinstance(payload, dict) else None
-                        if pt == "text":
-                            t = payload.get("text", "")
-                            if isinstance(t, str):
-                                parts.append(t)
-                    elif etype == "TurnEnd":
-                        # TurnEnd.interrupt_reason: user_cancelled | error | max_steps | None
-                        reason = payload.get("interrupt_reason")
-                        if reason == "error":
-                            turn_error = "会话执行出错（interrupt_reason=error）"
-                        break
-                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    break
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout)
+            ) as sess, sess.ws_connect(
+                self._ws_url(session_id), headers=self._headers(), heartbeat=30
+            ) as ws:
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        parsed = self._parse_event(msg.data)
+                        if parsed is None:
+                            # JSONRPC 错误响应（如 prompt 校验失败）：{"error": {...}}
+                            err = self._parse_error(msg.data)
+                            if err is not None:
+                                raise RuntimeError(f"OpenKimo 返回错误: {err}")
+                            continue
+                        etype, payload = parsed
+                        if not sent:
+                            if etype == HISTORY_COMPLETE:
+                                await ws.send_json({
+                                    "method": "prompt",
+                                    "id": prompt_id,
+                                    "params": {"user_input": user_input},
+                                })
+                                sent = True
+                            continue
+                        if etype == "ContentPart":
+                            pt = payload.get("type") if isinstance(payload, dict) else None
+                            if pt == "text":
+                                t = payload.get("text", "")
+                                if isinstance(t, str):
+                                    parts.append(t)
+                        elif etype == "TurnEnd":
+                            # TurnEnd.interrupt_reason: user_cancelled | error | max_steps | None
+                            reason = payload.get("interrupt_reason")
+                            if reason == "error":
+                                turn_error = "会话执行出错（interrupt_reason=error）"
+                            turn_finished = True
+                            break
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        raise RuntimeError(
+                            f"会话流在 TurnEnd 前关闭"
+                            f"（WS {msg.type.name}, close_code={ws.close_code}）"
+                        )
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"OpenKimo WebSocket 连接异常: {e}") from e
         if not sent:
             raise RuntimeError("会话流在 history_complete 前关闭，prompt 未发送")
+        if not turn_finished:
+            raise RuntimeError("会话流在 TurnEnd 前意外结束，回复不完整")
         text = "".join(parts).strip()
         if turn_error is not None:
             suffix = f"\n\n⚠️ {turn_error}" if text else f"⚠️ {turn_error}"

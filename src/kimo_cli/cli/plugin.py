@@ -30,16 +30,31 @@ def _parse_git_url(target: str) -> tuple[str, str | None, str | None]:
         subpath = rest.strip("/") or None
         return clone_url, subpath, None
 
-    # Path 2: GitHub/GitLab short URL (no .git)
+    # SCP-like SSH shorthand (no scheme, e.g. git@github.com:owner/repo)
     from urllib.parse import urlparse
 
-    parsed = urlparse(target)
-    segments = [s for s in parsed.path.split("/") if s]
-    if len(segments) < 2:
-        return target, None, None
+    scp_prefix: str | None = None
+    scp_path = ""
+    if "://" not in target and "@" in target and ":" in target:
+        user_host, scp_path = target.split(":", 1)
+        if "@" in user_host and "/" not in user_host:
+            scp_prefix = user_host
 
-    owner_repo = "/".join(segments[:2])
-    clone_url = f"{parsed.scheme}://{parsed.netloc}/{owner_repo}"
+    if scp_prefix is not None:
+        segments = [s for s in scp_path.split("/") if s]
+        if len(segments) < 2:
+            return target, None, None
+        owner_repo = "/".join(segments[:2])
+        clone_url = f"{scp_prefix}:{owner_repo}"
+    else:
+        # Path 2: GitHub/GitLab short URL (no .git)
+        parsed = urlparse(target)
+        segments = [s for s in parsed.path.split("/") if s]
+        if len(segments) < 2:
+            return target, None, None
+
+        owner_repo = "/".join(segments[:2])
+        clone_url = f"{parsed.scheme}://{parsed.netloc}/{owner_repo}"
     rest_segments = segments[2:]
 
     # GitLab uses /-/tree/{branch}/, strip leading "-"

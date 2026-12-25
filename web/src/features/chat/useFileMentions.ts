@@ -161,7 +161,12 @@ const crawlWorkspace = async ({
     let entries: SessionFileEntry[] = [];
     try {
       entries = await listDirectory(sessionId, path);
-    } catch {
+    } catch (err) {
+      // A root failure is a workspace-level error (network/auth), not an empty
+      // workspace: let loadWorkspaceFiles surface its error/retry UI.
+      if (current === ".") {
+        throw err;
+      }
       // One unreadable directory must not discard the files found so far.
       continue;
     }
@@ -449,6 +454,7 @@ export const useFileMentions = ({
   // and stayed, and Enter then inserted a mention instead of sending. It stays
   // closed until the mention itself changes.
   const dismissedRangeRef = useRef<MentionRange | null>(null);
+  const isSelectingRef = useRef(false);
 
   const applyDetectedRange = useCallback((next: MentionRange | null) => {
     if (next && isSameRange(next, dismissedRangeRef.current)) {
@@ -460,12 +466,18 @@ export const useFileMentions = ({
   }, []);
 
   useEffect(() => {
+    if (isSelectingRef.current) {
+      return;
+    }
     const caret = textareaRef.current?.selectionStart ?? text.length;
     applyDetectedRange(detectMention(text, caret));
   }, [text, textareaRef, applyDetectedRange]);
 
   const handleTextChange = useCallback(
     (value: string, caret: number | null) => {
+      if (isSelectingRef.current) {
+        return;
+      }
       applyDetectedRange(detectMention(value, caret));
     },
     [applyDetectedRange],
@@ -473,6 +485,9 @@ export const useFileMentions = ({
 
   const handleCaretChange = useCallback(
     (caret: number | null) => {
+      if (isSelectingRef.current) {
+        return;
+      }
       applyDetectedRange(detectMention(text, caret));
     },
     [text, applyDetectedRange],
@@ -504,17 +519,23 @@ export const useFileMentions = ({
       const nextValue = `${before}${mentionText}${needsSpace}${after}`;
       const nextCaret = before.length + mentionText.length + needsSpace.length;
 
+      isSelectingRef.current = true;
       setText(nextValue);
       setRange(null);
       setActiveIndex(0);
 
       requestAnimationFrame(() => {
-        const node = textareaRef.current;
-        if (!node) {
-          return;
+        try {
+          const node = textareaRef.current;
+          if (node) {
+            node.focus();
+            node.setSelectionRange(nextCaret, nextCaret);
+          }
+        } finally {
+          setTimeout(() => {
+            isSelectingRef.current = false;
+          }, 0);
         }
-        node.focus();
-        node.setSelectionRange(nextCaret, nextCaret);
       });
     },
     [range, flatOptions, activeIndex, text, setText, textareaRef],

@@ -22,8 +22,8 @@ else:
     class Queue[T](asyncio.Queue[T | _Shutdown]):
         """Asyncio Queue with shutdown support for Python < 3.13."""
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, maxsize: int = 0) -> None:
+            super().__init__(maxsize=maxsize)
             self._shutdown = False
 
         def shutdown(self, immediate: bool = False) -> None:
@@ -53,10 +53,19 @@ else:
             if self._shutdown and getattr(self, "_getters", None):
                 self._enqueue_shutdown(1)
 
+        def _drop_unused_sentinels(self) -> None:
+            # Once no getters are waiting any more, surplus _SHUTDOWN sentinels
+            # (e.g. enqueued after put_nowait already woke their target getter)
+            # must not linger and make qsize()/empty() report phantom items.
+            if self._shutdown and not getattr(self, "_getters", None):
+                while _SHUTDOWN in self._queue:
+                    self._queue.remove(_SHUTDOWN)
+
         async def get(self) -> T:
             if self._shutdown and self.empty():
                 raise QueueShutDown
             item = await super().get()
+            self._drop_unused_sentinels()
             if isinstance(item, _Shutdown):
                 self._requeue_sentinel()
                 raise QueueShutDown
@@ -66,6 +75,7 @@ else:
             if self._shutdown and self.empty():
                 raise QueueShutDown
             item = super().get_nowait()
+            self._drop_unused_sentinels()
             if isinstance(item, _Shutdown):
                 self._requeue_sentinel()
                 raise QueueShutDown

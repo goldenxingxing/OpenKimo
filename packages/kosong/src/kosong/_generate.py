@@ -10,7 +10,7 @@ from kosong.chat_provider import (
     StreamedMessagePart,
     TokenUsage,
 )
-from kosong.message import ContentPart, Message, TextPart, ThinkPart, ToolCall
+from kosong.message import ContentPart, Message, TextPart, ThinkPart, ToolCall, ToolCallPart
 from kosong.tooling import Tool
 from kosong.utils.aio import Callback, callback
 
@@ -52,7 +52,19 @@ async def generate(
         ChatProviderError: If any other recognized chat provider error occurs.
     """
     message = Message(role="assistant", content=[])
-    pending_part: StreamedMessagePart | None = None  # message part that is currently incomplete
+    pending_part: ContentPart | None = None  # non-tool content part currently incomplete
+    # Tool calls are appended to message.tool_calls in arrival order and merged
+    # by tool_call_id so interleaved parallel calls never splice into one slot.
+    tool_calls_by_id: dict[str, ToolCall] = {}
+    last_tool_call: ToolCall | None = None
+    pending_tool_calls: list[ToolCall] = []  # ToolCalls not yet passed to on_tool_call
+
+    async def _dispatch_pending_tool_calls() -> None:
+        pending = list(pending_tool_calls)
+        pending_tool_calls.clear()
+        for tool_call in pending:
+            if on_tool_call:
+                await callback(on_tool_call, tool_call)
 
     logger.trace("Generating with history: {history}", history=history)
     stream = await chat_provider.generate(system_prompt, tools, history)
@@ -66,14 +78,39 @@ async def generate(
             if on_message_part:
                 await callback(on_message_part, part.model_copy(deep=True))
 
-            if pending_part is None:
-                pending_part = part
-            elif not pending_part.merge_in_place(part):  # try merge into the pending part
-                # unmergeable part must push the pending part to the buffer
-                _message_append(message, pending_part)
-                if isinstance(pending_part, ToolCall) and on_tool_call:
-                    await callback(on_tool_call, pending_part)
-                pending_part = part
+            if isinstance(part, ToolCall):
+                if pending_part is not None:
+                    _message_append(message, pending_part)
+                    pending_part = None
+                if message.tool_calls is None:
+                    message.tool_calls = []
+                message.tool_calls.append(part)
+                tool_calls_by_id[part.id] = part
+                last_tool_call = part
+                pending_tool_calls.append(part)
+            elif isinstance(part, ToolCallPart):
+                if pending_part is not None:
+                    _message_append(message, pending_part)
+                    pending_part = None
+                if part.tool_call_id is not None:
+                    target = tool_calls_by_id.get(part.tool_call_id)
+                else:
+                    # Providers that don't tag deltas attach them to the most
+                    # recent tool call (sequential tool-call streaming).
+                    target = last_tool_call
+                if target is not None:
+                    target.merge_in_place(part)
+                # An orphan ToolCallPart (no matching/earlier ToolCall) is dropped,
+                # as _message_append always did for unmerged ToolCallParts.
+            else:
+                # Non-tool content after tool calls marks them complete.
+                await _dispatch_pending_tool_calls()
+                if pending_part is None:
+                    pending_part = part
+                elif not pending_part.merge_in_place(part):  # try merge into the pending part
+                    # unmergeable part must push the pending part to the buffer
+                    _message_append(message, pending_part)
+                    pending_part = part
     finally:
         # Close it here rather than leaving it to the GC: on a cancellation
         # mid-stream the provider's HTTP response is still open, and nobody
@@ -88,15 +125,14 @@ async def generate(
     undispatched_tool_calls: list[ToolCall] = []
     if pending_part is not None:
         _message_append(message, pending_part)
-        if isinstance(pending_part, ToolCall):
-            if finish_reason == "length":
-                # The output token limit cut this call off: its arguments are
-                # incomplete, so it must not run. Earlier calls in the message
-                # were complete when the next part arrived and have already
-                # been dispatched.
-                undispatched_tool_calls.append(pending_part)
-            elif on_tool_call:
-                await callback(on_tool_call, pending_part)
+    if pending_tool_calls:
+        if finish_reason == "length":
+            # The output token limit cut off generation: the trailing tool call
+            # has incomplete arguments and must not run, while earlier calls
+            # were complete. Leave only the trailing one undispatched, matching
+            # the sequential cutoff contract.
+            undispatched_tool_calls.append(pending_tool_calls.pop())
+        await _dispatch_pending_tool_calls()
 
     if not message.content and not message.tool_calls:
         raise APIEmptyResponseError("The API returned an empty response.")

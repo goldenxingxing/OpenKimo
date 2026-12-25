@@ -5,6 +5,7 @@ type Theme = "light" | "dark";
 const THEME_KEY = "vis-theme";
 
 function getSystemTheme(): Theme {
+  if (typeof window === "undefined") return "light";
   return window.matchMedia("(prefers-color-scheme: dark)").matches
     ? "dark"
     : "light";
@@ -12,13 +13,24 @@ function getSystemTheme(): Theme {
 
 export function useTheme() {
   const [theme, setThemeState] = useState<Theme>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === "light" || saved === "dark" ? saved : getSystemTheme();
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      // Storage can be blocked (e.g. sandboxed iframes); fall back to system theme.
+    }
+    return getSystemTheme();
   });
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem(THEME_KEY, theme);
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+    }
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Storage write can fail when persistence is disabled; ignore.
+    }
   }, [theme]);
 
   const toggleTheme = useCallback(() => {

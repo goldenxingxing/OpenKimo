@@ -364,7 +364,9 @@ async def run_propose(
 
     async def _coro() -> dict[str, Any]:
         result = await editor.propose(config, task_pattern=body.task_pattern)
-        library.log_action("propose", actor, {"proposal_id": result.entry.id})
+        await asyncio.to_thread(
+            library.log_action, "propose", actor, {"proposal_id": result.entry.id}
+        )
         return {"proposal_id": result.entry.id, "rationale": result.rationale}
 
     return await _start_job("propose", None, _coro())
@@ -390,8 +392,9 @@ async def run_verify(
 
     async def _coro() -> dict[str, Any]:
         evidence_path = await verify.verify(config, proposal_id, limit=limit)
-        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-        library.log_action(
+        evidence = json.loads(await asyncio.to_thread(evidence_path.read_text, encoding="utf-8"))
+        await asyncio.to_thread(
+            library.log_action,
             "verify",
             actor,
             {"proposal_id": proposal_id, "verdict": evidence["overall_verdict_suggestion"]},

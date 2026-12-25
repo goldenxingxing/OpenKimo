@@ -52,7 +52,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentProps, HTMLAttributes, ReactElement, ReactNode } from "react";
-import { createContext, memo, useContext, useEffect, useState } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
 import { Streamdown } from "streamdown";
 import {
   escapeHtmlOutsideCodeBlocks,
@@ -242,12 +242,24 @@ export const MessageCopyButton = ({
 }: MessageCopyButtonProps) => {
   const { t } = useTranslation("chat");
   const [isCopied, setIsCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(content);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
       setIsCopied(true);
-      setTimeout(() => setIsCopied(false), timeout);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setIsCopied(false);
+      }, timeout);
     } catch {
       // Clipboard API not available or write failed
     }

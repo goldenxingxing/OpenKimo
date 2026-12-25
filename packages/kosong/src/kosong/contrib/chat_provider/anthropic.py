@@ -353,7 +353,7 @@ class Anthropic:
             # Only declare the header when there are betas to send. An empty
             # `anthropic-beta` value is rejected by some backends.
             extra_headers["anthropic-beta"] = ",".join(str(e) for e in betas)
-        extra_headers.update(generation_kwargs.pop("extra_headers", {}))
+        extra_headers.update(generation_kwargs.pop("extra_headers", None) or {})
 
         tools_ = [_convert_tool(tool) for tool in tools]
         if tools:

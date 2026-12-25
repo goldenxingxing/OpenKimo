@@ -13,10 +13,10 @@ from __future__ import annotations
 import os
 import sys
 
-# Environment variables that PyInstaller may modify on Linux
+# Environment variables that PyInstaller's bootloader modifies on Linux
+# (it saves the original as LD_LIBRARY_PATH_ORIG and never touches LD_PRELOAD).
 _PYINSTALLER_LD_VARS = [
     "LD_LIBRARY_PATH",
-    "LD_PRELOAD",
 ]
 
 

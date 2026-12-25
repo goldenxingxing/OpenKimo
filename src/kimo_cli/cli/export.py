@@ -66,7 +66,12 @@ def _find_session_by_id(session_id: str, *, work_dir: KaosPath | None = None) ->
     if not _is_safe_session_id(session_id):
         return None
     if work_dir is not None:
-        session = asyncio.run(_find_session_in_work_dir(work_dir, session_id))
+        try:
+            session = asyncio.run(_find_session_in_work_dir(work_dir, session_id))
+        except ValueError:
+            # Session.find rejects ids outside [A-Za-z0-9_-]{1,128} (e.g. dots
+            # or spaces); fall back to the global directory scan instead.
+            session = None
         if session is not None:
             return session.dir
 
@@ -127,7 +132,7 @@ def _session_time_range(session_dir: Path) -> tuple[float | None, float | None]:
     first_ts: float | None = None
     last_ts: float | None = None
     try:
-        with wire_file.open(encoding="utf-8") as f:
+        with wire_file.open(encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:

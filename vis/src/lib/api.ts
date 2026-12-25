@@ -173,28 +173,27 @@ const CONTENT_PART_MAP: Record<string, string> = {
 /** Resolve ContentPart subtypes so the rest of the frontend can match on
  *  "TextPart" / "ThinkPart" instead of checking payload.type.
  *  Also recurses into SubagentEvent inner events. */
-function normalizeWireEvents(res: WireResponse): WireResponse {
+function normalizeWireEvent(e: WireEvent): WireEvent {
+  if (!e.payload || typeof e.payload !== "object") return e;
+  // ContentPart at any nesting level
+  if (e.type === "ContentPart" && typeof e.payload.type === "string") {
+    const mapped = CONTENT_PART_MAP[e.payload.type];
+    if (mapped) return { ...e, type: mapped };
+  }
+  // SubagentEvent: normalize nested event recursively
+  if (e.type === "SubagentEvent" && e.payload.event && typeof e.payload.event === "object") {
+    const inner = e.payload.event as WireEvent;
+    if (typeof inner.type === "string") {
+      return { ...e, payload: { ...e.payload, event: normalizeWireEvent(inner) } };
+    }
+  }
+  return e;
+}
+
+export function normalizeWireEvents(res: WireResponse): WireResponse {
   return {
     ...res,
-    events: res.events.map((e) => {
-      // Top-level ContentPart
-      if (e.type === "ContentPart" && typeof e.payload.type === "string") {
-        const mapped = CONTENT_PART_MAP[e.payload.type];
-        if (mapped) return { ...e, type: mapped };
-      }
-      // SubagentEvent: normalize nested event
-      if (e.type === "SubagentEvent" && e.payload.event && typeof e.payload.event === "object") {
-        const inner = e.payload.event as Record<string, unknown>;
-        if (inner.type === "ContentPart" && inner.payload && typeof inner.payload === "object") {
-          const innerPayload = inner.payload as Record<string, unknown>;
-          const mapped = CONTENT_PART_MAP[innerPayload.type as string];
-          if (mapped) {
-            return { ...e, payload: { ...e.payload, event: { ...inner, type: mapped } } };
-          }
-        }
-      }
-      return e;
-    }),
+    events: res.events.map(normalizeWireEvent),
   };
 }
 
@@ -303,6 +302,7 @@ export async function importSession(file: File): Promise<{ session_id: string; w
       throw new Error(detail.detail || `Import failed: ${res.status}`);
     }
     apiCache.invalidate("sessions");
+    apiCache.invalidate("aggregate-stats");
     return res.json();
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") {

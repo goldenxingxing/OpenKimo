@@ -43,6 +43,18 @@ export const useNavigateToWire = () => useContext(NavigateToWireContext);
 export const RawModeContext = createContext(false);
 export const useRawMode = () => useContext(RawModeContext);
 
+/** Map an index in allMessages (ContextSpaceMap) to the Virtuoso visibleMessages index. */
+export function resolveVisibleScrollIndex(
+  allMessages: ContextMessage[],
+  visibleMessages: ContextMessage[],
+  allIndex: number,
+): number | null {
+  const target = allMessages[allIndex];
+  if (!target) return null;
+  const visibleIdx = visibleMessages.indexOf(target);
+  return visibleIdx >= 0 ? visibleIdx : null;
+}
+
 /** Inline metadata row for _usage / _checkpoint / other internal records */
 function MetadataRow({ message }: { message: ContextMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -121,6 +133,25 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
   const [searchQuery, setSearchQuery] = useState("");
   const [searchNavIndex, setSearchNavIndex] = useState(0);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastConsumedTargetRef = useRef<string | null>(null);
+  const onScrollTargetConsumedRef = useRef(onScrollTargetConsumed);
+
+  useEffect(() => {
+    onScrollTargetConsumedRef.current = onScrollTargetConsumed;
+  }, [onScrollTargetConsumed]);
+
+  // Unmount-only cleanup: the 3s highlight reset must survive the target prop being reset to null.
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+      if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+      scrollTimerRef.current = null;
+      highlightTimerRef.current = null;
+      lastConsumedTargetRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -225,11 +256,26 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
 
   // Handle incoming scroll-to-tool-call-id
   useEffect(() => {
-    if (!scrollToToolCallId || visibleMessages.length === 0) return;
+    if (!scrollToToolCallId) {
+      lastConsumedTargetRef.current = null;
+      return;
+    }
+    if (lastConsumedTargetRef.current === scrollToToolCallId || visibleMessages.length === 0) return;
+
+    lastConsumedTargetRef.current = scrollToToolCallId;
     setHighlightedToolCallId(scrollToToolCallId);
+
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedToolCallId(null);
+    }, 3000);
+
     const targetIdx = toolCallIdToIndex.get(scrollToToolCallId);
-    if (targetIdx != null && virtuosoRef.current) {
-      setTimeout(() => {
+    if (targetIdx != null) {
+      if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = setTimeout(() => {
+        scrollTimerRef.current = null;
         virtuosoRef.current?.scrollToIndex({
           index: targetIdx,
           align: "center",
@@ -237,10 +283,9 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
         });
       }, 100);
     }
-    onScrollTargetConsumed?.();
-    const timer = setTimeout(() => setHighlightedToolCallId(null), 3000);
-    return () => clearTimeout(timer);
-  }, [scrollToToolCallId, visibleMessages, toolCallIdToIndex, onScrollTargetConsumed]);
+
+    onScrollTargetConsumedRef.current?.();
+  }, [scrollToToolCallId, visibleMessages, toolCallIdToIndex]);
 
   if (loading) {
     return (
@@ -363,7 +408,10 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
 
           {showSpaceMap && (
             <ContextSpaceMap messages={allMessages} onScrollToIndex={(idx) => {
-              virtuosoRef.current?.scrollToIndex({ index: idx, align: "center", behavior: "smooth" });
+              const visibleIdx = resolveVisibleScrollIndex(allMessages, visibleMessages, idx);
+              if (visibleIdx != null) {
+                virtuosoRef.current?.scrollToIndex({ index: visibleIdx, align: "center", behavior: "smooth" });
+              }
             }} />
           )}
 

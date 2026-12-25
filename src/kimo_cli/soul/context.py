@@ -15,7 +15,7 @@ import aiofiles.os
 from kosong.message import Message
 from pydantic import ValidationError
 
-from kimo_cli.session_lease import LeaseLostError, SessionLease
+from kimo_cli.session_lease import LeaseLostError, SessionLease, _claim_lock
 from kimo_cli.soul.compaction import estimate_text_tokens
 from kimo_cli.soul.message import system
 from kimo_cli.utils.logging import logger
@@ -275,10 +275,7 @@ class Context:
             )
         except BaseException:
             with contextlib.suppress(OSError, LeaseLostError):
-                await asyncio.to_thread(
-                    self._run_write,
-                    lambda: os.replace(rotated_file_path, self._file_backend),
-                )
+                await asyncio.to_thread(self._restore_rotated_sync, rotated_file_path)
             with contextlib.suppress(OSError):
                 await aiofiles.os.remove(tmp_path)
             # Roll back in-memory state to pre-revert values so the Context
@@ -291,6 +288,33 @@ class Context:
             raise
 
         self._pending_token_estimate = estimate_text_tokens(messages_after_last_usage)
+
+    def _restore_rotated_sync(self, rotated_file_path: Path) -> None:
+        """Undo a failed revert's rotation without clobbering a new lease owner.
+
+        Runs under ``_claim_lock`` (the critical section shared by
+        ``run_verified`` and ``claim_session_lease``) so a new owner's verified
+        Context writes cannot race the existence check and ``os.replace``.
+        Call ``verify()`` directly — never ``run_verified()`` — inside this
+        block: ``_claim_lock`` opens a new file description per entry, so
+        nesting it would deadlock on the flock.
+        """
+        if self._lease is None:
+            os.replace(rotated_file_path, self._file_backend)
+            return
+        with _claim_lock(self._file_backend.parent):
+            try:
+                self._lease.verify()
+            except LeaseLostError:
+                # The lease moved on after we renamed canonical away. If
+                # canonical is still missing, no new-epoch verified write has
+                # created it yet: put the complete pre-revert file back so the
+                # new owner's restore() is not left with an empty history.
+                # If canonical exists, it may belong to the new owner: keep it.
+                if not self._file_backend.exists():
+                    os.replace(rotated_file_path, self._file_backend)
+            else:
+                os.replace(rotated_file_path, self._file_backend)
 
     async def _rebuild_until_checkpoint(
         self,
@@ -329,6 +353,8 @@ class Context:
                 )
                 if keep_line:
                     await new_file.write(line)
+            await new_file.flush()
+            await asyncio.to_thread(os.fsync, new_file.fileno())
 
     async def clear(self):
         """

@@ -49,7 +49,7 @@ export function useAuth(): UseAuthReturn {
   // On mount, verify session with backend (use cache optimistically while verifying)
   useEffect(() => {
     let cancelled = false;
-    const checkId = Date.now();
+    const checkId = Math.max(Date.now(), lastCheckRef.current + 1);
     lastCheckRef.current = checkId;
     const timeoutId = window.setTimeout(() => {
       if (!cancelled) {
@@ -89,6 +89,9 @@ export function useAuth(): UseAuthReturn {
 
     const clear = () => {
       if (cancelled) return;
+      // Invalidate any /me still in flight so a late valid session cannot
+      // resurrect the user we just cleared.
+      lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
       setCurrentUser(null);
       saveUser(null);
     };
@@ -97,10 +100,11 @@ export function useAuth(): UseAuthReturn {
       if (document.visibilityState !== "visible") return;
       const now = Date.now();
       if (now - lastCheckRef.current < REVALIDATE_INTERVAL_MS) return;
-      lastCheckRef.current = now;
+      const checkId = Math.max(now, lastCheckRef.current + 1);
+      lastCheckRef.current = checkId;
       getMe()
         .then((user) => {
-          if (cancelled) return;
+          if (cancelled || lastCheckRef.current !== checkId) return;
           if (user) {
             setCurrentUser(user);
             saveUser(user);
@@ -129,7 +133,7 @@ export function useAuth(): UseAuthReturn {
   const login = useCallback(async (username: string, password: string): Promise<void> => {
     // Invalidate a /me issued before this login; its stale null answer must
     // not log the freshly authenticated user straight back out.
-    lastCheckRef.current = Date.now();
+    lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
     const user = await apiLogin(username, password);
     setCurrentUser(user);
     saveUser(user);
@@ -139,6 +143,7 @@ export function useAuth(): UseAuthReturn {
     try {
       await apiLogout();
     } finally {
+      lastCheckRef.current = Math.max(Date.now(), lastCheckRef.current + 1);
       setCurrentUser(null);
       saveUser(null);
     }

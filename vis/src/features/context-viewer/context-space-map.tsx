@@ -80,7 +80,7 @@ function classifyMessage(msg: ContextMessage): { category: string; tokens: numbe
     }
     if (msg.tool_calls) {
       for (const tc of msg.tool_calls) {
-        textTokens += JSON.stringify(tc.function.arguments).length / 4;
+        textTokens += JSON.stringify(tc?.function?.arguments ?? "").length / 4;
       }
     }
     if (textTokens > 0) results.push({ category: "assistant", tokens: textTokens });
@@ -115,7 +115,9 @@ function getPreview(msg: ContextMessage, category?: string): string {
     if (p.thinking) return p.thinking.slice(0, 80);
   }
   if (msg.tool_calls && msg.tool_calls.length > 0) {
-    return `tool_call: ${msg.tool_calls[0].function.name}(${msg.tool_calls[0].function.arguments.slice(0, 50)})`;
+    const fn = msg.tool_calls[0]?.function;
+    const args = fn?.arguments ?? "";
+    return `tool_call: ${fn?.name ?? ""}(${args.slice(0, 50)})`;
   }
   if (msg.role === "tool") {
     return JSON.stringify(msg.content ?? "").slice(0, 80);

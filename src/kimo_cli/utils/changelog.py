@@ -19,13 +19,15 @@ def parse_changelog(md_text: str) -> dict[str, ReleaseEntry]:
     - For each version section, description is the first contiguous block of
       non-empty lines that do not start with '-' or '#'.
     - Entries are all markdown list items starting with '- ' under that version
-      (across any subheadings like '### Added').
+      (across any subheadings like '### Added'); indented continuation lines
+      outside fenced code blocks are joined onto the preceding bullet.
     """
     lines = md_text.splitlines()
     result: dict[str, ReleaseEntry] = {}
 
     current_ver: str | None = None
     collecting_desc = False
+    in_code_fence = False
     desc_lines: list[str] = []
     bullet_lines: list[str] = []
     seen_content_after_header = False
@@ -60,11 +62,19 @@ def parse_changelog(md_text: str) -> dict[str, ReleaseEntry]:
             desc_lines = []
             bullet_lines = []
             collecting_desc = True
+            in_code_fence = False
             seen_content_after_header = False
             continue
 
         if current_ver is None:
             # Skip until first version section
+            continue
+
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
             continue
 
         if not line.strip():
@@ -84,9 +94,12 @@ def parse_changelog(md_text: str) -> dict[str, ReleaseEntry]:
             bullet_lines.append(line.strip())
             continue
 
-        if collecting_desc:
+        if bullet_lines and line != line.lstrip():
+            # Join indented continuation lines onto the preceding bullet
+            bullet_lines[-1] += " " + stripped
+        elif collecting_desc:
             # Accumulate description until a blank line or bullets/subheadings
-            desc_lines.append(line.strip())
+            desc_lines.append(stripped)
         # else: ignore any other free-form text after description block
 
     # Final flush

@@ -43,6 +43,9 @@ export function usePluginEventEmitter() {
   const clusterWindowAgentsRef = useRef<Map<string, { agentId: string; agentType: string | null }>>(new Map());
   const clusterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clusterCounterRef = useRef(0);
+  // Per-session turn numbering: turnIndex starts at 0 per session and advances
+  // on each TurnBegin so turn:begin / turn:end carry a matching index.
+  const turnCounterRef = useRef<Map<string, { nextIndex: number; currentIndex: number }>>(new Map());
   // Prevents emitting duplicate cluster events within the same turn
   const clusterEmittedRef = useRef(false);
 
@@ -111,8 +114,7 @@ export function usePluginEventEmitter() {
       // End thinking state on any non-think event (e.g. ToolCall, text ContentPart, etc.)
       const isThinkChunk =
         wireEvent.type === "ContentPart" &&
-        (wireEvent as ContentPartEvent).payload.type === "think" &&
-        !!(wireEvent as ContentPartEvent).payload.think;
+        (wireEvent as ContentPartEvent).payload.type === "think";
 
       if (!isThinkChunk && thinkingRef.current) {
         const state = thinkingRef.current;
@@ -148,13 +150,11 @@ export function usePluginEventEmitter() {
             const canonicalId = toolCallToAgentRef.current.get(toolCallId) ?? toolCallId;
             clusterWindowAgentsRef.current.set(canonicalId, { agentId: canonicalId, agentType });
 
-            emit({
-              type: "subagent:start",
-              sessionId,
-              agentId: toolCallId,
-              agentType,
-              parentToolCallId: toolCallId,
-            });
+            // Do not emit `subagent:start` here: only the SubagentEvent
+            // TurnBegin knows the canonical agent_id used by `subagent:stop`.
+            // Emitting now under toolCallId would create an orphan start (and
+            // a second start on TurnBegin). See ToolResult for the fallback
+            // when no TurnBegin ever arrives.
 
             // Fires as soon as the second agent is seen; see scheduleClusterCheck.
             scheduleClusterCheck(sessionId);
@@ -165,16 +165,29 @@ export function usePluginEventEmitter() {
         case "ToolResult": {
           // Clean up pending agent tool calls on result
           const tr = wireEvent as { type: "ToolResult"; payload: { tool_call_id: string } };
-          if (pendingAgentToolCallsRef.current.has(tr.payload.tool_call_id)) {
-            pendingAgentToolCallsRef.current.delete(tr.payload.tool_call_id);
+          const toolCallId = tr.payload.tool_call_id;
+          const pendingToolCall = pendingAgentToolCallsRef.current.get(toolCallId);
+          if (pendingToolCall) {
+            pendingAgentToolCallsRef.current.delete(toolCallId);
+            const canonicalAgentId = toolCallToAgentRef.current.get(toolCallId);
+            if (!canonicalAgentId) {
+              // Fallback for paths that never deliver a SubagentEvent
+              // TurnBegin: pair a single start with the stop under toolCallId
+              // so consumers do not lose the start (nor track an orphan).
+              emit({
+                type: "subagent:start",
+                sessionId,
+                agentId: toolCallId,
+                agentType: pendingToolCall.agentType,
+                parentToolCallId: toolCallId,
+              });
+            }
             emit({
               type: "subagent:stop",
               sessionId,
-              agentId:
-                toolCallToAgentRef.current.get(tr.payload.tool_call_id) ??
-                tr.payload.tool_call_id,
+              agentId: canonicalAgentId ?? toolCallId,
             });
-            toolCallToAgentRef.current.delete(tr.payload.tool_call_id);
+            toolCallToAgentRef.current.delete(toolCallId);
           }
           break;
         }
@@ -221,6 +234,7 @@ export function usePluginEventEmitter() {
 
           if (innerType === "TurnBegin") {
             const agentType = sub.payload.subagent_type ?? null;
+            const alreadyActive = activeSubagentsRef.current.has(agentId);
             if (parentToolCallId) toolCallToAgentRef.current.set(parentToolCallId, agentId);
             activeSubagentsRef.current.set(agentId, { agentType, parentToolCallId });
             // The ToolCall path already registered this agent under its tool
@@ -228,13 +242,16 @@ export function usePluginEventEmitter() {
             // otherwise a single agent counts twice and triggers a cluster.
             clusterWindowAgentsRef.current.delete(parentToolCallId);
             clusterWindowAgentsRef.current.set(agentId, { agentId, agentType });
-            emit({
-              type: "subagent:start",
-              sessionId,
-              agentId,
-              agentType,
-              parentToolCallId,
-            });
+            // Emit start once per active subagent, under its canonical agentId.
+            if (!alreadyActive) {
+              emit({
+                type: "subagent:start",
+                sessionId,
+                agentId,
+                agentType,
+                parentToolCallId,
+              });
+            }
 
             // Fires as soon as the second agent is seen; see scheduleClusterCheck.
             scheduleClusterCheck(sessionId);
@@ -262,7 +279,15 @@ export function usePluginEventEmitter() {
             clearTimeout(clusterTimerRef.current);
             clusterTimerRef.current = null;
           }
-          emit({ type: "turn:begin", sessionId, turnIndex: 0 });
+          let turn = turnCounterRef.current.get(sessionId);
+          if (!turn) {
+            turn = { nextIndex: 0, currentIndex: 0 };
+            turnCounterRef.current.set(sessionId, turn);
+          }
+          const turnIndex = turn.nextIndex;
+          turn.nextIndex += 1;
+          turn.currentIndex = turnIndex;
+          emit({ type: "turn:begin", sessionId, turnIndex });
           break;
         }
 
@@ -277,7 +302,13 @@ export function usePluginEventEmitter() {
             clearTimeout(clusterTimerRef.current);
             clusterTimerRef.current = null;
           }
-          emit({ type: "turn:end", sessionId });
+          const turnIndex = turnCounterRef.current.get(sessionId)?.currentIndex ?? 0;
+          const endEvent: Extract<PluginEvent, { type: "turn:end" }> & { turnIndex: number } = {
+            type: "turn:end",
+            sessionId,
+            turnIndex,
+          };
+          emit(endEvent);
           break;
         }
 

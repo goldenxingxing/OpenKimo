@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -363,13 +363,27 @@ export function ImBridgePage({
     [deleteChannel, t],
   );
 
+  const whitelistRequestRef = useRef(0);
+
+  const closeWhitelistDialog = useCallback(() => {
+    whitelistRequestRef.current += 1;
+    setWhitelistDialog(null);
+  }, []);
+
   const openWhitelistDialog = useCallback(
     async (channel: ImChannel) => {
+      const requestId = ++whitelistRequestRef.current;
       setWhitelistDialog({ channel, text: "", saving: false });
       try {
         const openIds = await getWhitelist(channel.id);
-        setWhitelistDialog({ channel, text: openIds.join("\n"), saving: false });
+        if (requestId !== whitelistRequestRef.current) return;
+        setWhitelistDialog((prev) =>
+          prev && prev.channel.id === channel.id
+            ? { ...prev, text: openIds.join("\n") }
+            : prev,
+        );
       } catch (err) {
+        if (requestId !== whitelistRequestRef.current) return;
         const message = err instanceof Error ? err.message : t("whitelist.loadFailed");
         toast.error(t("whitelist.loadFailed"), { description: message });
         setWhitelistDialog(null);
@@ -390,30 +404,40 @@ export function ImBridgePage({
     try {
       await setWhitelist(whitelistDialog.channel.id, openIds);
       toast.success(t("whitelist.saved"));
-      setWhitelistDialog(null);
+      closeWhitelistDialog();
     } catch (err) {
       const message = err instanceof Error ? err.message : t("whitelist.saveFailed");
       toast.error(t("whitelist.saveFailed"), { description: message });
       setWhitelistDialog((prev) => (prev ? { ...prev, saving: false } : prev));
     }
-  }, [whitelistDialog, setWhitelist, t]);
+  }, [whitelistDialog, setWhitelist, closeWhitelistDialog, t]);
+
+  const bindingsRequestRef = useRef(0);
 
   const toggleBindings = useCallback(
     async (channel: ImChannel) => {
       if (bindingsFor === channel.id) {
+        bindingsRequestRef.current += 1;
         setBindingsFor(null);
+        setBindingsLoading(false);
         return;
       }
+      const requestId = ++bindingsRequestRef.current;
       setBindingsFor(channel.id);
       setBindingsLoading(true);
       try {
-        setBindings(await getBindings(channel.id));
+        const rows = await getBindings(channel.id);
+        if (requestId !== bindingsRequestRef.current) return;
+        setBindings(rows);
       } catch (err) {
+        if (requestId !== bindingsRequestRef.current) return;
         const message = err instanceof Error ? err.message : t("bindings.loadFailed");
         toast.error(t("bindings.loadFailed"), { description: message });
         setBindingsFor(null);
       } finally {
-        setBindingsLoading(false);
+        if (requestId === bindingsRequestRef.current) {
+          setBindingsLoading(false);
+        }
       }
     },
     [bindingsFor, getBindings, t],
@@ -585,7 +609,7 @@ export function ImBridgePage({
           <div className="flex flex-col items-center gap-3 py-16 text-muted-foreground">
             <p className="text-sm">{t("page.loadFailed")}</p>
             <Button variant="outline" size="sm" onClick={() => refresh()}>
-              {t("page.back")}
+              {t("common:actions.retry")}
             </Button>
           </div>
         ) : channels.length === 0 ? (
@@ -773,7 +797,7 @@ export function ImBridgePage({
       {/* Whitelist dialog */}
       <Dialog
         open={whitelistDialog !== null}
-        onOpenChange={(open) => !open && setWhitelistDialog(null)}
+        onOpenChange={(open) => !open && closeWhitelistDialog()}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
@@ -798,7 +822,7 @@ export function ImBridgePage({
           <DialogFooter className="gap-2">
             <Button
               variant="outline"
-              onClick={() => setWhitelistDialog(null)}
+              onClick={closeWhitelistDialog}
               disabled={whitelistDialog?.saving}
             >
               {t("actions.cancel")}

@@ -531,7 +531,9 @@ class WireServer:
 
         self._write_queue.shutdown()
         if self._write_task is not None:
-            with contextlib.suppress(asyncio.CancelledError):
+            # _write_loop re-raises write/drain failures; don't let a failed
+            # write task abort the rest of shutdown cleanup.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._write_task
 
         if self._followup_task is not None:
@@ -703,23 +705,24 @@ class WireServer:
 
         hook_engine = self._soul.hook_engine
 
-        if msg.params.hooks:
-            wire_subs: list[WireHookSubscription] = []
-            for wh in msg.params.hooks:
-                if wh.event not in HOOK_EVENT_TYPES:
-                    logger.warning("Ignoring unknown hook event from client: {}", wh.event)
-                    continue
-                wire_subs.append(
-                    WireHookSubscription(
-                        id=wh.id,
-                        event=wh.event,
-                        matcher=wh.matcher,
-                        timeout=wh.timeout,
-                    )
+        # Clients re-send initialize on every reconnect; replace the full set
+        # (even when empty) so stale subscriptions from a prior connect drop.
+        wire_subs: list[WireHookSubscription] = []
+        for wh in msg.params.hooks or []:
+            if wh.event not in HOOK_EVENT_TYPES:
+                logger.warning("Ignoring unknown hook event from client: {}", wh.event)
+                continue
+            wire_subs.append(
+                WireHookSubscription(
+                    id=wh.id,
+                    event=wh.event,
+                    matcher=wh.matcher,
+                    timeout=wh.timeout,
                 )
-            if wire_subs:
-                hook_engine.add_wire_subscriptions(wire_subs)
-                logger.info("Registered {} wire hook subscriptions from client", len(wire_subs))
+            )
+        hook_engine.replace_wire_subscriptions(wire_subs)
+        if wire_subs:
+            logger.info("Registered {} wire hook subscriptions from client", len(wire_subs))
 
         def _on_triggered(event: str, target: str, count: int) -> None:
             wire_send(HookTriggered(event=event, target=target, hook_count=count))

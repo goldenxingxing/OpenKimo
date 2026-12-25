@@ -181,7 +181,7 @@ def _load_agent_spec(agent_file: Path, _seen: frozenset[Path] | None = None) -> 
     try:
         with open(agent_file, encoding="utf-8") as f:
             data: Any = yaml.safe_load(f)
-    except yaml.YAMLError as e:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
         raise AgentSpecError(f"Invalid YAML in agent spec file: {e}") from e
     if not isinstance(data, dict):
         raise AgentSpecError(f"Agent spec file must be a YAML mapping: {agent_file}")
@@ -276,7 +276,7 @@ def _read_spec_name(path: Path) -> str | None:
     try:
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     if not isinstance(raw, dict):
         return None

@@ -132,11 +132,10 @@ class ToolResultBuilder:
             return 0
 
         chars_written = 0
-        overflow: list[str] = []
 
         for line in lines:
             if self.is_full:
-                overflow.append(line)
+                self._offload(line)
                 continue
 
             original_line = line
@@ -147,22 +146,28 @@ class ToolResultBuilder:
                 else remaining_chars
             )
             line, kept = _truncate_line(line, limit, self._marker)
-            if kept < len(original_line):
+            truncated = kept < len(original_line)
+            if truncated:
                 self._truncation_happened = True
-                # The tail truncate_line dropped also goes to the offload file,
-                # so the on-disk copy is the full output, not a holed one.
-                if self._offloader is not None:
-                    overflow.append(original_line[kept:])
 
-            self._offload_seed.append(original_line[:kept])
+            if self._sink is not None:
+                # Once the sink exists it is the single ordered destination;
+                # feeding _offload_seed again would drop lines from the file.
+                self._offload(original_line)
+            else:
+                self._offload_seed.append(original_line[:kept])
+                if truncated and self._offloader is not None:
+                    # The seed ends with original_line[:kept] and the tail starts
+                    # with original_line[kept:], so the on-disk copy keeps both
+                    # line breaks and original order.
+                    self._offload(original_line[kept:])
+
             self._buffer.append(line)
             chars_written += len(line)
             self._n_chars += len(line)
             if line.endswith("\n"):
                 self._n_lines += 1
 
-        if overflow:
-            self._offload("".join(overflow))
         return chars_written
 
     def _offload(self, text: str) -> None:

@@ -76,6 +76,7 @@ class _TargetPlan:
     new_hash: str | None
     new_bytes: bytes | None
     expected_page_revision: int | None = None
+    unparseable_old: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,7 @@ class _JournalTarget:
     old_artifact: Path | None
     new_artifact: Path | None
     expected_page_revision: int | None
+    unparseable_old: bool = False
     old_bytes: bytes | None = None
     new_bytes: bytes | None = None
 
@@ -129,8 +131,13 @@ class WikiTransaction:
         index_bytes: bytes,
         log_bytes: bytes,
         deletions: Iterable[PageDeletion] = (),
+        allow_unparseable_pages: bool = False,
     ) -> WikiTransaction:
-        """Validate and capture the complete pre-approval change set in memory."""
+        """Validate and capture the complete pre-approval change set in memory.
+
+        ``allow_unparseable_pages`` lets an admin overwrite or remove an existing
+        unparseable page guarded by its captured disk hash instead of page revision.
+        """
         if type(expected_global_revision) is not int or expected_global_revision < 0:
             raise ValueError("expected global revision must be a non-negative integer")
         materialized = tuple(changes)
@@ -165,7 +172,14 @@ class WikiTransaction:
                     f"global revision changed: expected {expected_global_revision}, "
                     f"found {current_revision}"
                 )
-            targets = _capture_targets(layout, materialized, removals, index_bytes, log_bytes)
+            targets = _capture_targets(
+                layout,
+                materialized,
+                removals,
+                index_bytes,
+                log_bytes,
+                allow_unparseable_pages=allow_unparseable_pages,
+            )
 
         return cls(
             layout=layout,
@@ -223,7 +237,7 @@ class WikiTransaction:
                     raise WikiConflictError(f"page already exists: {target.relative_target}")
                 if target.old_hash is not None and current_hash != target.old_hash:
                     raise WikiConflictError(f"page revision changed: {target.relative_target}")
-                if target.expected_page_revision is not None:
+                if target.expected_page_revision is not None and not target.unparseable_old:
                     current = _read_page(target.target, target.relative_target)
                     if current.revision != target.expected_page_revision:
                         raise WikiConflictError(f"page revision changed: {target.relative_target}")
@@ -286,6 +300,7 @@ class WikiTransaction:
                         old_artifact=old_artifact,
                         new_artifact=new_artifact,
                         expected_page_revision=target.expected_page_revision,
+                        unparseable_old=target.unparseable_old,
                     )
                 )
             journal = replace(journal, targets=tuple(journal_targets))
@@ -369,6 +384,8 @@ def _capture_targets(
     deletions: tuple[PageDeletion, ...],
     index_bytes: bytes,
     log_bytes: bytes,
+    *,
+    allow_unparseable_pages: bool = False,
 ) -> tuple[_TargetPlan, ...]:
     targets: list[_TargetPlan] = []
     for change in sorted(changes, key=lambda item: item.page.logical_path):
@@ -380,15 +397,22 @@ def _capture_targets(
             raise ValueError("updated Wiki pages must increment revision exactly once")
         target = layout.root / logical_path
         old_hash = _target_hash(target)
+        unparseable_old = False
         if change.expected_revision is None:
             if old_hash is not None:
-                raise WikiConflictError(f"page already exists: {logical_path}")
+                if allow_unparseable_pages and _fails_page_parse(target, logical_path):
+                    unparseable_old = True
+                else:
+                    raise WikiConflictError(f"page already exists: {logical_path}")
         else:
             if old_hash is None:
                 raise WikiConflictError(f"page is missing: {logical_path}")
-            current = _read_page(target, logical_path)
-            if current.revision != change.expected_revision:
-                raise WikiConflictError(f"page revision changed: {logical_path}")
+            if allow_unparseable_pages and _fails_page_parse(target, logical_path):
+                unparseable_old = True
+            else:
+                current = _read_page(target, logical_path)
+                if current.revision != change.expected_revision:
+                    raise WikiConflictError(f"page revision changed: {logical_path}")
         new_bytes = render_page(change.page).encode("utf-8")
         targets.append(
             _TargetPlan(
@@ -399,6 +423,7 @@ def _capture_targets(
                 new_hash=content_hash(new_bytes),
                 new_bytes=new_bytes,
                 expected_page_revision=change.expected_revision,
+                unparseable_old=unparseable_old,
             )
         )
     for deletion in deletions:
@@ -407,9 +432,11 @@ def _capture_targets(
         old_hash = _target_hash(target)
         if old_hash is None:
             raise WikiConflictError(f"page is missing: {logical_path}")
-        current = _read_page(target, logical_path)
-        if current.revision != deletion.expected_revision:
-            raise WikiConflictError(f"page revision changed: {logical_path}")
+        unparseable_old = allow_unparseable_pages and _fails_page_parse(target, logical_path)
+        if not unparseable_old:
+            current = _read_page(target, logical_path)
+            if current.revision != deletion.expected_revision:
+                raise WikiConflictError(f"page revision changed: {logical_path}")
         targets.append(
             _TargetPlan(
                 kind="page",
@@ -419,6 +446,7 @@ def _capture_targets(
                 new_hash=None,
                 new_bytes=None,
                 expected_page_revision=deletion.expected_revision,
+                unparseable_old=unparseable_old,
             )
         )
     # The journal records pages in path order, whether they are written or removed.
@@ -622,6 +650,9 @@ def _read_journal(layout: WikiLayout, directory: Path) -> _Journal:
     expected_order = sorted(
         target.relative_target for target in targets if target.kind == "page"
     ) + ["index.md", "log.md", ".openkimo/revision"]
+    page_targets = [target.relative_target for target in targets if target.kind == "page"]
+    if len(page_targets) != len(set(page_targets)):
+        raise ValueError("Wiki journal page targets must be unique")
     if [target.relative_target for target in targets] != expected_order:
         raise ValueError("Wiki journal target order is invalid")
     return _Journal(
@@ -648,7 +679,7 @@ def _parse_journal_target(
     if not isinstance(raw, dict):
         raise ValueError("Wiki journal target must be an object")
     value = cast(dict[str, Any], raw)
-    if set(value) != {
+    required_keys = {
         "kind",
         "target",
         "old_hash",
@@ -656,8 +687,12 @@ def _parse_journal_target(
         "old_artifact",
         "new_artifact",
         "expected_page_revision",
-    }:
+    }
+    if set(value) not in (required_keys, required_keys | {"unparseable_old"}):
         raise ValueError("Wiki journal target has an invalid shape")
+    unparseable_old = value.get("unparseable_old", False)
+    if not isinstance(unparseable_old, bool):
+        raise ValueError("Wiki journal unparseable_old flag is invalid")
     kind = value["kind"]
     if kind not in {"page", "index", "log", "revision"}:
         raise ValueError("Wiki journal target kind is invalid")
@@ -675,13 +710,15 @@ def _parse_journal_target(
     if kind != "page" and expected_page_revision is not None:
         raise ValueError("special Wiki targets cannot have page revisions")
     if kind == "page":
+        if unparseable_old and old_hash is None:
+            raise ValueError("unparseable original requires an existing Wiki page")
         if old_hash is None and expected_page_revision is not None:
             raise ValueError("new Wiki page cannot have an expected revision")
-        if old_hash is not None and expected_page_revision is None:
+        if old_hash is not None and expected_page_revision is None and not unparseable_old:
             raise ValueError("updated Wiki page requires an expected revision")
         if new_hash is None and old_hash is None:
             raise ValueError("removed Wiki page must have an original")
-    elif new_hash is None:
+    elif new_hash is None or unparseable_old:
         raise ValueError("special Wiki targets cannot be removed")
     expected_artifact = f"{index:04d}"
     new_artifact: Path | None = None
@@ -719,6 +756,7 @@ def _parse_journal_target(
         old_artifact=old_artifact,
         new_artifact=new_artifact,
         expected_page_revision=cast(int | None, expected_page_revision),
+        unparseable_old=unparseable_old,
         old_bytes=old_bytes,
         new_bytes=new_bytes,
     )
@@ -734,25 +772,26 @@ def _parse_journal_target(
 def _write_journal_record(journal: _Journal, *, boundary: str) -> None:
     targets: list[dict[str, object]] = []
     for target in journal.targets:
-        targets.append(
-            {
-                "kind": target.kind,
-                "target": target.relative_target,
-                "old_hash": target.old_hash,
-                "new_hash": target.new_hash,
-                "old_artifact": (
-                    target.old_artifact.relative_to(journal.directory).as_posix()
-                    if target.old_artifact is not None
-                    else None
-                ),
-                "new_artifact": (
-                    target.new_artifact.relative_to(journal.directory).as_posix()
-                    if target.new_artifact is not None
-                    else None
-                ),
-                "expected_page_revision": target.expected_page_revision,
-            }
-        )
+        entry: dict[str, object] = {
+            "kind": target.kind,
+            "target": target.relative_target,
+            "old_hash": target.old_hash,
+            "new_hash": target.new_hash,
+            "old_artifact": (
+                target.old_artifact.relative_to(journal.directory).as_posix()
+                if target.old_artifact is not None
+                else None
+            ),
+            "new_artifact": (
+                target.new_artifact.relative_to(journal.directory).as_posix()
+                if target.new_artifact is not None
+                else None
+            ),
+            "expected_page_revision": target.expected_page_revision,
+        }
+        if target.unparseable_old:
+            entry["unparseable_old"] = True
+        targets.append(entry)
     record: Mapping[str, object] = {
         "version": _JOURNAL_VERSION,
         "transaction_id": journal.transaction_id,
@@ -844,6 +883,9 @@ def _validate_one_target_version(
     if data is None:
         return
     if target.kind == "page":
+        if target.unparseable_old and not new:
+            # Callers already bound these exact bytes to target.old_hash.
+            return
         page = _parse_page_bytes(data, target.relative_target)
         if new:
             expected = (
@@ -996,6 +1038,14 @@ def _read_global_revision(layout: WikiLayout) -> int:
     return int(raw)
 
 
+def _fails_page_parse(path: Path, logical_path: str) -> bool:
+    try:
+        _read_page(path, logical_path)
+    except ValueError:
+        return True
+    return False
+
+
 def _read_page(path: Path, logical_path: str):
     try:
         return parse_page(_read_regular(path).decode("utf-8"), logical_path)
@@ -1112,7 +1162,7 @@ def _durable_remove(path: Path, *, boundary: str | None = None) -> None:
 
 def _remove_tree_durably(path: Path, *, boundary: str | None = None) -> None:
     parent = path.parent
-    if path.exists():
+    if path.exists() or path.is_symlink():
         if path.is_symlink() or not path.is_dir():
             raise ValueError("Wiki journal cleanup target must be a real directory")
         if boundary is not None:

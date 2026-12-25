@@ -19,6 +19,9 @@ type SlashRange = {
 };
 
 const WHITESPACE_REGEX = /\s/;
+// Word characters exclude whitespace, punctuation, and symbols so extending the
+// range past the caret never swallows trailing user punctuation (e.g. "/help,").
+const SLASH_WORD_CHAR_REGEX = /[^\s\p{P}\p{S}]/u;
 
 type UseSlashCommandsArgs = {
   text: string;
@@ -75,8 +78,9 @@ const detectSlash = (text: string, caret: number | null): SlashRange | null => {
 
   // The replacement must cover the whole word, not just up to the caret:
   // otherwise inserting a command leaves the tail of the word behind.
+  // Stop at punctuation/symbols so trailing content like ", note" is kept.
   let end = safeCaret;
-  while (end < text.length && !WHITESPACE_REGEX.test(text[end])) {
+  while (end < text.length && SLASH_WORD_CHAR_REGEX.test(text[end])) {
     end += 1;
   }
 
@@ -153,6 +157,15 @@ export const useSlashCommands = ({
       setActiveIndex(0);
     }
   }, [rangeStart]);
+
+  // Reset active index when the filter query changes, so typing does not leave
+  // the highlight on an unrelated command at the old index.
+  const query = range?.query;
+  useEffect(() => {
+    if (query !== undefined) {
+      setActiveIndex(0);
+    }
+  }, [query]);
 
   // The range the reader dismissed with Escape. Escape closes on keydown and
   // the matching keyup runs the composer's selection handler, which recomputes

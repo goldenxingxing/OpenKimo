@@ -28,21 +28,34 @@ from kimo_cli.utils.path import is_within_workspace, kaos_path_from_user_input
 _BASE_DESCRIPTION = load_desc(Path(__file__).parent / "write.md")
 
 
-def _is_plain_single_link(path: KaosPath) -> bool:
-    """Whether ``path`` is still a regular, singly-linked local file.
+def _inode_identity(path: KaosPath) -> tuple[int, int] | None:
+    if not isinstance(get_current_kaos(), LocalKaos):
+        return None
+    try:
+        st = path.unsafe_to_local_path().lstat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
 
-    Used to tell a concurrent *edit* (same inode, new bytes) apart from a link
-    swap. A swap must be classified by the no-follow/inode boundary in
-    ``write_verified_text`` so the caller gets the real reason; on remote
-    filesystems the question is moot and the caller keeps the generic message.
+
+def _is_plain_single_link(path: KaosPath, *, expected_inode: tuple[int, int] | None = None) -> bool:
+    """Whether ``path`` is a regular local file (not a symlink) on the expected inode.
+
+    Used to tell a concurrent *edit* (same inode, new bytes — including through a
+    second hard link, so ``st_nlink`` is deliberately not restricted to 1) apart
+    from an inode/link swap. A swap goes to ``write_verified_text`` so the caller
+    gets the specific boundary error; on remote filesystems the question is moot
+    and the caller keeps the generic message.
     """
     if not isinstance(get_current_kaos(), LocalKaos):
         return True
     try:
         st = path.unsafe_to_local_path().lstat()
     except OSError:
-        return True
-    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+        return expected_inode is None
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return expected_inode is None or (st.st_dev, st.st_ino) == expected_inode
 
 
 class Params(BaseModel):
@@ -152,6 +165,7 @@ class WriteFile(CallableTool2[Params]):
                 )
 
             file_existed = await p.exists()
+            old_inode = _inode_identity(p) if file_existed else None
             old_text = None
             if file_existed:
                 old_text = await p.read_text(errors="replace")
@@ -213,7 +227,7 @@ class WriteFile(CallableTool2[Params]):
             # Re-check the snapshot taken before approval: refuse to clobber
             # edits made while the approval dialog was open.
             current_text = await p.read_text(errors="replace") if await p.exists() else None
-            if current_text != old_text and _is_plain_single_link(p):
+            if current_text != old_text and _is_plain_single_link(p, expected_inode=old_inode):
                 return ToolError(
                     message="File changed after approval; please retry the write.",
                     brief="File changed",

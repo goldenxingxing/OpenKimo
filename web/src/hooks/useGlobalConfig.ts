@@ -30,8 +30,10 @@ export function useGlobalConfig(): UseGlobalConfigReturn {
 
   const isInitializedRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
+  const requestSeqRef = useRef(0);
 
   const refresh = useCallback(async (options?: { quiet?: boolean }) => {
+    const seq = ++requestSeqRef.current;
     const quiet = options?.quiet ?? false;
     lastRefreshAtRef.current = Date.now();
     if (!quiet) {
@@ -40,14 +42,16 @@ export function useGlobalConfig(): UseGlobalConfigReturn {
     setError(null);
     try {
       const nextConfig = await apiClient.config.getGlobalConfigApiConfigGet();
+      if (seq !== requestSeqRef.current) return;
       setConfig(nextConfig);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       const message =
         err instanceof Error ? err.message : "Failed to load global config";
       setError(message);
       console.error("[useGlobalConfig] Failed to load global config:", err);
     } finally {
-      if (!quiet) {
+      if (seq === requestSeqRef.current && !quiet) {
         setIsLoading(false);
       }
     }
@@ -70,7 +74,11 @@ export function useGlobalConfig(): UseGlobalConfigReturn {
         const resp = await apiClient.config.updateGlobalConfigApiConfigPatch({
           updateGlobalConfigRequest: body,
         });
+        // Invalidate any refresh issued before this update resolved so its
+        // older snapshot cannot overwrite the updated config.
+        requestSeqRef.current += 1;
         setConfig(resp.config);
+        setIsLoading(false);
         return resp;
       } catch (err) {
         const message =

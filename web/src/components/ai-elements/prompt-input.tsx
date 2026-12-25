@@ -105,6 +105,30 @@ import {
   useState,
 } from "react";
 
+// Blob URLs being converted to data URLs on submit stay alive until conversion
+// settles: removing/clearing an attachment mid-conversion must not revoke the URL
+// out from under an in-flight fetch() and abort the whole submit.
+const convertingBlobUrls = new Set<string>();
+const deferredRevokeUrls = new Set<string>();
+
+const requestRevokeObjectURL = (url: string) => {
+  if (convertingBlobUrls.has(url)) {
+    deferredRevokeUrls.add(url);
+  } else {
+    URL.revokeObjectURL(url);
+  }
+};
+
+const finishBlobUrlConversions = (urls: Iterable<string>) => {
+  for (const url of urls) convertingBlobUrls.delete(url);
+  for (const url of deferredRevokeUrls) {
+    if (!convertingBlobUrls.has(url)) {
+      deferredRevokeUrls.delete(url);
+      URL.revokeObjectURL(url);
+    }
+  }
+};
+
 // ============================================================================
 // Provider Context & Types
 // ============================================================================
@@ -225,13 +249,13 @@ export function PromptInputProvider({
     new Map<number, { draft: string; file: FileUIPart & { id: string } }>(),
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const insertFileTokens = useCallback(
+  const buildFileTokens = useCallback(
     (items: { id: string; mediaType?: string; filename?: string }[]) => {
       const labels = {
         image: tChat("attachmentToken.image"),
         file: tChat("attachmentToken.file"),
       };
-      const text = items
+      return items
         .map((item) => {
           const tokenId = nextPasteId(fileTokenMap.current.keys());
           fileTokenMap.current.set(tokenId, item.id);
@@ -243,6 +267,13 @@ export function PromptInputProvider({
           );
         })
         .join(" ");
+    },
+    [tChat],
+  );
+
+  const insertFileTokens = useCallback(
+    (items: { id: string; mediaType?: string; filename?: string }[]) => {
+      const text = buildFileTokens(items);
       const textarea = textareaRef.current;
       if (textarea && document.activeElement === textarea) {
         insertTextAtCaret(textarea, text);
@@ -255,13 +286,15 @@ export function PromptInputProvider({
       const end = textarea ? Math.min(textarea.selectionEnd, current.length) : current.length;
       setTextInput(current.slice(0, start) + text + current.slice(end));
     },
-    [tChat],
+    [buildFileTokens],
   );
 
   // ----- attachments state (global when wrapped)
   const [attachments, setAttachments] = useState<
     (FileUIPart & { id: string })[]
   >([]);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
 
   // ----- per-scope drafts
   const drafts = useRef<DraftBook<FileUIPart & { id: string }>>(new Map());
@@ -290,11 +323,18 @@ export function PromptInputProvider({
     if (incoming.length === 0) {
       return;
     }
+    const targetKey = activeDraftKeyRef.current;
 
     // Transcode HEIC/HEIF -> JPEG before they ever enter attachments, so
     // both the thumbnail (<img src="blob:...">) and the wire payload stay
     // in a format vision models accept.
-    const processed = await transcodeHeicFiles(incoming);
+    let processed: File[];
+    try {
+      processed = await transcodeHeicFiles(incoming);
+    } catch (err) {
+      console.error("[PromptInput] Failed to transcode files:", err);
+      return;
+    }
     if (processed.length === 0) {
       return;
     }
@@ -306,11 +346,22 @@ export function PromptInputProvider({
       mediaType: file.type,
       filename: file.name,
     }));
+    if (activeDraftKeyRef.current !== targetKey) {
+      // The user switched sessions while transcoding: put the files and their
+      // placeholders into the draft they were picked from, not the new one.
+      const tokenText = buildFileTokens(items);
+      const stored = drafts.current.get(targetKey) ?? { text: "", files: [] };
+      drafts.current.set(targetKey, {
+        text: stored.text ? `${stored.text} ${tokenText}` : tokenText,
+        files: [...stored.files, ...items],
+      });
+      return;
+    }
     // Placeholders first, so the text already names each file by the time
     // the attachment exists and the two never look out of step.
     insertFileTokens(items);
     setAttachments((prev) => prev.concat(items));
-  }, [insertFileTokens]);
+  }, [buildFileTokens, insertFileTokens]);
 
   const remove = useCallback((id: string) => {
     // Removing the card removes its placeholder from the text too.
@@ -322,35 +373,36 @@ export function PromptInputProvider({
       for (const tokenId of tokenIds) fileTokenMap.current.delete(tokenId);
       setTextInput((current) => removeFileTokens(current, tokenIds));
     }
-    setAttachments((prev) => {
-      const found = prev.find((f) => f.id === id);
-      if (found?.url) {
-        URL.revokeObjectURL(found.url);
-      }
-      return prev.filter((f) => f.id !== id);
-    });
+    const current = attachmentsRef.current;
+    const found = current.find((f) => f.id === id);
+    if (found?.url) {
+      requestRevokeObjectURL(found.url);
+    }
+    const next = current.filter((f) => f.id !== id);
+    attachmentsRef.current = next;
+    setAttachments(next);
   }, []);
 
   const clear = useCallback(() => {
     // The message went out: what this draft set aside will not be undone back.
     for (const [tokenId, entry] of detached.current) {
       if (entry.draft !== activeDraftKeyRef.current) continue;
-      if (entry.file.url) URL.revokeObjectURL(entry.file.url);
+      if (entry.file.url) requestRevokeObjectURL(entry.file.url);
       detached.current.delete(tokenId);
       fileTokenMap.current.delete(tokenId);
     }
-    setAttachments((prev) => {
-      const cleared = new Set(prev.map((f) => f.id));
-      for (const [tokenId, attachmentId] of fileTokenMap.current) {
-        if (cleared.has(attachmentId)) fileTokenMap.current.delete(tokenId);
+    const current = attachmentsRef.current;
+    const cleared = new Set(current.map((f) => f.id));
+    for (const [tokenId, attachmentId] of fileTokenMap.current) {
+      if (cleared.has(attachmentId)) fileTokenMap.current.delete(tokenId);
+    }
+    for (const f of current) {
+      if (f.url) {
+        requestRevokeObjectURL(f.url);
       }
-      for (const f of prev) {
-        if (f.url) {
-          URL.revokeObjectURL(f.url);
-        }
-      }
-      return [];
-    });
+    }
+    attachmentsRef.current = [];
+    setAttachments([]);
   }, []);
 
   // Deleting a placeholder from the text takes its attachment off the list,
@@ -758,6 +810,8 @@ export const PromptInput = ({
 
   // ----- Local attachments (only used when no provider)
   const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const files = usingProvider ? controller.attachments.files : items;
 
   const openFileDialogLocal = useCallback(() => {
@@ -924,30 +978,32 @@ export const PromptInput = ({
         return;
       }
 
-      setItems((prev) => {
-        const effectiveMaxFiles = maxFiles ?? MEDIA_CONFIG.maxCount;
-        const capacity = Math.max(0, effectiveMaxFiles - prev.length);
-        const capped = transcoded.slice(0, capacity);
+      // Side effects stay out of the setItems updater (StrictMode runs updaters twice).
+      const prev = itemsRef.current;
+      const effectiveMaxFiles = maxFiles ?? MEDIA_CONFIG.maxCount;
+      const capacity = Math.max(0, effectiveMaxFiles - prev.length);
+      const capped = transcoded.slice(0, capacity);
 
-        if (transcoded.length > capacity) {
-          onError?.({
-            code: "max_files",
-            message: t("upload.tooMany", { count: effectiveMaxFiles }),
-          });
-        }
+      if (transcoded.length > capacity) {
+        onError?.({
+          code: "max_files",
+          message: t("upload.tooMany", { count: effectiveMaxFiles }),
+        });
+      }
 
-        const next: (FileUIPart & { id: string })[] = [];
-        for (const file of capped) {
-          next.push({
-            id: nanoid(),
-            type: "file",
-            url: URL.createObjectURL(file),
-            mediaType: file.type,
-            filename: file.name,
-          });
-        }
-        return prev.concat(next);
-      });
+      const next: (FileUIPart & { id: string })[] = [];
+      for (const file of capped) {
+        next.push({
+          id: nanoid(),
+          type: "file",
+          url: URL.createObjectURL(file),
+          mediaType: file.type,
+          filename: file.name,
+        });
+      }
+      const merged = prev.concat(next);
+      itemsRef.current = merged;
+      setItems(merged);
     },
     [validateAndFilterFiles, maxFiles, onError, t],
   );
@@ -983,26 +1039,28 @@ export const PromptInput = ({
 
   const remove = usingProvider
     ? (id: string) => controller.attachments.remove(id)
-    : (id: string) =>
-        setItems((prev) => {
-          const found = prev.find((file) => file.id === id);
-          if (found?.url) {
-            URL.revokeObjectURL(found.url);
-          }
-          return prev.filter((file) => file.id !== id);
-        });
+    : (id: string) => {
+        const prev = itemsRef.current;
+        const found = prev.find((file) => file.id === id);
+        if (found?.url) {
+          requestRevokeObjectURL(found.url);
+        }
+        const next = prev.filter((file) => file.id !== id);
+        itemsRef.current = next;
+        setItems(next);
+      };
 
   const clear = usingProvider
     ? () => controller.attachments.clear()
-    : () =>
-        setItems((prev) => {
-          for (const file of prev) {
-            if (file.url) {
-              URL.revokeObjectURL(file.url);
-            }
+    : () => {
+        for (const file of itemsRef.current) {
+          if (file.url) {
+            requestRevokeObjectURL(file.url);
           }
-          return [];
-        });
+        }
+        itemsRef.current = [];
+        setItems([]);
+      };
 
   const openFileDialog = usingProvider
     ? () => controller.attachments.openFileDialog()
@@ -1030,11 +1088,14 @@ export const PromptInput = ({
     const onDragOver = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
         e.preventDefault();
+        e.stopPropagation();
       }
     };
     const onDrop = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
         e.preventDefault();
+        // Stop bubbling so the global document drop listener doesn't add twice.
+        e.stopPropagation();
       }
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
         add(e.dataTransfer.files);
@@ -1057,6 +1118,7 @@ export const PromptInput = ({
       }
     };
     const onDrop = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
       if (e.dataTransfer?.types?.includes("Files")) {
         e.preventDefault();
       }
@@ -1083,7 +1145,7 @@ export const PromptInput = ({
     () => () => {
       if (!usingProviderRef.current) {
         for (const f of filesRef.current) {
-          if (f.url) URL.revokeObjectURL(f.url);
+          if (f.url) requestRevokeObjectURL(f.url);
         }
       }
     },
@@ -1152,7 +1214,14 @@ export const PromptInput = ({
       form.reset();
     }
 
-    // Convert blob URLs to data URLs asynchronously
+    // Convert blob URLs to data URLs asynchronously. Keep blob URLs alive until
+    // every conversion settles so removing an attachment mid-flight cannot
+    // revoke the URL under fetch().
+    const blobUrls = files
+      .map((file) => file.url)
+      .filter((url): url is string => Boolean(url?.startsWith("blob:")));
+    for (const url of blobUrls) convertingBlobUrls.add(url);
+
     Promise.all(
       files.map(async ({ id, ...item }) => {
         if (item.url && item.url.startsWith("blob:")) {
@@ -1224,6 +1293,9 @@ export const PromptInput = ({
           code: "max_file_size",
           message: t("upload.processFailed"),
         });
+      })
+      .finally(() => {
+        finishBlobUrlConversions(blobUrls);
       });
   };
 
@@ -1344,6 +1416,10 @@ function PasteHighlight({
         target.style[name] = computed[name];
       }
       target.style.height = `${textarea.clientHeight}px`;
+      // Position relative to the overlay's positioned ancestor (InputGroup):
+      // textarea.offsetTop/offsetLeft share the same offsetParent.
+      target.style.top = `${textarea.offsetTop}px`;
+      target.style.left = `${textarea.offsetLeft}px`;
       target.scrollTop = textarea.scrollTop;
     };
     sync();
@@ -1374,7 +1450,7 @@ function PasteHighlight({
   return (
     <div
       aria-hidden
-      className="pointer-events-none absolute top-0 left-0 overflow-hidden whitespace-pre-wrap break-words border-transparent text-transparent"
+      className="pointer-events-none absolute overflow-hidden whitespace-pre-wrap break-words border-transparent text-transparent"
       ref={layer}
     >
       {parts}
@@ -1394,6 +1470,8 @@ export const PromptInputTextarea = forwardRef<
       onSelect,
       onClick,
       onKeyUp,
+      onFocus,
+      onBlur,
       className,
       placeholder,
       ...props
@@ -1407,6 +1485,7 @@ export const PromptInputTextarea = forwardRef<
     const [isComposing, setIsComposing] = useState(false);
     const [element, setElement] = useState<HTMLTextAreaElement | null>(null);
     const [caret, setCaret] = useState<number | null>(null);
+    const [focused, setFocused] = useState(false);
     const [viewing, setViewing] = useState<{ id: number; content: string } | null>(null);
 
     const registerTextarea = controller?.__registerTextarea;
@@ -1429,7 +1508,7 @@ export const PromptInputTextarea = forwardRef<
     const value = controller?.textInput.value ?? "";
     const hasTokens = controller !== null && findAllTokens(value).length > 0;
     const activeToken =
-      controller && caret !== null && document.activeElement === element
+      controller && caret !== null && focused
         ? tokenAtCaret(value, caret)
         : null;
     const activeContent = activeToken ? controller?.pastes.get(activeToken.id) : undefined;
@@ -1618,7 +1697,16 @@ export const PromptInputTextarea = forwardRef<
           )}
           autoComplete="off"
           name="message"
-          onBlur={() => setIsComposing(false)}
+          onFocus={(e) => {
+            setFocused(true);
+            trackCaret(e.currentTarget);
+            onFocus?.(e);
+          }}
+          onBlur={(e) => {
+            setIsComposing(false);
+            setFocused(false);
+            onBlur?.(e);
+          }}
           onCompositionEnd={() => setIsComposing(false)}
           onCompositionStart={() => setIsComposing(true)}
           onKeyDown={handleKeyDown}
@@ -1902,6 +1990,8 @@ export const PromptInputSpeechButton = ({
     null,
   );
   const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const onTranscriptionChangeRef = useRef(onTranscriptionChange);
+  onTranscriptionChangeRef.current = onTranscriptionChange;
 
   useEffect(() => {
     if (
@@ -1942,7 +2032,7 @@ export const PromptInputSpeechButton = ({
 
           textarea.value = newValue;
           textarea.dispatchEvent(new Event("input", { bubbles: true }));
-          onTranscriptionChange?.(newValue);
+          onTranscriptionChangeRef.current?.(newValue);
         }
       };
 
@@ -1956,21 +2046,30 @@ export const PromptInputSpeechButton = ({
     }
 
     return () => {
-      if (recognitionRef.current) {
-        recognitionRef.current.stop();
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // stop() can throw if recognition never started or already stopped.
       }
     };
-  }, [textareaRef, onTranscriptionChange]);
+  }, [textareaRef]);
 
   const toggleListening = useCallback(() => {
     if (!recognition) {
       return;
     }
 
-    if (isListening) {
-      recognition.stop();
-    } else {
-      recognition.start();
+    try {
+      if (isListening) {
+        recognition.stop();
+      } else {
+        recognition.start();
+      }
+    } catch (err) {
+      // start()/stop() throw synchronously (e.g. InvalidStateError on rapid
+      // double-click before onstart fires); surface like the onerror handler.
+      console.error("Speech recognition error:", err);
+      setIsListening(false);
     }
   }, [recognition, isListening]);
 

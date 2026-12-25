@@ -82,7 +82,7 @@ async def collect_git_context(work_dir: KaosPath) -> str:
 
 
 async def _run_git(args: list[str], cwd: str, timeout: float = _TIMEOUT) -> str | None:
-    """Run a single git command via kaos.exec and return stripped stdout, or None on failure.
+    """Run a single git command via kaos.exec and return rstrip'd stdout, or None on failure.
 
     Uses ``git -C <cwd>`` so the command runs in the specified directory
     regardless of the kaos backend's current working directory.  Works
@@ -96,7 +96,7 @@ async def _run_git(args: list[str], cwd: str, timeout: float = _TIMEOUT) -> str 
         exit_code = await asyncio.wait_for(proc.wait(), timeout=timeout)
         if exit_code != 0:
             return None
-        return stdout_bytes.decode("utf-8", errors="replace").strip()
+        return stdout_bytes.decode("utf-8", errors="replace").rstrip()
     except TimeoutError:
         logger.debug("git {args} timed out after {t}s", args=args, t=timeout)
         if proc is not None:

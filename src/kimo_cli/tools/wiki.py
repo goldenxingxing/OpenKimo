@@ -632,13 +632,19 @@ class Wiki(CallableTool2[Params]):
             # request, and the knowledge is no less worth keeping for it.
             # Spending the checkpoint here left the model holding a corrected
             # candidate and no checkpoint to send it with.
-            await self._release_or_finish(grant)
-            reopened = (
-                " The checkpoint is still open: send the corrected candidate with"
-                " the same checkpoint_id."
-                if grant is not None
-                else ""
-            )
+            released = await self._release_or_finish(grant)
+            if released:
+                reopened = (
+                    " The checkpoint is still open: send the corrected candidate with"
+                    " the same checkpoint_id."
+                )
+            elif grant is not None:
+                reopened = (
+                    " The checkpoint is now closed; do not retry with the same"
+                    " checkpoint_id. Start a new checkpoint instead."
+                )
+            else:
+                reopened = ""
             return ToolError(message=f"{exc}{reopened}", brief="Wiki page revision mismatch")
         except BaseException:
             # No path may leave write authority outstanding, including a
@@ -646,13 +652,18 @@ class Wiki(CallableTool2[Params]):
             await self._finish_grant(grant, "failed")
             raise
 
-    async def _release_or_finish(self, grant: WikiAdmissionGrant | None) -> None:
-        """Release a grant for one retry, or spend it if it cannot be released."""
+    async def _release_or_finish(self, grant: WikiAdmissionGrant | None) -> bool:
+        """Release a grant for one retry, or spend it if it cannot be released.
+
+        Returns True only when the checkpoint was returned to ``pending``.
+        """
         coordinator = getattr(self._runtime, "wiki_coordinator", None)
         if coordinator is None or grant is None:
-            return
-        if not await coordinator.release_retry(grant.checkpoint_id, grant.candidate_hash):
-            await self._finish_grant(grant, "failed")
+            return False
+        if await coordinator.release_retry(grant.checkpoint_id, grant.candidate_hash):
+            return True
+        await self._finish_grant(grant, "failed")
+        return False
 
     async def _prepare_and_commit(
         self,
@@ -688,13 +699,18 @@ class Wiki(CallableTool2[Params]):
                 # written, not whether it is worth keeping. Spending the
                 # checkpoint on a fixable phrasing would lose real knowledge, so
                 # the same candidate may come back corrected.
-                await self._release_or_finish(grant)
+                released = await self._release_or_finish(grant)
+                hint = (
+                    " and send it again, or discard the checkpoint."
+                    if released
+                    else ". The checkpoint is now closed; do not retry with the same"
+                    " checkpoint_id. Start a new checkpoint instead."
+                )
                 return ToolError(
                     message=(
                         f"This page cannot be stored as written{detail}. Rewrite the "
                         "affected text — absolute paths, credentials, and raw URLs do not "
-                        "belong in a Wiki page — and send it again, or discard the "
-                        "checkpoint."
+                        f"belong in a Wiki page{hint}"
                     ),
                     brief="Wiki candidate discarded",
                 )

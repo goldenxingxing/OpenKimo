@@ -215,6 +215,13 @@ class OpenAIResponses:
         new_self = copy.copy(self)
         new_self._generation_kwargs = copy.deepcopy(self._generation_kwargs)
         new_self._generation_kwargs.update(kwargs)
+        # Copies must not share a client: on_retryable_error closes the replaced
+        # client, which would break the original or sibling copies.
+        new_self._client = create_openai_client(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            client_kwargs=self._client_kwargs,
+        )
         return new_self
 
     @property

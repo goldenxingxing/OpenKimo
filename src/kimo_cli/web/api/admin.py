@@ -353,7 +353,9 @@ async def update_managed_skill(
 ) -> ManagedSkill:
     try:
         # Copy-on-write copies the skill tree on disk; off the event loop.
-        return await asyncio.to_thread(_skill_manager().write_skill_md, name, body.content)
+        # Construct the manager inside the worker thread too: its constructor
+        # recovers leftover backups with blocking filesystem I/O.
+        return await asyncio.to_thread(lambda: _skill_manager().write_skill_md(name, body.content))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except (OSError, ValueError) as exc:
@@ -377,12 +379,13 @@ async def upload_managed_skill(
             detail=f"Skill upload exceeds {_MAX_SKILL_UPLOAD_BYTES // (1024 * 1024)} MB",
         )
     try:
-        manager = _skill_manager()
         if (file.filename or "").lower().endswith(".md"):
             return await asyncio.to_thread(
-                manager.install_skill_md, data.decode("utf-8"), replace=replace
+                lambda: _skill_manager().install_skill_md(data.decode("utf-8"), replace=replace)
             )
-        return await asyncio.to_thread(manager.install_archive, data, replace=replace)
+        return await asyncio.to_thread(
+            lambda: _skill_manager().install_archive(data, replace=replace)
+        )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=f"Skill already exists: {exc}") from exc
     except (OSError, ValueError) as exc:
@@ -461,7 +464,7 @@ async def install_managed_skill_dependencies(
     runnable — explicit, rather than something an upload does on its own.
     """
     try:
-        return await asyncio.to_thread(_skill_manager().install_dependencies, name)
+        return await asyncio.to_thread(lambda: _skill_manager().install_dependencies(name))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except SkillDependencyError as exc:
@@ -477,7 +480,7 @@ async def install_managed_skill_dependencies(
 async def delete_managed_skill(name: str, admin: dict[str, Any] = Depends(require_admin)) -> None:
     try:
         # Recursive directory removal; off the event loop.
-        await asyncio.to_thread(_skill_manager().delete, name)
+        await asyncio.to_thread(lambda: _skill_manager().delete(name))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
     except (OSError, ValueError) as exc:

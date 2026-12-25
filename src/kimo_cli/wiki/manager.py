@@ -286,12 +286,8 @@ class WikiManager:
         """Commit an already-decided proposal; WikiTransaction owns the writer lock."""
         current = prepared
         last_conflict: WikiConflictError | None = None
-        for _attempt in range(4):
-            try:
-                revision = current.transaction.commit()
-                break
-            except WikiConflictError as exc:
-                last_conflict = exc
+        for attempt in range(4):
+            if attempt > 0:
                 snapshot = self._snapshot()
                 _assert_page_bases_unchanged(prepared.page_bases, snapshot.pages)
                 try:
@@ -301,18 +297,24 @@ class WikiManager:
                         snapshot,
                     )
                 except WikiConflictError as rebase_conflict:
+                    # Rebase conflicted: take a fresh snapshot next attempt rather
+                    # than re-submitting a transaction with a stale expected revision.
                     last_conflict = rebase_conflict
-                    current = prepared
                     continue
                 if isinstance(rebased, DiscardedCandidate):
                     raise WikiConflictError(
                         f"Wiki proposal is no longer admissible: {rebased.reason}"
-                    ) from exc
+                    ) from last_conflict
                 if rebased.pages != prepared.pages:
                     raise WikiConflictError(
                         "Wiki proposal changed shape during concurrent revalidation"
-                    ) from exc
+                    ) from last_conflict
                 current = rebased
+            try:
+                revision = current.transaction.commit()
+                break
+            except WikiConflictError as exc:
+                last_conflict = exc
         else:
             assert last_conflict is not None
             raise last_conflict
@@ -403,6 +405,8 @@ class WikiManager:
         storable still applies — the schema, the body rules in `render_page`,
         and the credential check — and so does the revision the editor started
         from: an edit made against a page that has moved on is refused, not merged.
+        An unparseable page on disk has no readable revision; it can be repaired by
+        overwrite and is pinned by its current disk hash instead.
         """
         logical_path = validate_logical_page(logical_path).as_posix()
         if (
@@ -413,9 +417,11 @@ class WikiManager:
             raise ValueError("Wiki pages cannot contain credentials or secrets")
         snapshot = self._snapshot()
         existing = {page.logical_path: page for page in snapshot.pages}
+        current = existing.get(logical_path)
+        unparseable_existing = current is None and logical_path in snapshot.raw_pages
         now = datetime.now().astimezone()
         if expected_revision is None:
-            if logical_path in snapshot.raw_pages:
+            if logical_path in snapshot.raw_pages and not unparseable_existing:
                 raise WikiConflictError(f"page already exists: {logical_path}")
             page = WikiPage(
                 logical_path=logical_path,
@@ -426,21 +432,30 @@ class WikiManager:
                 revision=1,
                 body=body,
             )
-            operation = "admin-create"
+            operation = "admin-edit" if unparseable_existing else "admin-create"
         else:
-            current = existing.get(logical_path)
-            if current is None:
+            if current is None and not unparseable_existing:
                 raise WikiConflictError(f"page is missing: {logical_path}")
-            if current.revision != expected_revision:
-                raise WikiConflictError(f"page revision changed: {logical_path}")
+            if current is not None:
+                if current.revision != expected_revision:
+                    raise WikiConflictError(f"page revision changed: {logical_path}")
+                created = current.created
+                updated = max(now, current.updated)
+                sources = current.sources
+                revision = current.revision + 1
+            else:
+                created = now
+                updated = now
+                sources = []
+                revision = expected_revision + 1
             page = WikiPage(
                 logical_path=logical_path,
                 title=title,
-                created=current.created,
-                updated=max(now, current.updated),
+                created=created,
+                updated=updated,
                 tags=tags,
-                sources=current.sources,
-                revision=current.revision + 1,
+                sources=sources,
+                revision=revision,
                 body=body,
             )
             operation = "admin-edit"
@@ -455,6 +470,7 @@ class WikiManager:
             future_pages=tuple(existing.values()),
             operation=operation,
             summary=summary or f"{operation} {logical_path}",
+            allow_unparseable_pages=unparseable_existing,
         )
 
     def delete_page(
@@ -469,9 +485,10 @@ class WikiManager:
         snapshot = self._snapshot()
         existing = {page.logical_path: page for page in snapshot.pages}
         current = existing.pop(deletion.logical_path, None)
-        if current is None:
+        unparseable_existing = current is None and deletion.logical_path in snapshot.raw_pages
+        if current is None and not unparseable_existing:
             raise WikiConflictError(f"page is missing: {deletion.logical_path}")
-        if current.revision != expected_revision:
+        if current is not None and current.revision != expected_revision:
             raise WikiConflictError(f"page revision changed: {deletion.logical_path}")
         return self._commit_admin(
             snapshot,
@@ -480,6 +497,7 @@ class WikiManager:
             future_pages=tuple(existing.values()),
             operation="admin-delete",
             summary=summary or f"admin-delete {deletion.logical_path}",
+            allow_unparseable_pages=unparseable_existing,
         )
 
     def _commit_admin(
@@ -491,6 +509,7 @@ class WikiManager:
         future_pages: tuple[WikiPage, ...],
         operation: str,
         summary: str,
+        allow_unparseable_pages: bool = False,
     ) -> CommitResult:
         new_revision = snapshot.global_revision + 1
         paths = sorted(
@@ -502,6 +521,7 @@ class WikiManager:
             changes=changes,
             deletions=deletions,
             expected_global_revision=snapshot.global_revision,
+            allow_unparseable_pages=allow_unparseable_pages,
             index_bytes=_render_index(future_pages).encode("utf-8"),
             log_bytes=_append_log(
                 snapshot.log_text,

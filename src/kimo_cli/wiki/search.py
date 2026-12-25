@@ -243,7 +243,7 @@ class WikiSearchIndex:
             """
             SELECT logical_path, title, summary, body, revision, content_hash
             FROM pages
-            WHERE lower(title) LIKE ? ESCAPE '\\' OR lower(tags) LIKE ? ESCAPE '\\'
+            WHERE casefold(title) LIKE ? ESCAPE '\\' OR casefold(tags) LIKE ? ESCAPE '\\'
             ORDER BY logical_path
             LIMIT ?
             """,
@@ -274,11 +274,11 @@ class WikiSearchIndex:
             """
             SELECT logical_path, title, summary, body, revision, content_hash
             FROM pages
-            WHERE lower(logical_path) LIKE ? ESCAPE '\\'
-               OR lower(title) LIKE ? ESCAPE '\\'
-               OR lower(tags) LIKE ? ESCAPE '\\'
-               OR lower(summary) LIKE ? ESCAPE '\\'
-               OR lower(body) LIKE ? ESCAPE '\\'
+            WHERE casefold(logical_path) LIKE ? ESCAPE '\\'
+               OR casefold(title) LIKE ? ESCAPE '\\'
+               OR casefold(tags) LIKE ? ESCAPE '\\'
+               OR casefold(summary) LIKE ? ESCAPE '\\'
+               OR casefold(body) LIKE ? ESCAPE '\\'
             ORDER BY logical_path
             LIMIT ?
             """,
@@ -318,6 +318,7 @@ def bounded_markdown_search(
 def _open_database(path: Path, *, wal: bool) -> tuple[sqlite3.Connection, bool]:
     connection = sqlite3.connect(path, check_same_thread=False)
     connection.row_factory = sqlite3.Row
+    connection.create_function("casefold", 1, _sql_casefold, deterministic=True)
     try:
         if wal:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -489,6 +490,10 @@ def _result_from_row(
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _sql_casefold(value: object) -> str:
+    return "" if value is None else str(value).casefold()
 
 
 def _bounded_limit(limit: int) -> int:

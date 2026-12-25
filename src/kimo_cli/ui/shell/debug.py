@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from kosong.message import Message
 from rich.console import Group, RenderableType
+from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.syntax import Syntax
@@ -34,7 +35,7 @@ def _format_content_part(part: ContentPart) -> Text | Panel | Group:
             # Check if it looks like a system tag
             if text.strip().startswith("<system>") and text.strip().endswith("</system>"):
                 return Panel(
-                    text.strip()[8:-9].strip(),
+                    Text(text.strip()[8:-9].strip()),
                     title="[dim]system[/dim]",
                     border_style="dim yellow",
                     padding=(0, 1),
@@ -43,7 +44,7 @@ def _format_content_part(part: ContentPart) -> Text | Panel | Group:
 
         case ThinkPart(think=think):
             return Panel(
-                think,
+                Text(think),
                 title="[dim]thinking[/dim]",
                 border_style="dim cyan",
                 padding=(0, 1),
@@ -105,11 +106,11 @@ def _format_message(msg: Message, index: int) -> Panel:
 
     # Add name if present
     if msg.name:
-        role_text += f" [dim]({msg.name})[/dim]"
+        role_text += f" [dim]({escape(msg.name)})[/dim]"
 
     # Add tool call ID for tool messages
     if msg.tool_call_id:
-        role_text += f" [dim]→ {msg.tool_call_id}[/dim]"
+        role_text += f" [dim]→ {escape(msg.tool_call_id)}[/dim]"
 
     # Format content
     content_items: list[RenderableType] = []

@@ -130,28 +130,38 @@ class WireFile:
         await self.append_record(record)
 
     async def append_record(self, record: WireMessageRecord) -> None:
-        if self.lease is not None:
-            self.lease.verify()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data = _dump_line(record)
+
+        def _write_sync() -> None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if sys.platform.startswith("win"):
+                # Windows has no fcntl; fall back to the old racy path.
+                needs_header = not self.path.exists() or self.path.stat().st_size == 0
+                with self.path.open(mode="a", encoding="utf-8") as f:
+                    if needs_header:
+                        metadata = WireFileMetadata(protocol_version=self.protocol_version)
+                        f.write(_dump_line(metadata))
+                    f.write(data)
+            else:
+                # Run synchronous file locking + I/O in a thread to avoid
+                # blocking the event loop (fcntl.flock + os.read/write are
+                # synchronous syscalls).
+                self._append_record_locked(data)
+
         # Atomically check-if-exists + write-header + write-record under
         # fcntl.flock. Without this, two concurrent append_record calls both
         # see the file as non-existent (TOCTOU) and both write a header,
         # producing duplicate-header JSONL that breaks downstream parsers.
         # The lock is held across the check and both writes.
-        data = _dump_line(record)
-        if sys.platform.startswith("win"):
-            # Windows has no fcntl; fall back to the old racy path.
-            needs_header = not self.path.exists() or self.path.stat().st_size == 0
-            async with aiofiles.open(self.path, mode="a", encoding="utf-8") as f:
-                if needs_header:
-                    metadata = WireFileMetadata(protocol_version=self.protocol_version)
-                    await f.write(_dump_line(metadata))
-                await f.write(data)
+        #
+        # run_verified takes a sync callable and holds _claim_lock across both
+        # verify() and the write, so a lease takeover cannot slip between
+        # verification and the flock-protected append. Lock order matches
+        # Context._run_write: lease claim lock -> target file lock.
+        if self.lease is not None:
+            await asyncio.to_thread(self.lease.run_verified, _write_sync)
         else:
-            # Run synchronous file locking + I/O in a thread to avoid
-            # blocking the event loop (fcntl.flock + os.read/write are
-            # synchronous syscalls).
-            await asyncio.to_thread(self._append_record_locked, data)
+            await asyncio.to_thread(_write_sync)
 
     def _append_record_locked(self, data: str) -> None:
         """Synchronous locked append, run via asyncio.to_thread.

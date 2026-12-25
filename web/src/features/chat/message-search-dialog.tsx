@@ -44,19 +44,38 @@ function HighlightedText({
     return <span className={className}>{text}</span>;
   }
 
-  const lowerText = text.toLowerCase();
-  const lowerQuery = query.toLowerCase();
+  // Lower-casing can expand a character (e.g. 'İ' -> 'i\u0307'), so map every
+  // lower-cased code unit back to the original character's start and end offsets.
+  let lowerText = "";
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const lowered = text[i].toLowerCase();
+    lowerText += lowered;
+    for (let j = 0; j < lowered.length; j++) {
+      origStarts.push(i);
+      origEnds.push(i + 1);
+    }
+  }
+  const lowerQuery = query.trim().toLowerCase();
   const parts: { text: string; isMatch: boolean }[] = [];
   let lastIndex = 0;
 
-  let pos = lowerText.indexOf(lowerQuery);
-  while (pos !== -1) {
-    if (pos > lastIndex) {
-      parts.push({ text: text.slice(lastIndex, pos), isMatch: false });
+  if (lowerQuery) {
+    let pos = lowerText.indexOf(lowerQuery);
+    while (pos !== -1) {
+      const matchStart = origStarts[pos];
+      const matchEnd = origEnds[pos + lowerQuery.length - 1];
+      if (matchStart > lastIndex) {
+        parts.push({ text: text.slice(lastIndex, matchStart), isMatch: false });
+      }
+      parts.push({
+        text: text.slice(matchStart, matchEnd),
+        isMatch: true,
+      });
+      lastIndex = matchEnd;
+      pos = lowerText.indexOf(lowerQuery, pos + lowerQuery.length);
     }
-    parts.push({ text: text.slice(pos, pos + query.length), isMatch: true });
-    lastIndex = pos + query.length;
-    pos = lowerText.indexOf(lowerQuery, lastIndex);
   }
 
   if (lastIndex < text.length) {

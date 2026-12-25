@@ -113,16 +113,14 @@ def _read_mcp_document() -> dict[str, Any]:
         if not mcp_file.exists():
             return {"mcpServers": {}}
         raw = mcp_file.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise MCPConfigFileError(f"Non-UTF-8 content in MCP config file '{mcp_file}': {e}") from e
     except OSError as e:
         raise MCPConfigFileError(f"Failed to read MCP config file '{mcp_file}': {e}") from e
     try:
         document = json.loads(raw)
     except json.JSONDecodeError as e:
         raise MCPConfigFileError(f"Invalid JSON in MCP config file '{mcp_file}': {e}") from e
-    except UnicodeDecodeError as e:
-        raise MCPConfigFileError(f"Non-UTF-8 content in MCP config file '{mcp_file}': {e}") from e
-    except OSError as e:
-        raise MCPConfigFileError(f"Failed to read MCP config file '{mcp_file}': {e}") from e
 
     validate_mcp_document(document, source=str(mcp_file))
     return normalize_mcp_document(document)

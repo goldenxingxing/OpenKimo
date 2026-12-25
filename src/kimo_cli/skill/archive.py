@@ -8,6 +8,7 @@ import shutil
 import stat
 import unicodedata
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -61,9 +62,21 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise ValueError("invalid ZIP archive") from exc
-    except (EOFError, OSError, RuntimeError, NotImplementedError) as exc:
+    except (zlib.error, EOFError, OSError, RuntimeError, NotImplementedError) as exc:
         raise ValueError(f"corrupt ZIP archive: {exc}") from exc
 
+    try:
+        return _extract_entries(archive, destination, limits)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as exc:
+        # BadZipFile and zlib.error are neither OSError nor ValueError, yet the
+        # upload endpoint only catches (OSError, ValueError) and maps them to
+        # HTTP 400. Translate here, after _extract_entries' rollback has run.
+        raise ValueError(f"corrupt ZIP archive: {exc}") from exc
+
+
+def _extract_entries(
+    archive: zipfile.ZipFile, destination: Path, limits: ArchiveLimits
+) -> PreparedSkill:
     with archive:
         entries = archive.infolist()
         if not entries or len(entries) > limits.max_entries:
@@ -124,7 +137,8 @@ def _extract_skill_archive(data: bytes, destination: Path, limits: ArchiveLimits
                         output.write(chunk)
 
             roots = {parts[0] for _, parts in safe_entries}
-            if len(roots) == 1 and not (destination / "SKILL.md").is_file():
+            has_root_skill_md = any(parts == ("SKILL.md",) for _, parts in safe_entries)
+            if len(roots) == 1 and not has_root_skill_md:
                 skill_dir = destination / next(iter(roots))
             else:
                 skill_dir = destination

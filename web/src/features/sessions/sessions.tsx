@@ -364,29 +364,33 @@ function SessionRow({
           )}
         </button>
       )}
-      <button
-        className={buttonClassName}
-        onClick={() => {
-          if (showCheckbox) {
-            onToggleSelection();
-          } else if (!isEditing) {
-            onSelect();
-          }
-        }}
-        onContextMenu={(event) => {
-          if (isEditing || showCheckbox) return;
-          onContextMenu(event);
-        }}
-        type="button"
-      >
-        {isEditing ? (
+      {isEditing ? (
+        // Rename input must not be nested inside a <button> (invalid HTML
+        // interactive-in-interactive nesting with broken focus semantics).
+        <div className={buttonClassName}>
           <SessionRenameInput
             value={editingTitle}
             onChange={onEditingTitleChange}
             onSave={onSaveEdit}
             onCancel={onCancelEdit}
           />
-        ) : (
+        </div>
+      ) : (
+        <button
+          className={buttonClassName}
+          onClick={() => {
+            if (showCheckbox) {
+              onToggleSelection();
+            } else {
+              onSelect();
+            }
+          }}
+          onContextMenu={(event) => {
+            if (showCheckbox) return;
+            onContextMenu(event);
+          }}
+          type="button"
+        >
           <div className="flex items-center gap-2">
             {!subdued && session.needsAttention ? <AttentionDot /> : null}
             <Tooltip delayDuration={500}>
@@ -424,13 +428,13 @@ function SessionRow({
               </span>
             )}
           </div>
-        )}
-        {variant === "grouped" && !isEditing && (
-          <span className="text-[10px] text-muted-foreground mt-1 block">
-            {session.updatedAt}
-          </span>
-        )}
-      </button>
+          {variant === "grouped" && (
+            <span className="text-[10px] text-muted-foreground mt-1 block">
+              {session.updatedAt}
+            </span>
+          )}
+        </button>
+      )}
       {/* Mobile action buttons */}
       {!showCheckbox && mobileAction && (
         <button
@@ -1642,6 +1646,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                     }
                   >
                     <MonitorPlay className="size-3.5 shrink-0" />
+                    {computerSession?.needsAttention ? <AttentionDot /> : null}
                     <span className="truncate text-left font-medium">
                       {t("computerUse.entry")}
                     </span>

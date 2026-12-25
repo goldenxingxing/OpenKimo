@@ -9,7 +9,7 @@ interface TurnEfficiencyProps {
   onScrollToIndex: (idx: number) => void;
 }
 
-interface TurnMetrics {
+export interface TurnMetrics {
   turnNumber: number;
   eventIndex: number;
   stepCount: number;
@@ -44,7 +44,7 @@ function stddev(values: number[], avg: number): number {
 
 // ─── Computation ────────────────────────────────────────────────────────────
 
-function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
+export function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
   const raw: Omit<TurnMetrics, "isAnomaly" | "anomalyReasons">[] = [];
 
   let turnNumber = 0;
@@ -55,6 +55,19 @@ function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
   let turnInputTokens = 0;
   let turnOutputTokens = 0;
   let inTurn = false;
+
+  const pushCurrentTurn = (endTimestamp: number) => {
+    const durationSec = endTimestamp - turnStartTimestamp;
+    raw.push({
+      turnNumber,
+      eventIndex: turnStartIndex,
+      stepCount,
+      toolCallCount,
+      inputTokensDelta: turnInputTokens,
+      outputTokensDelta: turnOutputTokens,
+      durationSec: durationSec > 0 ? durationSec : 0,
+    });
+  };
 
   for (const event of events) {
     // Accumulate token usage within the current turn
@@ -83,6 +96,7 @@ function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
     }
 
     if (event.type === "TurnBegin") {
+      if (inTurn) pushCurrentTurn(event.timestamp);
       turnNumber++;
       turnStartIndex = event.index;
       turnStartTimestamp = event.timestamp;
@@ -96,16 +110,7 @@ function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
     } else if (event.type === "ToolCall" && inTurn) {
       toolCallCount++;
     } else if (event.type === "TurnEnd" && inTurn) {
-      const durationSec = event.timestamp - turnStartTimestamp;
-      raw.push({
-        turnNumber,
-        eventIndex: turnStartIndex,
-        stepCount,
-        toolCallCount,
-        inputTokensDelta: turnInputTokens,
-        outputTokensDelta: turnOutputTokens,
-        durationSec: durationSec > 0 ? durationSec : 0,
-      });
+      pushCurrentTurn(event.timestamp);
       inTurn = false;
     }
   }
@@ -113,18 +118,7 @@ function computeTurnMetrics(events: WireEvent[]): TurnMetrics[] {
   // Handle unclosed turn
   if (inTurn) {
     const lastEvent = events[events.length - 1];
-    const durationSec = lastEvent
-      ? lastEvent.timestamp - turnStartTimestamp
-      : 0;
-    raw.push({
-      turnNumber,
-      eventIndex: turnStartIndex,
-      stepCount,
-      toolCallCount,
-      inputTokensDelta: turnInputTokens,
-      outputTokensDelta: turnOutputTokens,
-      durationSec: durationSec > 0 ? durationSec : 0,
-    });
+    pushCurrentTurn(lastEvent ? lastEvent.timestamp : turnStartTimestamp);
   }
 
   if (raw.length === 0) return [];

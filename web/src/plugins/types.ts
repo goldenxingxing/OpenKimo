@@ -57,6 +57,7 @@ export type TurnBeginPluginEvent = {
 export type TurnEndPluginEvent = {
   type: "turn:end";
   sessionId: string;
+  turnIndex: number;
 };
 
 export type PluginEvent =

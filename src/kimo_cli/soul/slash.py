@@ -52,10 +52,11 @@ async def init(soul: KimoSoul, args: str):
             soul.rebind_plan_mode_tools()
 
     agents_md = await load_agents_md(soul.runtime.builtin_args.KIMO_WORK_DIR)
+    agents_md_content = agents_md if agents_md is not None else "(AGENTS.md was not generated)"
     system_message = system(
         "The user just ran `/init` slash command. "
         "The system has analyzed the codebase and generated an `AGENTS.md` file. "
-        f"Latest AGENTS.md file content:\n{agents_md}"
+        f"Latest AGENTS.md file content:\n{agents_md_content}"
     )
     await soul.context.append_message(Message(role="user", content=[system_message]))
     from kimo_cli.telemetry import track
@@ -259,6 +260,9 @@ async def add_dir(soul: KimoSoul, args: str):
         ls_output = await list_directory(path)
     except OSError as e:
         wire_send(TextPart(text=f"Cannot read directory: {path} ({e})"))
+        return
+    if ls_output == "[not readable]":
+        wire_send(TextPart(text=f"Cannot read directory: {path}"))
         return
 
     # Add the directory (only after readability is confirmed)

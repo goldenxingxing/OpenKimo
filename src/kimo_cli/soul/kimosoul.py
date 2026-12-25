@@ -62,7 +62,6 @@ from kimo_cli.soul import (
 )
 from kimo_cli.soul.agent import Agent, Runtime
 from kimo_cli.soul.compaction import (
-    COMPACTION_OUTPUT_PREFIX,
     Compaction,
     CompactionResult,
     SimpleCompaction,
@@ -2492,41 +2491,6 @@ class KimoSoul:
         request_history = history
         if estimate_message_bytes(request_history) > self._loop_control.max_request_bytes:
             request_history, _ = strip_image_parts(request_history, keep_last_user_message=True)
-
-        if chat_provider is not None and isinstance(self._compaction, SimpleCompaction):
-            compact_message, to_preserve = self._compaction.prepare(
-                request_history,
-                custom_instruction=custom_instruction,
-                max_context_size=self._runtime.llm.max_context_size
-                if self._runtime.llm is not None
-                else None,
-            )
-            if compact_message is not None:
-                post_compaction_history = [
-                    Message(
-                        role="user",
-                        content=[system(COMPACTION_OUTPUT_PREFIX)],
-                    ),
-                    *to_preserve,
-                ]
-                if self.is_root:
-                    active_task_snapshot = build_active_task_snapshot(
-                        self._runtime.background_tasks
-                    )
-                    if active_task_snapshot is not None:
-                        post_compaction_history.append(
-                            Message(
-                                role="user",
-                                content=[
-                                    system(
-                                        "The following background tasks are still active after "
-                                        "compaction. Use TaskList if you need to re-enumerate "
-                                        "them later."
-                                    ),
-                                    TextPart(text=active_task_snapshot),
-                                ],
-                            )
-                        )
 
         async def _run_compaction_once() -> CompactionResult:
             if self._runtime.llm is None:

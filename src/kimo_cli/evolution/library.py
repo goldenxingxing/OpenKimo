@@ -42,8 +42,8 @@ EXPERIENCE_FILE_NAME = "EXPERIENCE.md"
 # the web admin API run in different processes and can both touch the file
 # at once — atomic_json_write protects against torn writes but not against
 # concurrent RMW losing an update. Guard every RMW with an exclusive
-# fcntl lock on a sidecar file so a later update is never lost to a race
-# with an earlier one. Fallback to a threading.RLock on Windows (no fcntl).
+# sidecar file lock (fcntl flock on POSIX, msvcrt byte lock on Windows) so
+# a later update is never lost to a race with an earlier one.
 if sys.platform.startswith("win"):
     import msvcrt
 
@@ -51,8 +51,16 @@ if sys.platform.startswith("win"):
 
     @contextlib.contextmanager
     def _generations_lock() -> Iterator[None]:
-        with _generations_lock_inner:
-            yield
+        lock_path = generations_file().with_suffix(generations_file().suffix + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with _generations_lock_inner, open(lock_path, "a+b") as lf:
+            lf.seek(0)
+            msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lf.seek(0)
+                msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
 else:
     import fcntl
 
@@ -66,14 +74,6 @@ else:
                 yield
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-
-# `generations.json` is read-modify-written by several entry points (adopt,
-# rollback, advance, set_adopted_enabled, initial load). The CLI process and
-# the web admin API run in different processes and can both touch the file
-# at once — an atomic_json_write protects against torn writes but not
-# against concurrent RMW losing an update. Guard every RMW with an
-# exclusive fcntl lock on a sidecar file so a later update is never lost
-# to a race with an earlier one.
 
 
 class EvolutionGateError(RuntimeError):
@@ -852,8 +852,10 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
         raise FileExistsError(f"Adopted entry already exists: {dst}")
 
     src.rename(dst)
+    original_meta: dict | None = None
     try:
         entry = _load_entry(dst)
+        original_meta = dict(entry.meta)
         meta = dict(entry.meta)
         meta["status"] = "adopted"
         meta["adopted_at"] = time.time()
@@ -863,7 +865,6 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
 
         fresh = _load_entry(dst)
         entry = fresh
-        record_adoption(proposal_id)
 
         proposal_md = entry.proposal_md_path
         rationale = (
@@ -876,10 +877,17 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
             f"- Evidence: {evidence_path}\n"
             f"- Rationale (excerpt): {_shorten(rationale, 500)}\n"
         )
+        # Record the generation only after the fallible steps above succeed,
+        # so a failed adopt never leaves a dangling id in generations.json.
+        record_adoption(proposal_id)
         log_action("adopt", actor, {"proposal_id": proposal_id, "evidence": str(evidence_path)})
         return entry
     except Exception:
-        # Roll back the rename so the proposal is back where it started.
+        # Roll back metadata and the rename so the proposal is back where it
+        # started with its original status.
+        if original_meta is not None:
+            with contextlib.suppress(OSError):
+                save_meta(dst, original_meta)
         with contextlib.suppress(OSError):
             dst.rename(src)
         raise

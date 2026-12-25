@@ -67,13 +67,23 @@ def extract_text(messages: Sequence[Message]) -> str:
 def summary_from_compaction_result(result: CompactionResult) -> str:
     """Pull the summary text the compaction LLM produced.
 
-    ``result.messages[0]`` is a synthesized user message whose first content
-    part is the ``<system>...compacted...</system>`` marker followed by the
-    actual summary text parts.
+    ``result.messages[0]`` of a real compaction is a synthesized user message
+    whose first content part is the ``<system>...compacted...</system>`` marker
+    followed by the actual summary text parts. A no-op compaction returns the
+    original preserved history without that marker; return ``""`` for it so
+    callers do not mistake the first original message for a summary.
     """
     if not result.messages:
         return ""
-    return extract_text([result.messages[0]])
+    from kimo_cli.soul.compaction import COMPACTION_OUTPUT_PREFIX
+
+    marker = f"<system>{COMPACTION_OUTPUT_PREFIX}</system>"
+    first_msg = result.messages[0]
+    if not any(
+        isinstance(part, TextPart) and part.text.strip() == marker for part in first_msg.content
+    ):
+        return ""
+    return extract_text([first_msg])
 
 
 def raw_tail_summary(history: Sequence[Message]) -> str:
@@ -158,12 +168,11 @@ async def archive_compaction(
     from; without it the caller's history is already the summary.
     """
     text = summary_from_compaction_result(compaction_result)
-    if not text:
-        # Compaction may have been a no-op (too few messages to summarize).
-        return
-    await _archive(soul, text, "compaction")
+    if text:
+        await _archive(soul, text, "compaction")
     # The history about to be collapsed is the last chance to notice anything
-    # in it worth keeping; after this it exists only as a summary.
+    # in it worth keeping; candidate extraction works from ``history_before``
+    # and does not depend on summary text extraction succeeding.
     if history_before and soul.runtime.config.memory.propose_candidates:
         await propose_candidates(soul, history_before)
 

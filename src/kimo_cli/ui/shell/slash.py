@@ -594,9 +594,11 @@ def theme(app: Shell, args: str):
         console.print("[grey50]Applies to this session; /theme dark|light to revert.[/grey50]")
         return
 
+    had_custom = False
     if arg.lower() in ("dark", "light"):
-        from kimo_cli.ui.theme import clear_custom_theme
+        from kimo_cli.ui.theme import clear_custom_theme, get_custom_theme
 
+        had_custom = get_custom_theme() is not None
         clear_custom_theme()
 
     arg = arg.lower()
@@ -610,7 +612,7 @@ def theme(app: Shell, args: str):
         console.print(f"[red]Unknown theme: {arg}. Use 'dark', 'light', or 'load <file>'.[/red]")
         return
 
-    if arg == current:
+    if arg == current and not had_custom:
         console.print(f"[yellow]Already using {arg} theme.[/yellow]")
         return
 

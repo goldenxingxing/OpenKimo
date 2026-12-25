@@ -56,6 +56,7 @@ const SubagentAnimationPlugin: UIPlugin = {
 
     return (
       <div
+        key={e.agentId}
         style={{
           display: "inline-flex",
           alignItems: "center",

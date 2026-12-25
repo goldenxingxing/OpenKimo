@@ -246,21 +246,40 @@ def seed_slug_cache(session_id: str, slug: str) -> None:
     _slug_cache[session_id] = slug
 
 
+def _slug_claimed_by_other_session(session_id: str, slug: str) -> bool:
+    """Return True if another session in this process already holds *slug*."""
+    return any(
+        other_id != session_id and other_slug == slug
+        for other_id, other_slug in _slug_cache.items()
+    )
+
+
 def get_or_create_slug(session_id: str) -> str:
-    """Get or create a plan file slug for the given session."""
-    if session_id in _slug_cache:
-        return _slug_cache[session_id]
+    """Get or create a plan file slug for the given session.
+
+    ``_slug_cache`` is only a stability preference, never sole proof of
+    uniqueness: cache hits and fresh draws are both checked for cross-session
+    handout and on-disk conflicts, re-rolling and updating the cache on conflict.
+    """
     PLANS_DIR.mkdir(parents=True, exist_ok=True)
+    if session_id in _slug_cache:
+        cached = _slug_cache[session_id]
+        if not _slug_claimed_by_other_session(session_id, cached):
+            return cached
+
+    taken_slugs = {
+        other_slug for other_id, other_slug in _slug_cache.items() if other_id != session_id
+    }
     slug = ""
     for _ in range(20):
         words = [secrets.choice(HERO_NAMES) for _ in range(3)]
         slug = "-".join(words)
-        if not (PLANS_DIR / f"{slug}.md").exists():
+        if slug not in taken_slugs and not (PLANS_DIR / f"{slug}.md").exists():
             break
     else:
         # All 20 attempts collided; append session prefix for uniqueness
         slug = f"{slug}-{session_id[:8]}"
-        while (PLANS_DIR / f"{slug}.md").exists():
+        while slug in taken_slugs or (PLANS_DIR / f"{slug}.md").exists():
             slug = f"{slug}-{secrets.token_hex(2)}"
     _slug_cache[session_id] = slug
     return slug

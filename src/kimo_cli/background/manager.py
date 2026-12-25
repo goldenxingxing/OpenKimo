@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -962,20 +963,38 @@ class BackgroundTaskManager:
                 break
         return published
 
+    def _update_runtime(
+        self, task_id: str, mutator: Callable[[TaskRuntime], None]
+    ) -> TaskRuntime | None:
+        """Atomically re-read, mutate and write runtime under the store lock.
+
+        Reading outside ``write_runtime``'s lock loses concurrent heartbeat/stall
+        updates written between our read and write. Holding ``_runtime_lock``
+        across read-modify-write closes that window; ``write_runtime`` is told
+        the lock is already held so it does not re-acquire non-reentrant flock.
+        """
+        with self._store._runtime_lock(task_id):
+            runtime = self._store.read_runtime(task_id)
+            if is_terminal_status(runtime.status):
+                return None
+            mutator(runtime)
+            self._store.write_runtime(task_id, runtime, _lock_held=True)
+            return runtime
+
     def _mark_task_running(self, task_id: str) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "running"
+            runtime.updated_at = time.time()
+            runtime.heartbeat_at = runtime.updated_at
+            runtime.failure_reason = None
+
+        runtime = self._update_runtime(task_id, _apply)
+        if runtime is None:
             logger.debug(
-                "_mark_task_running: task {task_id} already terminal ({status}), skipping",
+                "_mark_task_running: task {task_id} already terminal, skipping",
                 task_id=task_id,
-                status=runtime.status,
             )
             return
-        runtime.status = "running"
-        runtime.updated_at = time.time()
-        runtime.heartbeat_at = runtime.updated_at
-        runtime.failure_reason = None
-        self._store.write_runtime(task_id, runtime)
         logger.debug(
             "_mark_task_running: task {task_id} marked running at {ts}",
             task_id=task_id,
@@ -983,28 +1002,27 @@ class BackgroundTaskManager:
         )
 
     def _mark_task_awaiting_approval(self, task_id: str, reason: str) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
-            return
-        runtime.status = "awaiting_approval"
-        runtime.updated_at = time.time()
-        runtime.failure_reason = reason
-        self._store.write_runtime(task_id, runtime)
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "awaiting_approval"
+            runtime.updated_at = time.time()
+            runtime.failure_reason = reason
+
+        self._update_runtime(task_id, _apply)
 
     def _mark_task_completed(self, task_id: str) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "completed"
+            runtime.updated_at = time.time()
+            runtime.finished_at = runtime.updated_at
+            runtime.failure_reason = None
+
+        runtime = self._update_runtime(task_id, _apply)
+        if runtime is None:
             logger.debug(
-                "_mark_task_completed: task {task_id} already terminal ({status}), skipping",
+                "_mark_task_completed: task {task_id} already terminal, skipping",
                 task_id=task_id,
-                status=runtime.status,
             )
             return
-        runtime.status = "completed"
-        runtime.updated_at = time.time()
-        runtime.finished_at = runtime.updated_at
-        runtime.failure_reason = None
-        self._store.write_runtime(task_id, runtime)
         logger.debug(
             "_mark_task_completed: task {task_id} marked completed "
             "at {finished_at} (started_at={started_at})",
@@ -1019,15 +1037,16 @@ class BackgroundTaskManager:
             track("background_task_completed", success=True, duration_s=duration)
 
     def _mark_task_failed(self, task_id: str, reason: str, *, brief: str | None = None) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "failed"
+            runtime.updated_at = time.time()
+            runtime.finished_at = runtime.updated_at
+            runtime.failure_reason = reason
+            runtime.failure_brief = brief
+
+        runtime = self._update_runtime(task_id, _apply)
+        if runtime is None:
             return
-        runtime.status = "failed"
-        runtime.updated_at = time.time()
-        runtime.finished_at = runtime.updated_at
-        runtime.failure_reason = reason
-        runtime.failure_brief = brief
-        self._store.write_runtime(task_id, runtime)
         from kimo_cli.telemetry import track
 
         if runtime.started_at and runtime.finished_at:
@@ -1040,16 +1059,17 @@ class BackgroundTaskManager:
             )
 
     def _mark_task_timed_out(self, task_id: str, reason: str) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "failed"
+            runtime.updated_at = time.time()
+            runtime.finished_at = runtime.updated_at
+            runtime.interrupted = True
+            runtime.timed_out = True
+            runtime.failure_reason = reason
+
+        runtime = self._update_runtime(task_id, _apply)
+        if runtime is None:
             return
-        runtime.status = "failed"
-        runtime.updated_at = time.time()
-        runtime.finished_at = runtime.updated_at
-        runtime.interrupted = True
-        runtime.timed_out = True
-        runtime.failure_reason = reason
-        self._store.write_runtime(task_id, runtime)
         from kimo_cli.telemetry import track
 
         if runtime.started_at and runtime.finished_at:
@@ -1062,15 +1082,16 @@ class BackgroundTaskManager:
             )
 
     def _mark_task_killed(self, task_id: str, reason: str) -> None:
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.status = "killed"
+            runtime.updated_at = time.time()
+            runtime.finished_at = runtime.updated_at
+            runtime.interrupted = True
+            runtime.failure_reason = reason
+
+        runtime = self._update_runtime(task_id, _apply)
+        if runtime is None:
             return
-        runtime.status = "killed"
-        runtime.updated_at = time.time()
-        runtime.finished_at = runtime.updated_at
-        runtime.interrupted = True
-        runtime.failure_reason = reason
-        self._store.write_runtime(task_id, runtime)
         from kimo_cli.telemetry import track
 
         if runtime.started_at and runtime.finished_at:

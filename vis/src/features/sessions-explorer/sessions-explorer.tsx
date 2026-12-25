@@ -44,18 +44,25 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     setDisplayCount(PAGE_SIZE);
   }, [search, sortMode, filterMode, grouped]);
 
+  const refreshSeqRef = useRef(0);
+
   const refreshSessions = async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const updated = await listSessions(true);
-      setSessions(updated);
+      if (seq === refreshSeqRef.current) setSessions(updated);
     } catch (err) {
       console.error(err);
+      throw err;
     }
   };
 
   useEffect(() => {
+    const seq = ++refreshSeqRef.current;
     listSessions()
-      .then(setSessions)
+      .then((updated) => {
+        if (seq === refreshSeqRef.current) setSessions(updated);
+      })
       .catch(console.error)
       .finally(() => setLoading(false));
   }, []);
@@ -92,7 +99,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     // Optimistic removal from local state
     setSessions((prev) => prev.filter((s) => s.session_id !== deletedSessionId));
     // Then refresh from server to ensure consistency
-    refreshSessions();
+    refreshSessions().catch(console.error);
   };
 
   const filtered = useMemo(() => {

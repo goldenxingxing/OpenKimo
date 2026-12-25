@@ -523,6 +523,12 @@ def create_app(
 
         @application.get("/{full_path:path}", include_in_schema=False)
         async def spa_fallback(full_path: str) -> Response:  # pyright: ignore[reportUnusedFunction]
+            # Unknown API routes must return a JSON 404, never the SPA shell.
+            if full_path == "api" or full_path.startswith("api/"):
+                from fastapi import HTTPException
+
+                raise HTTPException(status_code=404)
+
             # Serve real static files (JS, CSS, images, etc.) directly.
             #
             # `full_path` is the decoded request path, so `..` segments arrive

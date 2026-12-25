@@ -492,6 +492,8 @@ class SkillManager:
         state = self._load_state()
         disabled = set(state["disabled"])
         deleted = set(state["deleted"])
+        enabled_list = state.get("enabled")
+        enabled_set = set(enabled_list) if enabled_list is not None else None
         builtins = self._directories(self.builtin_dir)
         writable = self._directories(self.writable_dir)
         result: list[ManagedSkill] = []
@@ -503,6 +505,7 @@ class SkillManager:
             selected = override or builtin
             assert selected is not None
             name, description, category = self._describe(selected)
+            skey = state_key(name)
             is_deleted = key in deleted and override is None
             dependencies = self._dependencies(selected, installable=override is not None)
             result.append(
@@ -510,7 +513,12 @@ class SkillManager:
                     name=name,
                     description=description,
                     origin="builtin" if builtin else "user",
-                    enabled=key not in disabled and not is_deleted,
+                    enabled=(
+                        skey not in disabled
+                        and skey not in deleted
+                        and not is_deleted
+                        and (enabled_set is None or skey in enabled_set)
+                    ),
                     deleted=is_deleted,
                     modified=builtin is not None and override is not None,
                     files=self._files(selected),
@@ -582,11 +590,44 @@ class SkillManager:
             index[key] = name
         return index
 
+    def _lookup_rows(
+        self, skills: list[ManagedSkill]
+    ) -> dict[str, tuple[ManagedSkill, str, str | None]]:
+        """Index listed rows by directory key, state key, and displayed name.
+
+        ``skill.name`` comes from free-form frontmatter (for example ``写作助手``),
+        so it must never be passed through ``normalize_managed_skill_name``
+        unguarded. Returns ``alias -> (skill, state_key, directory_key)``.
+        """
+        dir_by_name: dict[str, str] = {}
+        for dkey, display_name in self.name_index().items():
+            dir_by_name.setdefault(display_name, dkey)
+
+        lookup: dict[str, tuple[ManagedSkill, str, str | None]] = {}
+        for skill in skills:
+            skey = state_key(skill.name)
+            dir_key = dir_by_name.get(skill.name)
+            entry = (skill, skey, dir_key)
+            aliases = {skill.name, skill.name.strip(), skey, skill.name.casefold()}
+            if dir_key is not None:
+                aliases.add(dir_key)
+            for alias in aliases:
+                lookup.setdefault(alias, entry)
+        return lookup
+
+    @staticmethod
+    def _lookup_candidates(name: str) -> tuple[str, ...]:
+        return (name, name.strip(), state_key(name), name.casefold())
+
     def get(self, name: str) -> ManagedSkill:
-        key = normalize_managed_skill_name(name)
-        for skill in self.list_skills():
-            if normalize_managed_skill_name(skill.name) == key:
-                return skill
+        lookup = self._lookup_rows(self.list_skills())
+        for candidate in self._lookup_candidates(name):
+            entry = lookup.get(candidate)
+            if entry is not None:
+                return entry[0]
+        # Unmatched names keep the original error contract: invalid managed
+        # syntax raises ValueError (HTTP 400), unknown valid names KeyError (404).
+        normalize_managed_skill_name(name)
         raise KeyError(name)
 
     def read_file(self, name: str, relative_path: str) -> str:
@@ -651,48 +692,67 @@ class SkillManager:
         failure halfway through leaves half of it applied. Here the whole batch
         lands in one revision.
         """
-        installed = {
-            normalize_managed_skill_name(skill.name): skill for skill in self.list_skills()
-        }
+        skills = self.list_skills()
+        lookup = self._lookup_rows(skills)
         keys: list[str] = []
+        dir_keys: list[str] = []
         missing: list[str] = []
         for name in names:
-            try:
-                key = normalize_managed_skill_name(name)
-            except ValueError:
+            entry = None
+            for candidate in self._lookup_candidates(name):
+                entry = lookup.get(candidate)
+                if entry is not None:
+                    break
+            if entry is None:
                 missing.append(name)
                 continue
-            if key not in installed:
-                missing.append(name)
-            elif key not in keys:
-                keys.append(key)
+            _skill, skey, dkey = entry
+            if skey not in keys:
+                keys.append(skey)
+            if dkey is not None and dkey not in dir_keys:
+                dir_keys.append(dkey)
 
         if action == "delete":
             # Drop the writable overrides first: the state write below is what
             # makes the deletion visible, so doing it last keeps a crash in the
             # middle from reporting skills as present when their files are gone.
-            for key in keys:
+            for key in dir_keys:
                 with self._mutation_lock(key):
                     writable = self._directories(self.writable_dir).get(key)
                     if writable:
                         shutil.rmtree(writable)
 
         with self._mutation_lock("state"):
+            had_state_file = self.state_file.is_file()
             state = self._load_state()
             disabled = set(state["disabled"])
             deleted = set(state["deleted"])
             batch = set(keys)
+            enabled = state.get("enabled")
             if action == "disable":
                 disabled |= batch
+                if enabled is not None:
+                    current = set(enabled)
+                    if not had_state_file:
+                        # Fresh install whose first persisted write is a bulk
+                        # disable: materialize the installed set into the
+                        # whitelist before removing the batch so unmentioned
+                        # skills are not switched off by a bulk-disable.
+                        current |= {state_key(skill.name) for skill in skills}
+                    state["enabled"] = sorted(current - batch)
             elif action == "enable":
                 disabled -= batch
                 deleted -= batch
+                if enabled is not None:
+                    state["enabled"] = sorted(set(enabled) | batch)
             else:
                 # Only built-ins are tombstoned; a user-installed skill is gone
                 # with its directory. Mirrors `delete`.
                 builtins = set(self._directories(self.builtin_dir))
-                deleted |= batch & builtins
+                deleted |= set(dir_keys) & builtins
                 disabled -= batch
+                if enabled is not None:
+                    state["enabled"] = sorted(set(enabled) - batch)
             state["disabled"] = sorted(disabled)
             state["deleted"] = sorted(deleted)
             self._save_state(state)

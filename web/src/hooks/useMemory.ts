@@ -170,21 +170,31 @@ export function useCandidates() {
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+  const mountedRef = useRef(true);
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
-      setCandidates(await listCandidates());
+      const data = await listCandidates();
+      if (seq !== requestSeq.current || !mountedRef.current) return;
+      setCandidates(data);
     } catch (e) {
+      if (seq !== requestSeq.current || !mountedRef.current) return;
       setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current && mountedRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     refresh();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [refresh]);
 
   const promote = useCallback(
@@ -210,21 +220,31 @@ export function usePersistentMemory() {
   const [entries, setEntries] = useState<PersistentEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+  const mountedRef = useRef(true);
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
-      setEntries(await listPersistent());
+      const data = await listPersistent();
+      if (seq !== requestSeq.current || !mountedRef.current) return;
+      setEntries(data);
     } catch (e) {
+      if (seq !== requestSeq.current || !mountedRef.current) return;
       setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current && mountedRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     refresh();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [refresh]);
 
   const add = useCallback(
@@ -258,21 +278,31 @@ export function useRecentSummaries(limit = 50) {
   const [items, setItems] = useState<RecentSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+  const mountedRef = useRef(true);
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
-      setItems(await listRecent(limit));
+      const data = await listRecent(limit);
+      if (seq !== requestSeq.current || !mountedRef.current) return;
+      setItems(data);
     } catch (e) {
+      if (seq !== requestSeq.current || !mountedRef.current) return;
       setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current && mountedRef.current) setLoading(false);
     }
   }, [limit]);
 
   useEffect(() => {
+    mountedRef.current = true;
     refresh();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [refresh]);
 
   return { items, loading, error, refresh };

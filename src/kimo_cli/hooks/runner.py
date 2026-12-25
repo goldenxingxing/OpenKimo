@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import signal
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -66,10 +67,15 @@ async def run_hook(
             # an encoding or pipe error used to leave the hook running with open
             # pipes. ``communicate`` on the success path has already reaped it.
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
+                with contextlib.suppress(OSError):
                     if os.name == "posix":
                         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     else:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            check=False,
+                        )
                         proc.kill()
                 with contextlib.suppress(asyncio.CancelledError):
                     await proc.wait()

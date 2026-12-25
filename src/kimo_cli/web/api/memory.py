@@ -420,6 +420,16 @@ def _load_context_messages(path: Path) -> list[Message]:
     return out
 
 
+def _summary_from_compaction_result(result: Any) -> str:
+    """Extract summary text only when compaction actually produced a summary.
+
+    Delegates to ``archivist.summary_from_compaction_result``, which returns
+    ``""`` on a no-op compaction result so callers fall back to
+    ``raw_tail_summary`` instead of archiving only the first message.
+    """
+    return summary_from_compaction_result(result)
+
+
 async def _summarize_via_llm(history: list[Message]) -> str:
     """Run a one-shot SimpleCompaction over ``history`` and return summary text.
 
@@ -432,7 +442,11 @@ async def _summarize_via_llm(history: list[Message]) -> str:
     from kimo_cli.llm import create_llm
     from kimo_cli.soul.compaction import SimpleCompaction
 
-    config = await asyncio.to_thread(load_config)
+    try:
+        config = await asyncio.to_thread(load_config)
+    except Exception:
+        logger.warning("memory archive: load_config failed", exc_info=True)
+        return ""
     model_name = config.default_model
     if not model_name or model_name not in config.models:
         return ""
@@ -447,12 +461,12 @@ async def _summarize_via_llm(history: list[Message]) -> str:
     except Exception:
         logger.warning("memory archive: oauth refresh failed", exc_info=True)
 
-    llm = create_llm(provider_config, model_config, oauth=oauth)
-    if llm is None:
-        return ""
     try:
+        llm = create_llm(provider_config, model_config, oauth=oauth)
+        if llm is None:
+            return ""
         result = await SimpleCompaction().compact(history, llm)
-        return summary_from_compaction_result(result)
+        return _summary_from_compaction_result(result)
     except Exception:
         logger.warning("memory archive: LLM summary failed", exc_info=True)
         return ""

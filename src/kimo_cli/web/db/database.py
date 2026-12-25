@@ -7,6 +7,7 @@ import os
 import secrets
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
@@ -91,6 +92,28 @@ def db_session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _write_initial_admin_credential(credential_path: Path, password: str) -> None:
+    """Atomically write (or overwrite) the initial admin credential file at 0600.
+
+    The documented recovery flow deletes ``users.db`` to rebuild the admin
+    account, which leaves the previous ``initial-admin-password.txt`` behind.
+    Exclusive creation (``O_EXCL``) crashed startup with ``FileExistsError``;
+    replacing via a fresh 0600 temp file guarantees the password on disk is
+    the plaintext matching the admin hash inserted into this fresh database.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=credential_path.parent, prefix=f".{credential_path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{password}\n")
+        os.replace(tmp_path, credential_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
 def init_db() -> None:
     """Initialize the database schema and create the default admin account.
 
@@ -120,13 +143,7 @@ def init_db() -> None:
                 # print the credential there. Store it once in a 0600 file and
                 # announce only the path.
                 credential_path = _get_share_dir() / "initial-admin-password.txt"
-                fd = os.open(
-                    credential_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600,
-                )
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(f"{initial_password}\n")
+                _write_initial_admin_credential(credential_path, initial_password)
                 print(
                     "KIMO_INITIAL_ADMIN_PASSWORD not set; generated a random password "
                     "for the initial 'admin' account and stored it with mode 0600 at "

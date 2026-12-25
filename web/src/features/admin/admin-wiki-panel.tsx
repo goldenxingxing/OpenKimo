@@ -162,6 +162,7 @@ export function AdminWikiPanel() {
   const loadPage = useCallback(async (path: string) => {
     const request = ++pageRequest.current;
     setPageLoading(true);
+    setPage(null);
     setPageError(null);
     try {
       const loaded = await getWikiPage(path);
@@ -291,6 +292,7 @@ export function AdminWikiPanel() {
 
   const handleSave = useCallback(async () => {
     if (!draft) return;
+    if (draft.mode === "edit" && (!page || page.path !== selected)) return;
     const slug = draft.slug.trim();
     if (!isValidSlug(slug)) {
       toast.error(t("errors.invalidSlug"));
@@ -324,10 +326,10 @@ export function AdminWikiPanel() {
     } finally {
       setSaving(false);
     }
-  }, [draft, afterWrite, t]);
+  }, [draft, page, selected, afterWrite, t]);
 
   const handleDelete = useCallback(async () => {
-    if (!page) return;
+    if (!page || page.path !== selected) return;
     setDeleting(true);
     try {
       await deleteWikiPage(page.path, page.revision);
@@ -344,7 +346,7 @@ export function AdminWikiPanel() {
     } finally {
       setDeleting(false);
     }
-  }, [page, afterWrite, t]);
+  }, [page, selected, afterWrite, t]);
 
   const pages = useMemo(() => {
     const all = overview?.pages ?? [];
@@ -545,7 +547,13 @@ export function AdminWikiPanel() {
                       <Button
                         size="sm"
                         onClick={handleSave}
-                        disabled={saving || !draft.title.trim() || !draft.body.trim() || !dirty}
+                        disabled={
+                          saving ||
+                          !draft.title.trim() ||
+                          !draft.body.trim() ||
+                          !dirty ||
+                          (draft.mode === "edit" && (!page || page.path !== selected))
+                        }
                         className="gap-2"
                       >
                         {saving ? (
@@ -670,7 +678,7 @@ export function AdminWikiPanel() {
                 </div>
               ) : pageError ? (
                 <p className="text-sm text-destructive">{pageError}</p>
-              ) : page ? (
+              ) : page && page.path === selected ? (
                 <div className="flex flex-col gap-4">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">

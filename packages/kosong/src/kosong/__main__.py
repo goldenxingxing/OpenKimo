@@ -24,15 +24,28 @@ class BashTool(CallableTool2[BashToolParams]):
     name: str = "Bash"
     description: str = "Execute a bash command."
     params: type[BashToolParams] = BashToolParams
+    timeout: float = 60.0
 
     async def __call__(self, params: BashToolParams) -> ToolReturnValue:
         # Execute directly without a shell to avoid shell-operator injection.
+        # Never inherit the REPL's stdin, and bound runtime so blocking commands
+        # cannot hang the agent loop.
         proc = await asyncio.create_subprocess_exec(
             *shlex.split(params.command),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return ToolError(
+                output="",
+                message=f"Command timed out after {self.timeout} seconds",
+                brief="Bash command timed out.",
+            )
         stdout_text = stdout.decode().strip()
         stderr_text = stderr.decode().strip()
         output_text = "\n".join(filter(None, [stdout_text, stderr_text]))

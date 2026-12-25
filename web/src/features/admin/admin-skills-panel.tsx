@@ -123,6 +123,7 @@ export function AdminSkillsPanel() {
   const [skills, setSkills] = useState<ManagedSkill[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
   const [editing, setEditing] = useState<ManagedSkill | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ManagedSkill | null>(null);
   const [bulkBusy, setBulkBusy] = useState<string | null>(null);
@@ -139,6 +140,7 @@ export function AdminSkillsPanel() {
   const [usageError, setUsageError] = useState<string | null>(null);
   const [days, setDays] = useState<number>(30);
   const [sortMode, setSortMode] = useState<SkillSortMode>("most-used");
+  const usageRequestRef = useRef(0);
 
   useEffect(() => {
     writeExpandedCategories(expandedCategories);
@@ -156,11 +158,16 @@ export function AdminSkillsPanel() {
   }, [t]);
 
   const loadUsage = useCallback(async () => {
+    const requestId = usageRequestRef.current + 1;
+    usageRequestRef.current = requestId;
     setUsageLoading(true);
     setUsageError(null);
     try {
-      setUsage(await getSkillUsage(days));
+      const report = await getSkillUsage(days);
+      if (requestId !== usageRequestRef.current) return;
+      setUsage(report);
     } catch (error) {
+      if (requestId !== usageRequestRef.current) return;
       // Deliberately an inline banner rather than toast.error (the convention
       // elsewhere in this panel): a stats scan that keeps failing must not spam
       // toasts or get in the way of managing skills.
@@ -168,7 +175,7 @@ export function AdminSkillsPanel() {
         error instanceof Error ? error.message : t("toasts.usageLoadFailed"),
       );
     } finally {
-      setUsageLoading(false);
+      if (requestId === usageRequestRef.current) setUsageLoading(false);
     }
   }, [days, t]);
 
@@ -208,6 +215,8 @@ export function AdminSkillsPanel() {
 
   const runAction = useCallback(
     async (skill: ManagedSkill, action: "enable" | "disable" | "restore") => {
+      if (busyRef.current !== null) return;
+      busyRef.current = skill.name;
       setBusy(skill.name);
       try {
         await skillAction(skill.name, action);
@@ -216,6 +225,7 @@ export function AdminSkillsPanel() {
       } catch (error) {
         toast.error(error instanceof Error ? error.message : t("toasts.updateFailed"));
       } finally {
+        busyRef.current = null;
         setBusy(null);
       }
     },
@@ -231,6 +241,7 @@ export function AdminSkillsPanel() {
         const result = await bulkSkillAction(names, action);
         // The response carries the refreshed list, so no reload round-trip.
         setSkills(result.skills);
+        if (action === "delete") await loadUsage();
         setBulkDeleteTarget(null);
         toast.success(
           t(BULK_KEYS[action].done, {
@@ -247,11 +258,13 @@ export function AdminSkillsPanel() {
         setBulkBusy(null);
       }
     },
-    [t, translateCategory],
+    [t, translateCategory, loadUsage],
   );
 
   const installDependencies = useCallback(
     async (skill: ManagedSkill) => {
+      if (busyRef.current !== null) return;
+      busyRef.current = skill.name;
       setBusy(skill.name);
       try {
         await installSkillDependencies(skill.name);
@@ -263,6 +276,7 @@ export function AdminSkillsPanel() {
           { duration: 10000 },
         );
       } finally {
+        busyRef.current = null;
         setBusy(null);
       }
     },
@@ -270,6 +284,8 @@ export function AdminSkillsPanel() {
   );
 
   const beginEdit = useCallback(async (skill: ManagedSkill) => {
+    if (busyRef.current !== null) return;
+    busyRef.current = skill.name;
     setBusy(skill.name);
     try {
       setContent(await readSkillMd(skill.name));
@@ -277,12 +293,14 @@ export function AdminSkillsPanel() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("toasts.readFailed"));
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   }, [t]);
 
   const saveEdit = useCallback(async () => {
-    if (!editing) return;
+    if (!editing || busyRef.current !== null) return;
+    busyRef.current = editing.name;
     setBusy(editing.name);
     try {
       await updateSkillMd(editing.name, content);
@@ -292,12 +310,15 @@ export function AdminSkillsPanel() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("toasts.saveFailed"));
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   }, [content, editing, load, t]);
 
   const remove = useCallback(
     async (skill: ManagedSkill) => {
+      if (busyRef.current !== null) return;
+      busyRef.current = skill.name;
       setBusy(skill.name);
       try {
         await deleteSkill(skill.name);
@@ -308,6 +329,7 @@ export function AdminSkillsPanel() {
       } catch (error) {
         toast.error(error instanceof Error ? error.message : t("toasts.deleteFailed"));
       } finally {
+        busyRef.current = null;
         setBusy(null);
       }
     },
@@ -316,6 +338,8 @@ export function AdminSkillsPanel() {
 
   const upload = useCallback(
     async (file: File) => {
+      if (busyRef.current !== null) return;
+      busyRef.current = "__upload__";
       setBusy("__upload__");
       try {
         await uploadSkill(file);
@@ -331,6 +355,7 @@ export function AdminSkillsPanel() {
           toast.error(error instanceof Error ? error.message : t("toasts.uploadFailed"));
         }
       } finally {
+        busyRef.current = null;
         setBusy(null);
         if (fileInput.current) fileInput.current.value = "";
       }
@@ -339,7 +364,8 @@ export function AdminSkillsPanel() {
   );
 
   const replace = useCallback(async () => {
-    if (!replaceFile) return;
+    if (!replaceFile || busyRef.current !== null) return;
+    busyRef.current = "__upload__";
     setBusy("__upload__");
     try {
       await uploadSkill(replaceFile, true);
@@ -349,6 +375,7 @@ export function AdminSkillsPanel() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("toasts.replaceFailed"));
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   }, [load, replaceFile, t]);
@@ -447,7 +474,7 @@ export function AdminSkillsPanel() {
             {needsDependencies && skill.dependencies?.installable && !skill.deleted && (
               <Button
                 size="sm"
-                disabled={busy === skill.name}
+                disabled={busy !== null}
                 onClick={() => installDependencies(skill)}
               >
                 {busy === skill.name ? (
@@ -462,7 +489,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy === skill.name}
+                disabled={busy !== null}
                 onClick={() => beginEdit(skill)}
               >
                 <FilePenLine className="mr-1 size-3.5" />
@@ -473,7 +500,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy === skill.name}
+                disabled={busy !== null}
                 onClick={() => runAction(skill, skill.enabled ? "disable" : "enable")}
               >
                 {skill.enabled ? t("card.disable") : t("card.enable")}
@@ -483,7 +510,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy === skill.name}
+                disabled={busy !== null}
                 onClick={() => runAction(skill, "restore")}
               >
                 <RotateCcw className="mr-1 size-3.5" />
@@ -494,7 +521,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="destructive"
                 size="sm"
-                disabled={busy === skill.name}
+                disabled={busy !== null}
                 onClick={() => setDeleteTarget(skill)}
               >
                 <Trash2 className="mr-1 size-3.5" />
@@ -695,7 +722,7 @@ export function AdminSkillsPanel() {
         </Button>
         <Button
           size="sm"
-          disabled={busy === "__upload__"}
+          disabled={busy !== null}
           onClick={() => fileInput.current?.click()}
         >
           {busy === "__upload__" ? (

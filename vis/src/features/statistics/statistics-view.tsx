@@ -40,41 +40,38 @@ const CHART_PAD_X = 40;
 const CHART_PAD_TOP = 12;
 const CHART_PAD_BOTTOM = 24;
 
-function DailyUsageChart({
+export function DailyUsageChart({
   daily,
 }: {
   daily: AggregateStats["daily_usage"];
 }) {
   if (daily.length === 0) return null;
 
-  const maxSessions = Math.max(1, ...daily.map((d) => d.sessions));
-  const maxTurns = Math.max(1, ...daily.map((d) => d.turns));
+  const maxY = Math.max(1, ...daily.map((d) => Math.max(d.sessions, d.turns)));
 
   const innerW = CHART_WIDTH - CHART_PAD_X * 2;
   const innerH = CHART_HEIGHT - CHART_PAD_TOP - CHART_PAD_BOTTOM;
 
   const toX = (i: number) =>
     CHART_PAD_X + (daily.length > 1 ? (i / (daily.length - 1)) * innerW : innerW / 2);
-  const toYSessions = (v: number) =>
-    CHART_PAD_TOP + (1 - v / maxSessions) * innerH;
-  const toYTurns = (v: number) =>
-    CHART_PAD_TOP + (1 - v / maxTurns) * innerH;
+  const toY = (v: number) =>
+    CHART_PAD_TOP + (1 - v / maxY) * innerH;
 
   // Sessions line
   const sessionsPath = daily
-    .map((d, i) => `${i === 0 ? "M" : "L"} ${toX(i)} ${toYSessions(d.sessions)}`)
+    .map((d, i) => `${i === 0 ? "M" : "L"} ${toX(i)} ${toY(d.sessions)}`)
     .join(" ");
 
   // Turns line
   const turnsPath = daily
-    .map((d, i) => `${i === 0 ? "M" : "L"} ${toX(i)} ${toYTurns(d.turns)}`)
+    .map((d, i) => `${i === 0 ? "M" : "L"} ${toX(i)} ${toY(d.turns)}`)
     .join(" ");
 
   // Sessions area fill
   const sessionsArea =
     sessionsPath +
-    ` L ${toX(daily.length - 1)} ${toYSessions(0)}` +
-    ` L ${toX(0)} ${toYSessions(0)} Z`;
+    ` L ${toX(daily.length - 1)} ${toY(0)}` +
+    ` L ${toX(0)} ${toY(0)} Z`;
 
   // X-axis labels: show ~5 evenly spaced dates
   const labelCount = Math.min(5, daily.length);
@@ -128,7 +125,7 @@ function DailyUsageChart({
           fontSize={8}
           textAnchor="end"
         >
-          {maxSessions}
+          {maxY}
         </text>
         <text
           x={CHART_PAD_X - 4}
@@ -160,7 +157,7 @@ function DailyUsageChart({
             <circle
               key={i}
               cx={toX(i)}
-              cy={toYSessions(d.sessions)}
+              cy={toY(d.sessions)}
               r={2}
               className="fill-blue-500"
             />

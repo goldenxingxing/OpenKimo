@@ -86,10 +86,14 @@ export function useTheme(): UseThemeResult {
     root.classList.toggle("dark", theme === "dark");
     root.style.colorScheme = theme;
 
-    if (hasUserPreference) {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } else {
-      window.localStorage.removeItem(THEME_STORAGE_KEY);
+    try {
+      if (hasUserPreference) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      } else {
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
+      }
+    } catch {
+      // Storage can be blocked in private browsing / sandboxed iframes.
     }
   }, [theme, hasUserPreference]);
 

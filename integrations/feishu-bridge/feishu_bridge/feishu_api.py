@@ -17,6 +17,18 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://open.feishu.cn/open-apis"
+# 飞书单条文本上限约 150KB（UTF-8 字节），留余量按 140KB 字节截断。
+_MAX_TEXT_BYTES = 140_000
+
+
+class FeishuAPIError(RuntimeError):
+    """飞书 OpenAPI 返回非 2xx 响应（异常信息含状态码与响应正文摘要）。"""
+
+
+async def _raise_for_non_2xx(resp: aiohttp.ClientResponse, action: str) -> None:
+    if not 200 <= resp.status < 300:
+        body = (await resp.text())[:500]
+        raise FeishuAPIError(f"{action}: HTTP {resp.status}, body={body}")
 
 
 class FeishuAPI:
@@ -41,6 +53,7 @@ class FeishuAPI:
                     },
                 ) as resp,
             ):
+                await _raise_for_non_2xx(resp, "tenant_access_token 获取失败")
                 data = await resp.json()
                 if data.get("code") != 0:
                     raise RuntimeError(f"tenant_access_token 获取失败: {data.get('msg')}")
@@ -73,11 +86,14 @@ class FeishuAPI:
             return await resp.read()
 
     async def reply_text(self, message_id: str, text: str) -> None:
-        """回复指定消息（文本）。超长自动截断（飞书单条上限约 150KB）。"""
+        """回复指定消息（文本）。超长按 UTF-8 字节自动截断（飞书单条上限约 150KB）。"""
         token = await self.tenant_token()
+        raw = text.encode("utf-8")
+        if len(raw) > _MAX_TEXT_BYTES:
+            text = raw[:_MAX_TEXT_BYTES].decode("utf-8", errors="ignore")
         payload = {
             "msg_type": "text",
-            "content": _json_dumps({"text": text[:140000]}),
+            "content": _json_dumps({"text": text}),
         }
         async with (
             aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as sess,
@@ -87,9 +103,15 @@ class FeishuAPI:
                 json=payload,
             ) as resp,
         ):
+            try:
+                await _raise_for_non_2xx(resp, "回复失败")
+            except FeishuAPIError as e:
+                logger.warning("[feishu] %s", e)
+                raise
             data = await resp.json()
             if data.get("code") != 0:
                 logger.warning("[feishu] 回复失败: %s", data.get("msg"))
+                raise FeishuAPIError(f"回复失败: code={data.get('code')}, msg={data.get('msg')}")
 
 
 def _json_dumps(obj: dict) -> str:

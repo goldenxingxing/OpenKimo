@@ -347,11 +347,16 @@ class ACPServer:
                 logger.warning("Failed to close session after setup error: {error}", error=exc)
             raise
 
-        previous = self.sessions.get(session.id)
-        self.sessions[session.id] = (acp_session, model_id_conv)
-        if previous is not None:
-            await previous[0].close()
+        # Do not register in ``self.sessions`` yet: prompt/cancel do not hold the
+        # per-session lock, so exposing the session before history replay finishes
+        # would let them operate on a half-replayed ``_turn_state``.
         return acp_session, model_id_conv
+
+    async def _register_session(self, acp_session: ACPSession, model_id_conv: _ModelIDConv) -> None:
+        previous = self.sessions.get(acp_session.id)
+        self.sessions[acp_session.id] = (acp_session, model_id_conv)
+        if previous is not None and previous[0] is not acp_session:
+            await previous[0].close()
 
     async def load_session(
         self, cwd: str, session_id: str, mcp_servers: list[MCPServer] | None = None, **kwargs: Any
@@ -367,14 +372,13 @@ class ACPServer:
                 logger.warning("Session already loaded: {id}", id=session_id)
                 return
 
-            acp_session, _ = await self._setup_session(cwd, session_id, mcp_servers)
+            acp_session, model_id_conv = await self._setup_session(cwd, session_id, mcp_servers)
             try:
                 await acp_session.replay_history(acp_session.cli.soul.runtime.session.wire_file)
             except BaseException:
                 # ``BaseException`` so a cancelled replay also releases the CLI; the
                 # exception is re-raised unconditionally. Closing must not mask it,
                 # hence the nested guard around ``close()`` itself.
-                self.sessions.pop(session_id, None)
                 try:
                     await acp_session.close()
                 except Exception as exc:
@@ -384,6 +388,7 @@ class ACPServer:
                         error=exc,
                     )
                 raise
+            await self._register_session(acp_session, model_id_conv)
 
     async def resume_session(
         self, cwd: str, session_id: str, mcp_servers: list[MCPServer] | None = None, **kwargs: Any
@@ -397,7 +402,7 @@ class ACPServer:
         lock = self._lock_for_session(session_id)
         async with lock:
             if session_id not in self.sessions:
-                acp_session, _ = await self._setup_session(cwd, session_id, mcp_servers)
+                acp_session, model_id_conv = await self._setup_session(cwd, session_id, mcp_servers)
                 # Same replay as load_session: a resumed session must show its
                 # persisted wire history, not a blank conversation.
                 wire_path = getattr(
@@ -410,7 +415,6 @@ class ACPServer:
                     try:
                         await acp_session.replay_history(wire_path)
                     except BaseException:
-                        self.sessions.pop(session_id, None)
                         try:
                             await acp_session.close()
                         except Exception as exc:
@@ -420,6 +424,7 @@ class ACPServer:
                                 error=exc,
                             )
                         raise
+                await self._register_session(acp_session, model_id_conv)
 
             acp_session, model_id_conv = self.sessions[session_id]
             config = acp_session.cli.soul.runtime.config
@@ -518,6 +523,13 @@ class ACPServer:
         if model_id_conv == current_model_id:
             return
 
+        if getattr(acp_session, "_turn_state", None) is not None:
+            # Replacing runtime.llm mid-turn would make later steps of the same
+            # turn pick up the new model. Mirror prompt()'s busy-turn rejection.
+            raise acp.RequestError.internal_error(
+                {"error": "Cannot switch model while a prompt is in progress for this session"}
+            )
+
         new_provider = config.providers.get(new_model.provider)
         if new_provider is None:
             logger.error(
@@ -538,26 +550,27 @@ class ACPServer:
             raise acp.RequestError.invalid_params(
                 {"model_id": "Model could not be initialized from its configuration"}
             )
-        cli_instance.soul.runtime.llm = new_llm
-        # Keep the session's recorded model in sync. Every early return below
-        # (including the non-default config path) still means the switch
-        # happened; leaving the old id here makes a later resume report it.
-        self.sessions[session_id] = (acp_session, model_id_conv)
-
-        config.default_model = model_id_conv.model_key
-        config.default_thinking = model_id_conv.thinking
+        # Persist first so a failed save leaves in-memory state (and the
+        # early-return comparison on retry) still pointing at the old model.
         if not config.is_from_default_location:
             logger.warning(
                 "Refusing to persist model selection: config is not from the default location"
             )
-            return
-        # Disk I/O, off the event loop — this handler runs on the JSON-RPC
-        # dispatch task every other request shares.
-        async with self._config_persist_lock:
-            config_for_save = await asyncio.to_thread(load_config)
-            config_for_save.default_model = model_id_conv.model_key
-            config_for_save.default_thinking = model_id_conv.thinking
-            await asyncio.to_thread(save_config, config_for_save)
+        else:
+            # Disk I/O, off the event loop — this handler runs on the JSON-RPC
+            # dispatch task every other request shares.
+            async with self._config_persist_lock:
+                config_for_save = await asyncio.to_thread(load_config)
+                config_for_save.default_model = model_id_conv.model_key
+                config_for_save.default_thinking = model_id_conv.thinking
+                await asyncio.to_thread(save_config, config_for_save)
+
+        cli_instance.soul.runtime.llm = new_llm
+        # Keep the session's recorded model in sync; leaving the old id here
+        # makes a later resume report it.
+        self.sessions[session_id] = (acp_session, model_id_conv)
+        config.default_model = model_id_conv.model_key
+        config.default_thinking = model_id_conv.thinking
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> acp.AuthenticateResponse | None:
         """

@@ -38,6 +38,8 @@ type FormState = {
   favicon: string | null;
 };
 
+const DATA_URL_MIME_PREFIX = /^data:[^;]*;/;
+
 const EMPTY_FORM: FormState = {
   brand_name: "",
   version: "",
@@ -67,10 +69,15 @@ function broadcastBrandingUpdate() {
 
 function handleFileUpload(
   file: File,
-  options: { maxSizeKB: number; accept: string[] },
+  options: { maxSizeKB: number; accept: string[]; extensions?: string[] },
   onResult: (dataUrl: string) => void,
 ) {
-  if (!options.accept.includes(file.type)) {
+  const lowerName = file.name.toLowerCase();
+  const extAllowed = options.extensions?.some((e) => lowerName.endsWith(e)) ?? false;
+  const typeAccepted =
+    options.accept.includes(file.type) ||
+    (extAllowed && (file.type === "" || file.type === "application/octet-stream"));
+  if (!typeAccepted) {
     toast.error(i18n.t("admin:branding.unsupportedFormat", { type: file.type }));
     return;
   }
@@ -80,7 +87,20 @@ function handleFileUpload(
   }
   const reader = new FileReader();
   reader.onload = () => {
-    onResult(reader.result as string);
+    let dataUrl = reader.result as string;
+    // Backend favicon pattern expects image/x-icon for ICO data URLs.
+    if (
+      options.accept.includes("image/x-icon") &&
+      (file.type === "" ||
+        file.type === "application/octet-stream" ||
+        file.type === "image/vnd.microsoft.icon")
+    ) {
+      dataUrl = dataUrl.replace(DATA_URL_MIME_PREFIX, "data:image/x-icon;");
+    }
+    onResult(dataUrl);
+  };
+  reader.onerror = () => {
+    toast.error(i18n.t("admin:branding.loadFailed"));
   };
   reader.readAsDataURL(file);
 }
@@ -326,14 +346,23 @@ export function AdminBrandingPanel() {
             <input
               ref={faviconInputRef}
               type="file"
-              accept="image/x-icon,image/png,image/svg+xml"
+              accept=".ico,image/x-icon,image/vnd.microsoft.icon,image/png,image/svg+xml"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) {
                   handleFileUpload(
                     file,
-                    { maxSizeKB: 256, accept: ["image/x-icon", "image/png", "image/svg+xml"] },
+                    {
+                      maxSizeKB: 256,
+                      accept: [
+                        "image/x-icon",
+                        "image/vnd.microsoft.icon",
+                        "image/png",
+                        "image/svg+xml",
+                      ],
+                      extensions: [".ico"],
+                    },
                     (dataUrl) => updateField("favicon", dataUrl),
                   );
                 }

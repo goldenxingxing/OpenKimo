@@ -47,7 +47,7 @@ export const PromptToolbar = memo(function PromptToolbarComponent({
   const todoItems = useToolEventsStore((s) => s.todoItems);
   const todoStale = useToolEventsStore((s) => s.todoStale);
   const [activeTab, setActiveTab] = useState<TabId | null>(null);
-  const prevQueueLenRef = useRef(0);
+  const prevQueueLenRef = useRef(queue.length);
 
   const hasBgTasks = backgroundTasks.length > 0;
   const hasQueue = queue.length > 0;
