@@ -718,6 +718,7 @@ class TestEventPropertyCorrectness:
         runtime = TaskRuntime(status="running", started_at=None)
         mock_store = MagicMock()
         mock_store.read_runtime.return_value = runtime
+        mock_store.update_runtime.side_effect = lambda _task_id, mutator: mutator(runtime)
 
         manager = object.__new__(BackgroundTaskManager)
         manager._store = mock_store
@@ -757,6 +758,7 @@ class TestEventPropertyCorrectness:
         runtime = TaskRuntime(status="running", started_at=None)
         mock_store = MagicMock()
         mock_store.read_runtime.return_value = runtime
+        mock_store.update_runtime.side_effect = lambda _task_id, mutator: mutator(runtime)
 
         manager = object.__new__(BackgroundTaskManager)
         manager._store = mock_store
