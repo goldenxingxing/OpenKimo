@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shlex
+import signal
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
@@ -145,12 +147,19 @@ class _BackgroundCompletionWatcher:
         assert self._event is not None
         bg_wait_task = asyncio.create_task(self._event.wait())
 
-        done, _ = await asyncio.wait(
-            [idle_task, bg_wait_task],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for t in (idle_task, bg_wait_task):
-            if t not in done:
+        done: set[asyncio.Task[Any]] = set()
+        try:
+            done, _ = await asyncio.wait(
+                [idle_task, bg_wait_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            # Reclaim child tasks on every exit path (including cancellation
+            # while blocked here) so no orphaned reader steals the next user
+            # prompt event from the shared idle queue.
+            for t in (idle_task, bg_wait_task):
+                if t.done():
+                    continue
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await t
@@ -200,6 +209,12 @@ class Shell:
         self._running_interrupt_handler: Callable[[], None] | None = None
         self._active_approval_sink: Any | None = None
         self._pending_approval_requests = deque[ApprovalRequest]()
+        # Per-view ApprovalRequest objects forwarded to the active sink, plus
+        # the tasks bridging them to the approval runtime. Tracked by request
+        # id so external resolutions can resolve them and view close can retire
+        # them instead of leaving orphaned bridges behind.
+        self._sink_forwarded_requests: dict[str, ApprovalRequest] = {}
+        self._sink_approval_bridge_tasks: dict[str, asyncio.Task[Any]] = {}
         self._current_prompt_approval_request: ApprovalRequest | None = None
         self._approval_modal: ApprovalPromptDelegate | None = None
         self._last_approval_activity_at: float | None = None
@@ -337,8 +352,8 @@ class Shell:
             # router until the shell decides whether the next prompt should
             # wait for a blocking action or stay live during an agent run.
             await resume_prompt.wait()
-            ensure_tty_sane()
             try:
+                ensure_tty_sane()
                 ensure_new_line()
                 user_input = await prompt_session.prompt_next()
             except KeyboardInterrupt:
@@ -377,15 +392,23 @@ class Shell:
                 await idle_events.put(_PromptEvent(kind="error"))
                 return
 
-            if prompt_session.last_submission_was_running:  # noqa: SIM102
-                if self._running_input_handler is not None:
-                    if user_input:
-                        self._running_input_handler(user_input)
-                    continue
-                # Handler already unbound — fall through to idle path.
+            try:
+                if prompt_session.last_submission_was_running:  # noqa: SIM102
+                    if self._running_input_handler is not None:
+                        if user_input:
+                            self._running_input_handler(user_input)
+                        continue
+                    # Handler already unbound — fall through to idle path.
 
-            resume_prompt.clear()
-            await idle_events.put(_PromptEvent(kind="input", user_input=user_input))
+                resume_prompt.clear()
+                await idle_events.put(_PromptEvent(kind="input", user_input=user_input))
+            except Exception:
+                # A failing dispatch must wake the shell with an error event
+                # instead of silently killing the only prompt reader.
+                logger.exception("Prompt router crashed")
+                resume_prompt.clear()
+                await idle_events.put(_PromptEvent(kind="error"))
+                return
 
     async def run(self, command: str | None = None) -> bool:
         _run_start_time = time.monotonic()
@@ -410,7 +433,7 @@ class Shell:
             try:
                 return await self.run_soul_command(command)
             finally:
-                self._cancel_background_tasks()
+                await self._cancel_background_tasks_and_wait()
 
         _print_welcome_info(self.soul.name or "OpenKimo", self._welcome_info)
 
@@ -530,6 +553,17 @@ class Shell:
             prompt_task = asyncio.create_task(
                 self._route_prompt_events(prompt_session, idle_events, resume_prompt)
             )
+
+            def _on_prompt_task_done(task: asyncio.Task[None]) -> None:
+                # The router normally reports its own failure via idle_events.
+                # If it ever dies unexpectedly, wake the main loop instead of
+                # leaving it blocked on a queue nobody feeds anymore.
+                if task.cancelled() or task.exception() is None:
+                    return
+                logger.error("Prompt router exited unexpectedly")
+                idle_events.put_nowait(_PromptEvent(kind="error"))
+
+            prompt_task.add_done_callback(_on_prompt_task_done)
             background_autotrigger_armed = False
             # The interactive shell and the wire server gate the same feature:
             # a completed background task may auto-follow-up only when the
@@ -553,6 +587,8 @@ class Shell:
             deferred_for_approval = False
             try:
                 while True:
+                    approval_active = self._approval_activity_in_flight()
+                    approval_grace = self._approval_grace_remaining_s()
                     if deferred_bg_trigger and deferred_for_approval:
                         # Approval-related deferral: do not re-check on a timer
                         # (the grace window can expire while the user is still
@@ -560,14 +596,16 @@ class Shell:
                         # notification survives until the user has spoken.
                         result = await idle_events.get()
                     elif deferred_bg_trigger and not self._should_defer_background_auto_trigger(
-                        prompt_session, self._approval_activity_in_flight()
+                        prompt_session, approval_active, approval_grace
                     ):
                         result = None
                     elif deferred_bg_trigger:
                         result = await self._wait_for_input_or_activity(
                             prompt_session,
                             idle_events,
-                            timeout_s=self._background_auto_trigger_timeout_s(prompt_session),
+                            timeout_s=self._background_auto_trigger_timeout_s(
+                                prompt_session, approval_grace
+                            ),
                         )
                     else:
                         bg_watcher.clear()
@@ -579,7 +617,7 @@ class Shell:
                     if result is None:
                         approval_active = self._approval_activity_in_flight()
                         if self._should_defer_background_auto_trigger(
-                            prompt_session, approval_active
+                            prompt_session, approval_active, self._approval_grace_remaining_s()
                         ):
                             deferred_bg_trigger = True
                             deferred_for_approval = approval_active
@@ -673,7 +711,16 @@ class Shell:
                     )
                     action = classify_input(input_text, is_streaming=False)
                     if action.kind == InputAction.BTW and isinstance(self.soul, KimoSoul):
-                        await self._run_btw_modal(action.args, prompt_session)
+                        try:
+                            await self._run_btw_modal(action.args, prompt_session)
+                        except CwdLostError:
+                            self._print_cwd_lost_crash()
+                            shell_ok = False
+                            break
+                        except Exception:
+                            logger.exception("BTW modal crashed")
+                            shell_ok = False
+                            break
                         resume_prompt.set()
                         continue
                     if action.kind == InputAction.IGNORED:
@@ -713,15 +760,19 @@ class Shell:
                         break
             finally:
                 prompt_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                try:
                     await prompt_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Prompt router crashed")
                 self._running_input_handler = None
                 self._running_interrupt_handler = None
                 if self._prompt_session is prompt_session and self._approval_modal is not None:
                     prompt_session.detach_modal(self._approval_modal)
                     self._approval_modal = None
                 self._prompt_session = None
-                self._cancel_background_tasks()
+                await self._cancel_background_tasks_and_wait()
                 # Track exit and flush remaining telemetry events.
                 # Cap the exit-path flush at 3 s so we don't block for ~50 s
                 # when the endpoint is unreachable (in-process retry backoff).
@@ -782,7 +833,7 @@ class Shell:
         def _handler():
             logger.debug("SIGINT received.")
             if proc:
-                proc.terminate()
+                self._signal_process_tree(proc, signal.SIGTERM)
 
         loop = asyncio.get_running_loop()
         remove_sigint = install_sigint_handler(loop, _handler)
@@ -793,6 +844,10 @@ class Shell:
                 kwargs: dict[str, Any] = {}
                 if stderr is not None:
                     kwargs["stderr"] = stderr
+                if os.name == "posix":
+                    # Own session/process group so Ctrl-C and teardown can reach
+                    # grandchildren of compound shell commands too.
+                    kwargs["start_new_session"] = True
                 proc = await asyncio.create_subprocess_shell(command, env=get_clean_env(), **kwargs)
                 await proc.wait()
         except Exception as e:
@@ -800,6 +855,42 @@ class Shell:
             console.print(f"[red]Failed to run shell command: {e}[/red]")
         finally:
             remove_sigint()
+            if proc is not None and proc.returncode is None:
+                # Cancelled (or failed) while the command was still running:
+                # stop the process group and reap it so the child cannot keep
+                # writing to the terminal after we return.
+                await self._terminate_and_reap(proc)
+
+    @staticmethod
+    def _signal_process_tree(proc: asyncio.subprocess.Process, sig: int) -> None:
+        """Send *sig* to the command's whole process group when available."""
+        if proc.returncode is not None:
+            return
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except OSError:
+                pass  # fall back to signalling the direct child
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+
+    @classmethod
+    async def _terminate_and_reap(cls, proc: asyncio.subprocess.Process) -> None:
+        """Terminate a still-running shell command and wait until it exits."""
+        cls._signal_process_tree(proc, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            return
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+        cls._signal_process_tree(proc, signal.SIGKILL)
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
 
     async def _run_slash_command(self, command_call: SlashCommandCall) -> None:
         from kimo_cli.cli import Reload, SwitchToVis, SwitchToWeb
@@ -1095,15 +1186,28 @@ class Shell:
             return any(getattr(record, "status", None) == "pending" for record in requests.values())
         return False
 
+    def _note_approval_activity(self) -> None:
+        """Record that approval activity just resolved or was dismissed."""
+        self._last_approval_activity_at = time.monotonic()
+
+    def _approval_grace_remaining_s(self) -> float:
+        """Seconds left in the post-approval grace window, 0.0 once expired."""
+        if self._last_approval_activity_at is None:
+            return 0.0
+        elapsed = time.monotonic() - self._last_approval_activity_at
+        remaining = _BG_AUTO_TRIGGER_APPROVAL_GRACE_S - elapsed
+        return remaining if remaining > 0 else 0.0
+
     @staticmethod
     def _should_defer_background_auto_trigger(
         prompt_session: _BackgroundAutoTriggerPromptState | None,
         approval_modal_active: bool = False,
+        approval_grace_remaining_s: float = 0.0,
     ) -> bool:
         # An open approval modal holds a drafted buffer of its own: firing a
         # background follow-up turn underneath it races the modal and can
         # swallow the draft, so wait until the modal has resolved.
-        if approval_modal_active:
+        if approval_modal_active or approval_grace_remaining_s > 0:
             return True
         if prompt_session is None:
             return False
@@ -1114,11 +1218,13 @@ class Shell:
     @staticmethod
     def _background_auto_trigger_timeout_s(
         prompt_session: _BackgroundAutoTriggerPromptState | None,
+        approval_grace_remaining_s: float = 0.0,
     ) -> float | None:
         if prompt_session is None or prompt_session.has_pending_input():
             return None
-        remaining = prompt_session.recent_input_activity_remaining(
-            within_s=_BG_AUTO_TRIGGER_INPUT_GRACE_S
+        remaining = max(
+            prompt_session.recent_input_activity_remaining(within_s=_BG_AUTO_TRIGGER_INPUT_GRACE_S),
+            approval_grace_remaining_s,
         )
         return remaining if remaining > 0 else None
 
@@ -1202,9 +1308,18 @@ class Shell:
                     and self._approval_modal.request.id == response.request_id
                 ):
                     if not self._approval_modal.request.resolved:
-                        self._approval_modal.request.resolve(response.response)
+                        self._approval_modal.request.resolve(response.response, response.feedback)
                     self._clear_current_prompt_approval_request(response.request_id)
                     self._activate_prompt_approval_modal()
+                forwarded = self._sink_forwarded_requests.get(response.request_id)
+                if forwarded is not None and not forwarded.resolved:
+                    # The view holds this per-view request object: resolve it so
+                    # the panel is removed and the bridging task finishes.
+                    forwarded.resolve(response.response, response.feedback)
+                if self._active_approval_sink is not None:
+                    # Let the live view reconcile its approval panels.
+                    self._active_approval_sink.enqueue_external_message(response)
+                self._note_approval_activity()
                 self._remove_pending_approval_request(response.request_id)
                 self._maybe_present_pending_approvals()
                 if self._prompt_session is not None:
@@ -1261,6 +1376,8 @@ class Shell:
         refresh_task = asyncio.create_task(_refresh())
         prompt_task: asyncio.Task[None] | None = None
         llm_task: asyncio.Task[tuple[str | None, str | None]] | None = None
+        dismiss_task: asyncio.Task[bool] | None = None
+        prompt_error: BaseException | None = None
 
         try:
             prompt_session.attach_modal(modal)
@@ -1271,12 +1388,21 @@ class Shell:
             # Start a prompt read concurrently — renders the modal and
             # handles key events while the LLM call runs in parallel.
             async def _wait_for_dismiss() -> None:
-                while not dismiss_event.is_set():
-                    try:
-                        await prompt_session.prompt_next()
-                    except (KeyboardInterrupt, EOFError):
-                        dismiss_event.set()
-                        break
+                nonlocal prompt_error
+                try:
+                    while not dismiss_event.is_set():
+                        try:
+                            await prompt_session.prompt_next()
+                        except (KeyboardInterrupt, EOFError):
+                            break
+                        except Exception as exc:
+                            # e.g. CwdLostError: record it and stop reading so
+                            # the modal never waits on a dead prompt task.
+                            logger.exception("BTW modal prompt read failed")
+                            prompt_error = exc
+                            break
+                finally:
+                    dismiss_event.set()
 
             prompt_task = asyncio.create_task(_wait_for_dismiss())
 
@@ -1294,7 +1420,10 @@ class Shell:
 
             if llm_task.done() and not llm_task.cancelled():
                 # LLM finished — show result, wait for user to dismiss
-                dismiss_task.cancel()
+                if not dismiss_task.done():
+                    dismiss_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await dismiss_task
                 response, error = llm_task.result()
                 modal.set_result(response, error)
                 prompt_session.invalidate()
@@ -1306,6 +1435,10 @@ class Shell:
                     await llm_task
         finally:
             # Cancel ALL child tasks
+            if dismiss_task is not None and not dismiss_task.done():
+                dismiss_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await dismiss_task
             if llm_task is not None and not llm_task.done():
                 llm_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1318,6 +1451,9 @@ class Shell:
             with contextlib.suppress(asyncio.CancelledError):
                 await refresh_task
             prompt_session.detach_modal(modal)
+        if prompt_error is not None:
+            # Route prompt read failures (e.g. CwdLostError) back to run().
+            raise prompt_error
 
     def _make_btw_runner(self):
         """Create a btw_runner callback bound to the current soul."""
@@ -1355,6 +1491,14 @@ class Shell:
 
     def _clear_active_view(self) -> None:
         self._active_approval_sink = None
+        # Retire the per-view requests/bridges of the view that just closed:
+        # its panels are gone, so nothing can answer those objects anymore.
+        # Runtime-pending requests are re-queued below as fresh objects.
+        for request_id in list(self._sink_forwarded_requests):
+            self._sink_forwarded_requests.pop(request_id, None)
+            bridge = self._sink_approval_bridge_tasks.pop(request_id, None)
+            if bridge is not None and not bridge.done():
+                bridge.cancel()
         # Re-queue any approval requests that were forwarded to the sink
         # but not yet resolved.  Without this, those requests would be
         # silently lost when the live view closes between turns.
@@ -1383,6 +1527,10 @@ class Shell:
         if self._active_approval_sink is None:
             self._queue_approval_request(request)
             return
+        if request.id in self._sink_forwarded_requests:
+            # Already bridged for this view; do not leak a second bridge.
+            return
+        self._sink_forwarded_requests[request.id] = request
         self._active_approval_sink.enqueue_external_message(request)
 
         async def _bridge() -> None:
@@ -1396,10 +1544,14 @@ class Shell:
                         request.id, response, feedback=request.feedback
                     )
             finally:
+                if self._sink_forwarded_requests.get(request.id) is request:
+                    self._sink_forwarded_requests.pop(request.id, None)
+                if self._sink_approval_bridge_tasks.get(request.id) is asyncio.current_task():
+                    self._sink_approval_bridge_tasks.pop(request.id, None)
                 if self._prompt_session is not None:
                     self._prompt_session.invalidate()
 
-        self._start_background_task(_bridge())
+        self._sink_approval_bridge_tasks[request.id] = self._start_background_task(_bridge())
 
     def _queue_approval_request(self, request: ApprovalRequest) -> None:
         if self._approval_modal is not None and self._approval_modal.request.id == request.id:
@@ -1460,6 +1612,7 @@ class Shell:
             if self._approval_modal is not None:
                 self._prompt_session.detach_modal(self._approval_modal)
                 self._approval_modal = None
+                self._note_approval_activity()
             return
         if self._approval_modal is None:
             self._approval_modal = ApprovalPromptDelegate(
@@ -1485,6 +1638,7 @@ class Shell:
         if self.soul.runtime.approval_runtime is None:
             return
         self.soul.runtime.approval_runtime.resolve(request.id, response, feedback=feedback)
+        self._note_approval_activity()
         self._clear_current_prompt_approval_request(request.id)
         self._activate_prompt_approval_modal()
 
@@ -1516,11 +1670,24 @@ class Shell:
         task.add_done_callback(_cleanup)
         return task
 
-    def _cancel_background_tasks(self) -> None:
-        """Cancel all background tasks (notification watcher, auto-update, etc.)."""
-        for task in self._background_tasks:
-            task.cancel()
+    def _cancel_background_tasks(self) -> list[asyncio.Task[Any]]:
+        """Cancel all background tasks (notification watcher, auto-update, etc.).
+
+        Returns the cancelled tasks so async callers can wait for their
+        ``finally`` blocks (unsubscribe, process cleanup) via
+        :meth:`_cancel_background_tasks_and_wait`.
+        """
+        tasks = list(self._background_tasks)
         self._background_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    async def _cancel_background_tasks_and_wait(self) -> None:
+        """Cancel all background tasks and wait until their cleanup finished."""
+        tasks = self._cancel_background_tasks()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 _KIMO_BLUE = "dodger_blue1"
