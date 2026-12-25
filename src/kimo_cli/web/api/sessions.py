@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import mimetypes
 import os
@@ -74,6 +75,9 @@ agents_router = APIRouter(prefix="/api/agents", tags=["agents"])
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB
 MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB, enforced inside the container too
 CONTAINER_FILE_CHUNK_SIZE = 1024 * 1024
+# Directory listings arrive as a single JSON line; allow far more than the
+# asyncio StreamReader default (64 KiB) before readline() gives up.
+CONTAINER_RESPONSE_LINE_LIMIT = 16 * 1024 * 1024
 DEFAULT_MAX_PUBLIC_PATH_DEPTH = 6
 SENSITIVE_PATH_PARTS = {
     "id_rsa",
@@ -1147,6 +1151,9 @@ else:
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # A directory listing is one JSON line; the default 64 KiB StreamReader
+        # limit would make readline() raise ValueError on a large directory.
+        limit=CONTAINER_RESPONSE_LINE_LIMIT,
     )
     assert proc.stdin is not None
     assert proc.stdout is not None
@@ -1176,10 +1183,15 @@ else:
         await proc.wait()
         await stderr_task
 
-    header = await stdout.readline()
     try:
+        header = await stdout.readline()
         result = json.loads(header)
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+    except asyncio.CancelledError:
+        await abort_process()
+        raise
+    except ValueError as e:
+        # JSONDecodeError, UnicodeDecodeError and StreamReader line-limit
+        # overruns all land here: clean up the process, then report.
         await abort_process()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1229,7 +1241,11 @@ else:
             },
         )
 
-    await finish_process()
+    try:
+        await finish_process()
+    except asyncio.CancelledError:
+        await abort_process()
+        raise
     error = result.get("error")
     if error == "traversal":
         raise HTTPException(
@@ -1417,6 +1433,14 @@ def _update_last_session_id(session: JointSession) -> None:
 _metadata_rmw_lock = threading.Lock()
 
 
+# Set around the ``asyncio.to_thread`` call in delete_session; ``to_thread``
+# copies the context into the worker, so the locked clear knows which session
+# is being deleted without changing the worker's call signature.
+_clear_last_session_guard: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_clear_last_session_guard", default=None
+)
+
+
 def _clear_last_session_id(work_dir_path: str) -> None:
     """Clear last_session_id for a work dir in metadata.json.
 
@@ -1424,11 +1448,19 @@ def _clear_last_session_id(work_dir_path: str) -> None:
     the read-modify-write of metadata.json is blocking disk I/O, and the lock
     stays here, inside the worker, where it serializes against the other
     metadata RMW writers.
+
+    When the caller set ``_clear_last_session_guard`` the pointer is only
+    cleared if it still refers to that session: a concurrent prompt may have
+    moved it to another session between the caller's outer check and this
+    locked read.
     """
+    expected = _clear_last_session_guard.get()
     with _metadata_rmw_lock:
         metadata = load_metadata()
         for wd in metadata.work_dirs:
             if wd.path == work_dir_path:
+                if expected is not None and wd.last_session_id != expected:
+                    break
                 wd.last_session_id = None
                 break
         save_metadata(metadata)
@@ -1450,7 +1482,11 @@ async def delete_session(
     if wd_meta.last_session_id == str(session_id):
         # The metadata read-modify-write is blocking disk I/O; keep it (and
         # its lock) off the event loop.
-        await asyncio.to_thread(_clear_last_session_id, wd_meta.path)
+        token = _clear_last_session_guard.set(str(session_id))
+        try:
+            await asyncio.to_thread(_clear_last_session_id, wd_meta.path)
+        finally:
+            _clear_last_session_guard.reset(token)
     session_dir = session.kimo_cli_session.dir
     context_file = session.kimo_cli_session.context_file
 
@@ -1525,7 +1561,10 @@ async def update_session(
     else:
         session = await asyncio.to_thread(get_editable_session, session_id, runner, http_request)
     session_dir = session.kimo_cli_session.dir
-    state = await asyncio.to_thread(load_session_state, session_dir)
+    # Pre-flight read: surface an unreadable state file before taking the prompt
+    # lock or touching the worker.  The values actually written are re-read
+    # under the shared state lock inside _persist_updates.
+    await asyncio.to_thread(load_session_state, session_dir)
 
     async def _persist_updates() -> None:
         """Persist title/archive and the model override.
@@ -1534,22 +1573,28 @@ async def update_session(
         in-lock busy re-check on the restart path), so a 409 never leaves
         part of the PATCH on disk while the response says it failed.
         """
-        # Update title if provided
-        if request.title is not None:
-            state.custom_title = request.title
-            state.title_generated = True
+        from kimo_cli.session import session_state_lock
 
-        # Update archived status if provided
-        if request.archived is not None:
-            state.archived = request.archived
-            if request.archived:
-                state.archived_at = time.time()
-                state.auto_archive_exempt = False
-            else:
-                state.archived_at = None
-                state.auto_archive_exempt = True
+        def _apply_state() -> None:
+            # Read-modify-write under the shared state.json lock: reload the
+            # latest state and touch only the fields this PATCH owns, so a
+            # concurrent PATCH (or title generation) cannot be overwritten.
+            with session_state_lock(session_dir):
+                state = load_session_state(session_dir)
+                if request.title is not None:
+                    state.custom_title = request.title
+                    state.title_generated = True
+                if request.archived is not None:
+                    state.archived = request.archived
+                    if request.archived:
+                        state.archived_at = time.time()
+                        state.auto_archive_exempt = False
+                    else:
+                        state.archived_at = None
+                        state.auto_archive_exempt = True
+                save_session_state(state, session_dir)
 
-        await asyncio.to_thread(save_session_state, state, session_dir)
+        await asyncio.to_thread(_apply_state)
 
         # Update per-session model override if provided
         if request.model is not None:
@@ -1697,12 +1742,19 @@ async def fork_session_endpoint(
     source_title = source_session.title
 
     try:
-        new_session_id = await do_fork(
-            source_session_dir=source_dir,
-            work_dir=work_dir,
-            turn_index=request.turn_index,
-            title_prefix="Fork",
-            source_title=source_title,
+        # fork_session does blocking file I/O (whole-history reads, per-line
+        # writes, video copies); run it on a worker thread with its own loop so
+        # the web server's event loop is not stalled by a large fork.
+        new_session_id = await asyncio.to_thread(
+            lambda: asyncio.run(
+                do_fork(
+                    source_session_dir=source_dir,
+                    work_dir=work_dir,
+                    turn_index=request.turn_index,
+                    title_prefix="Fork",
+                    source_title=source_title,
+                )
+            )
         )
     except ValueError as e:
         raise HTTPException(
@@ -1997,10 +2049,15 @@ def _websocket_auth_token(websocket: WebSocket) -> str | None:
         encoded = protocol[len(_WS_AUTH_PROTOCOL_PREFIX) :]
         try:
             padding = "=" * (-len(encoded) % 4)
-            return base64.urlsafe_b64decode(f"{encoded}{padding}").decode("utf-8")
+            decoded = base64.urlsafe_b64decode(f"{encoded}{padding}").decode("utf-8")
         except (UnicodeDecodeError, ValueError):
             # A malformed kimo-auth offer must not hide a later valid one.
             continue
+        if not decoded:
+            # Garbage that filters down to b"" is not a token either: keep
+            # looking instead of returning an empty one.
+            continue
+        return decoded
     return None
 
 

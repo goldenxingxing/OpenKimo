@@ -2,23 +2,55 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import json
 import os
 import re
 import shutil
+import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from kaos.path import KaosPath
 from kosong.message import Message
 
-from kimo_cli.metadata import WorkDirMeta, load_metadata, save_metadata
-from kimo_cli.session_state import SessionState, load_session_state, save_session_state
+from kimo_cli.metadata import WorkDirMeta, _metadata_lock, load_metadata, save_metadata
+from kimo_cli.session_state import (
+    STATE_FILE_NAME,
+    SessionState,
+    load_session_state,
+    save_session_state,
+)
 from kimo_cli.utils.logging import logger
 from kimo_cli.utils.string import fold_message_markup, shorten
 from kimo_cli.wire.file import WireFile
 from kimo_cli.wire.types import TurnBegin
+
+# Fields whose source of truth is the web API / title generator: they are
+# reloaded from disk on every ``save_state`` instead of being written back.
+_EXTERNAL_STATE_FIELDS = frozenset(
+    {
+        "custom_title",
+        "title_generated",
+        "title_generate_attempts",
+        "archived",
+        "archived_at",
+        "auto_archive_exempt",
+        "wire_mtime",
+        "owner_id",
+    }
+)
+
+_state_thread_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def session_state_lock(session_dir: Path) -> Iterator[None]:
+    """Serialize ``state.json`` read-modify-write across threads and processes."""
+    with _state_thread_lock, _metadata_lock(session_dir / STATE_FILE_NAME):
+        yield
 
 
 @dataclass(slots=True, kw_only=True)
@@ -48,11 +80,17 @@ class Session:
     """The timestamp of the last update to the session."""
     storage_dir: Path | None = None
     """Resolved directory for this session, including legacy locations."""
+    state_baseline: SessionState | None = None
+    """State as last loaded/saved, used to merge concurrent on-disk changes."""
+
+    def _storage_path(self) -> Path:
+        """The session directory path without creating it on disk."""
+        return self.storage_dir or (self.work_dir_meta.sessions_dir / self.id)
 
     @property
     def dir(self) -> Path:
         """The absolute path of the session directory."""
-        path = self.storage_dir or (self.work_dir_meta.sessions_dir / self.id)
+        path = self._storage_path()
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -89,31 +127,45 @@ class Session:
     def save_state(self) -> None:
         """Persist the session state to disk.
 
-        Reloads externally-mutable fields (title, archive) from disk first
-        to avoid overwriting concurrent changes made by the web API.
+        Holds the shared ``state.json`` lock across the whole load-merge-save
+        sequence, reloads externally-mutable fields (title, archive) from disk
+        and applies only the fields this session actually changed, so
+        concurrent writers (web API, background tasks) cannot lose updates.
         """
-        fresh = load_session_state(self.dir)
-        self.state.custom_title = fresh.custom_title
-        self.state.title_generated = fresh.title_generated
-        self.state.title_generate_attempts = fresh.title_generate_attempts
-        self.state.archived = fresh.archived
-        self.state.archived_at = fresh.archived_at
-        self.state.auto_archive_exempt = fresh.auto_archive_exempt
-        self.state.wire_mtime = fresh.wire_mtime
-        self.state.owner_id = fresh.owner_id
-        save_session_state(self.state, self.dir)
+        session_dir = self._storage_path()
+        with session_state_lock(session_dir):
+            fresh = load_session_state(session_dir)
+            baseline = self.state_baseline
+            for name in SessionState.model_fields:
+                if name in _EXTERNAL_STATE_FIELDS:
+                    continue
+                value = getattr(self.state, name)
+                if baseline is None or value != getattr(baseline, name):
+                    setattr(fresh, name, value)
+            save_session_state(fresh, session_dir)
+        for name in SessionState.model_fields:
+            setattr(self.state, name, getattr(fresh, name))
+        self.state_baseline = fresh.model_copy(deep=True)
 
     async def delete(self) -> None:
-        """Delete the session directory."""
-        session_dir = self.dir
+        """Delete the session directory.
+
+        The path is computed without creating it, and only a missing directory
+        is treated as success: real deletion failures (permissions, busy files)
+        propagate so callers do not believe a surviving session was removed.
+        """
+        session_dir = self._storage_path()
         if not session_dir.exists():
             return
-        await asyncio.to_thread(shutil.rmtree, session_dir, True)
+        try:
+            await asyncio.to_thread(shutil.rmtree, session_dir)
+        except FileNotFoundError:
+            return
 
     async def refresh(self) -> None:
         self.title = "Untitled"
         try:
-            self.updated_at = self.context_file.stat().st_mtime
+            self.updated_at = (await asyncio.to_thread(self.context_file.stat)).st_mtime
         except OSError:
             self.updated_at = 0.0
 
@@ -197,38 +249,49 @@ class Session:
             session_dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError as exc:
             raise ValueError(f"Session already exists: {session_id!r}") from exc
-        if output_dir := work_dir_meta.output_dir:
-            output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if output_dir := work_dir_meta.output_dir:
+                output_dir.mkdir(parents=True, exist_ok=True)
 
-        if _context_file is None:
-            context_file = session_dir / "context.jsonl"
-        else:
-            logger.warning(
-                "Using provided context file: {context_file}", context_file=_context_file
-            )
-            _context_file.parent.mkdir(parents=True, exist_ok=True)
-            if _context_file.exists():
-                assert _context_file.is_file()
-            context_file = _context_file
+            if _context_file is None:
+                context_file = session_dir / "context.jsonl"
+            else:
+                logger.warning(
+                    "Using provided context file: {context_file}", context_file=_context_file
+                )
+                _context_file.parent.mkdir(parents=True, exist_ok=True)
+                if _context_file.exists() and not _context_file.is_file():
+                    raise ValueError(f"Context file is not a regular file: {_context_file}")
+                context_file = _context_file
 
-        if context_file.exists():
-            # truncate if exists
-            logger.warning(
-                "Context file already exists, truncating: {context_file}", context_file=context_file
-            )
-            context_file.unlink()
-        context_file.touch()
+            if context_file.exists():
+                # truncate in place: unlinking first would destroy a pre-existing
+                # file if a later setup step failed
+                logger.warning(
+                    "Context file already exists, truncating: {context_file}",
+                    context_file=context_file,
+                )
+            with context_file.open("w", encoding="utf-8"):
+                pass
 
-        if not is_evolution_subprocess:
-            save_metadata(metadata)
+            if not is_evolution_subprocess:
+                save_metadata(metadata)
+        except BaseException:
+            # Roll back the directory we just created so the session ID is not
+            # left permanently unusable by a half-initialised session.
+            with contextlib.suppress(Exception):
+                shutil.rmtree(session_dir, ignore_errors=True)
+            raise
 
+        state = SessionState()
         session = Session(
             id=session_id,
             work_dir=work_dir,
             work_dir_meta=work_dir_meta,
             context_file=context_file,
             wire_file=WireFile(path=session_dir / "wire.jsonl"),
-            state=SessionState(),
+            state=state,
+            state_baseline=state.model_copy(deep=True),
             title="",
             updated_at=0.0,
             storage_dir=session_dir,
@@ -247,35 +310,26 @@ class Session:
             session_id=session_id,
         )
 
-        metadata = load_metadata()
+        metadata = await asyncio.to_thread(load_metadata)
         work_dir_meta = metadata.get_work_dir_meta(work_dir)
         if work_dir_meta is None:
             logger.debug("Work directory never been used")
             return None
 
-        session_dir = _find_session_dir(work_dir_meta, session_id)
+        session_dir = await asyncio.to_thread(_find_session_dir, work_dir_meta, session_id)
         if session_dir is None:
             logger.debug("Session directory not found: {session_dir}", session_dir=session_dir)
             return None
 
-        context_file = session_dir / "context.jsonl"
-        if not context_file.exists():
-            logger.debug(
-                "Session context file not found: {context_file}", context_file=context_file
-            )
-            return None
-
-        session = Session(
-            id=session_id,
-            work_dir=work_dir,
-            work_dir_meta=work_dir_meta,
-            context_file=context_file,
-            wire_file=WireFile(path=session_dir / "wire.jsonl"),
-            state=load_session_state(session_dir),
-            title="",
-            updated_at=0.0,
-            storage_dir=session_dir,
+        session = await asyncio.to_thread(
+            _session_from_dir,
+            work_dir,
+            work_dir_meta,
+            session_id,
+            session_dir,
         )
+        if session is None:
+            return None
         await session.refresh()
         return session
 
@@ -285,50 +339,15 @@ class Session:
         work_dir = work_dir.canonical()
         logger.debug("Listing sessions for work directory: {work_dir}", work_dir=work_dir)
 
-        metadata = load_metadata()
+        metadata = await asyncio.to_thread(load_metadata)
         work_dir_meta = metadata.get_work_dir_meta(work_dir)
         if work_dir_meta is None:
             logger.debug("Work directory never been used")
             return []
 
-        session_ids = {
-            path.name if path.is_dir() else path.stem
-            for sessions_dir in work_dir_meta.readable_sessions_dirs
-            if sessions_dir.is_dir()
-            for path in sessions_dir.iterdir()
-            if path.is_dir() or path.suffix == ".jsonl"
-        }
-
-        sessions: list[Session] = []
-        for session_id in session_ids:
-            session_dir = _find_session_dir(work_dir_meta, session_id)
-            if session_dir is None:
-                logger.debug("Session directory not found: {session_dir}", session_dir=session_dir)
-                continue
-            context_file = session_dir / "context.jsonl"
-            if not context_file.exists():
-                logger.debug(
-                    "Session context file not found: {context_file}", context_file=context_file
-                )
-                continue
-            session = Session(
-                id=session_id,
-                work_dir=work_dir,
-                work_dir_meta=work_dir_meta,
-                context_file=context_file,
-                wire_file=WireFile(path=session_dir / "wire.jsonl"),
-                state=load_session_state(session_dir),
-                title="",
-                updated_at=0.0,
-                storage_dir=session_dir,
-            )
-            if session.is_empty():
-                logger.debug(
-                    "Session context file is empty: {context_file}", context_file=context_file
-                )
-                continue
+        sessions = await asyncio.to_thread(_load_sessions, work_dir, work_dir_meta)
+        for session in sessions:
             await session.refresh()
-            sessions.append(session)
         sessions.sort(key=lambda session: session.updated_at, reverse=True)
         return sessions
 
@@ -336,7 +355,7 @@ class Session:
     async def list_all(cls) -> builtins.list[Session]:
         """List sessions across all known work directories."""
         all_sessions: list[Session] = []
-        for wd in load_metadata().work_dirs:
+        for wd in await asyncio.to_thread(load_metadata).work_dirs:
             sessions = await cls.list(KaosPath.unsafe_from_local_path(Path(wd.path)))
             all_sessions.extend(sessions)
         all_sessions.sort(key=lambda s: s.updated_at, reverse=True)
@@ -371,11 +390,68 @@ def _validate_session_id(session_id: str) -> None:
         raise ValueError(f"Invalid session id: {session_id!r}")
 
 
+def _session_from_dir(
+    work_dir: KaosPath,
+    work_dir_meta: WorkDirMeta,
+    session_id: str,
+    session_dir: Path,
+) -> Session | None:
+    """Build a session from a resolved directory, or ``None`` without a context file."""
+    context_file = session_dir / "context.jsonl"
+    if not context_file.exists():
+        logger.debug("Session context file not found: {context_file}", context_file=context_file)
+        return None
+    state = load_session_state(session_dir)
+    return Session(
+        id=session_id,
+        work_dir=work_dir,
+        work_dir_meta=work_dir_meta,
+        context_file=context_file,
+        wire_file=WireFile(path=session_dir / "wire.jsonl"),
+        state=state,
+        state_baseline=state.model_copy(deep=True),
+        title="",
+        updated_at=0.0,
+        storage_dir=session_dir,
+    )
+
+
+def _load_sessions(work_dir: KaosPath, work_dir_meta: WorkDirMeta) -> builtins.list[Session]:
+    """Scan session directories and load their metadata (blocking; run in a thread)."""
+    session_ids = {
+        path.name if path.is_dir() else path.stem
+        for sessions_dir in work_dir_meta.readable_sessions_dirs
+        if sessions_dir.is_dir()
+        for path in sessions_dir.iterdir()
+        if path.is_dir() or path.suffix == ".jsonl"
+    }
+
+    sessions: builtins.list[Session] = []
+    for session_id in session_ids:
+        session_dir = _find_session_dir(work_dir_meta, session_id)
+        if session_dir is None:
+            logger.debug("Session directory not found: {session_dir}", session_dir=session_dir)
+            continue
+        session = _session_from_dir(work_dir, work_dir_meta, session_id, session_dir)
+        if session is None:
+            continue
+        if session.is_empty():
+            logger.debug(
+                "Session context file is empty: {context_file}", context_file=session.context_file
+            )
+            continue
+        sessions.append(session)
+    return sessions
+
+
 def _find_session_dir(work_dir_meta: WorkDirMeta, session_id: str) -> Path | None:
     for sessions_dir in work_dir_meta.readable_sessions_dirs:
         _migrate_session_context_file(sessions_dir, session_id)
         session_dir = sessions_dir / session_id
-        if session_dir.is_dir():
+        # Only a directory that actually holds the transcript counts: an empty
+        # or half-created directory in a higher-priority root must not shadow a
+        # complete session of the same ID stored in a later (legacy) root.
+        if session_dir.is_dir() and (session_dir / "context.jsonl").is_file():
             return session_dir
     return None
 

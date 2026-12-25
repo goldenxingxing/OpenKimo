@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
+import threading
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from kosong.chat_provider import ChatProviderError
 from kosong.message import Message
@@ -25,6 +29,81 @@ from kimo_cli.soul.kimosoul import KimoSoul, is_retryable_llm_error
 from kimo_cli.ui.print.visualize import visualize
 from kimo_cli.utils.logging import logger, open_original_stderr
 from kimo_cli.utils.signals import install_sigint_handler
+
+
+def _read_in_daemon_thread(read: Callable[[], str]) -> asyncio.Future[str]:
+    """Run a blocking stdin read in a daemon thread.
+
+    Unlike the default executor's workers, a daemon thread never keeps the
+    interpreter alive, so a read abandoned after Ctrl+C cannot pin the process.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[str] = loop.create_future()
+
+    def _settle(result: str | None, exc: BaseException | None) -> None:
+        if future.done():
+            return
+        if exc is not None:
+            future.set_exception(exc)
+        else:
+            future.set_result(result if result is not None else "")
+
+    def _worker() -> None:
+        try:
+            result = read()
+        except BaseException as exc:  # re-raised on the loop thread
+            settle = partial(_settle, None, exc)
+        else:
+            settle = partial(_settle, result, None)
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle)
+
+    threading.Thread(target=_worker, name="kimo-stdin-read", daemon=True).start()
+    return future
+
+
+async def _read_or_cancel(read: Callable[[], str], cancel_event: asyncio.Event) -> str | None:
+    """Await a blocking stdin read; ``None`` means SIGINT arrived first."""
+    read_future = _read_in_daemon_thread(read)
+    cancel_wait = asyncio.ensure_future(cancel_event.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {read_future, cancel_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if read_future in done:
+            return read_future.result()
+        read_future.cancel()
+        return None
+    finally:
+        cancel_wait.cancel()
+        if read_future.done() and not read_future.cancelled():
+            # Retrieve a late exception so asyncio does not warn about it.
+            read_future.exception()
+
+
+def _drain_pending_notifications(notifications: Any) -> None:
+    """Force-ack pending LLM notifications after a failed re-entry.
+
+    Best effort: a storage error while draining must never escape the recovery
+    path and replace the original failure.
+    """
+    while True:
+        try:
+            claimed = notifications.claim_for_sink("llm", limit=8)
+        except Exception:
+            logger.warning("Failed to claim pending notifications; stopping drain", exc_info=True)
+            return
+        if not claimed:
+            return
+        for view in claimed:
+            try:
+                notifications.ack("llm", view.event.id)
+            except Exception:
+                logger.warning(
+                    "Failed to ack notification {id}; continuing drain",
+                    id=view.event.id,
+                    exc_info=True,
+                )
 
 
 class Print:
@@ -56,6 +135,8 @@ class Print:
 
     async def run(self, command: str | None = None) -> int:
         cancel_event = asyncio.Event()
+        # Exposed for ``_read_next_command`` so stdin reads race this signal.
+        self._cancel_event = cancel_event
 
         def _handler():
             logger.debug("SIGINT received.")
@@ -66,7 +147,12 @@ class Print:
 
         try:
             if command is None and not sys.stdin.isatty() and self.input_format == "text":
-                command = (await asyncio.to_thread(sys.stdin.read)).strip()
+                read_command = await _read_or_cancel(sys.stdin.read, cancel_event)
+                if read_command is None:
+                    # SIGINT arrived before stdin was closed: abort instead of
+                    # running the soul with an already-cancelled event.
+                    raise RunCancelled
+                command = read_command.strip()
                 logger.info("Read command from stdin: {command}", command=command)
 
             while True:
@@ -77,7 +163,14 @@ class Print:
                         assert self.input_format == "stream-json"
                         command = await self._read_next_command()
                         if command is None:
+                            if cancel_event.is_set():
+                                raise RunCancelled
                             return ExitCode.SUCCESS
+
+                if cancel_event.is_set():
+                    # A signal that arrived while input was being read must not
+                    # be handed to run_soul as an already-cancelled event.
+                    raise RunCancelled
 
                 if command:
                     logger.info("Running agent with command: {command}", command=command)
@@ -213,7 +306,11 @@ class Print:
                                     )
                                 except RunCancelled:
                                     raise
-                                except Exception:
+                                except (ChatProviderError, TimeoutError, ConnectionError):
+                                    # Transient/LLM-level failures only: config,
+                                    # step-limit and programming errors propagate
+                                    # to the outer handlers so they keep their
+                                    # FAILURE exit code.
                                     logger.warning(
                                         "Pending notification re-entry failed;"
                                         " draining pending notifications and"
@@ -222,17 +319,10 @@ class Print:
                                     )
                                     # Force-drain pending LLM notifications
                                     # so the loop does not tight-loop on the
-                                    # same failing notification.  They are
-                                    # effectively lost (the LLM never
-                                    # acknowledged them), but siblings can
+                                    # same failing notification.  Siblings can
                                     # still be waited for and the original
                                     # success exit code is preserved.
-                                    while True:
-                                        claimed = notifications.claim_for_sink("llm", limit=8)
-                                        if not claimed:
-                                            break
-                                        for view in claimed:
-                                            notifications.ack("llm", view.event.id)
+                                    _drain_pending_notifications(notifications)
                                 continue
                             if not manager.has_active_tasks():
                                 # Re-check once after noticing no active
@@ -321,8 +411,9 @@ class Print:
                             #      was attempted".
                             # Re-read the current state after kill_all_active
                             # and classify each task separately:
-                            #   - already-terminal → ``already finished``
-                            #   - kill_requested_at set → ``kill requested``
+                            #   - completed naturally → ``already finished``
+                            #   - killed by us / kill_requested_at set →
+                            #     ``kill requested`` / ``killed on timeout``
                             #   - neither              → ``kill failed``
                             post_kill_views = {
                                 v.spec.id: v for v in manager.list_tasks(status=None, limit=None)
@@ -330,7 +421,13 @@ class Print:
                             label_lines: list[str] = []
                             for v in timed_out_views:
                                 latest = post_kill_views.get(v.spec.id, v)
-                                if is_terminal_status(latest.runtime.status):
+                                status = latest.runtime.status
+                                if status == "killed":
+                                    # kill_all_active (and agent kill) records the
+                                    # terminal ``killed`` status synchronously: that
+                                    # is our own kill landing, not a natural finish.
+                                    label = "killed on timeout"
+                                elif is_terminal_status(status):
                                     label = "already finished"
                                 elif latest.control.kill_requested_at is not None:
                                     label = "kill requested"
@@ -448,8 +545,16 @@ class Print:
         return ExitCode.RETRYABLE if is_retryable_llm_error(e) else ExitCode.FAILURE
 
     async def _read_next_command(self) -> str | None:
+        cancel_event = getattr(self, "_cancel_event", None)
         while True:
-            json_line = await asyncio.to_thread(sys.stdin.readline)
+            if cancel_event is None:
+                json_line = await asyncio.to_thread(sys.stdin.readline)
+            else:
+                read_line = await _read_or_cancel(sys.stdin.readline, cancel_event)
+                if read_line is None:
+                    # Cancelled while waiting for the next client message.
+                    return None
+                json_line = read_line
             if not json_line:
                 # EOF
                 return None

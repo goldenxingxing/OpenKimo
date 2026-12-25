@@ -30,8 +30,11 @@ from kimo_cli.utils.media_tags import wrap_media_part
 from kimo_cli.wire.types import ImageURLPart
 
 # Rows that describe a secure (password) input field. See ``mask_secure_rows``.
+# Anchored to the element role at the start of the row so that ordinary labels
+# or buttons mentioning a password field are never dropped from the tree.
 _SECURE_ROW = re.compile(
-    r"AXSecureTextField|SecureTextField|secure_text_field|password[_ -]?field",
+    r"^\s*(?:[-*+]\s+)?(?:\d+[.:)]\s*)?"
+    r"(?:AXSecureTextField|SecureTextField|secure_text_field|password[_ -]?field)\b",
     re.IGNORECASE,
 )
 
@@ -40,10 +43,13 @@ _SECURE_ROW = re.compile(
 IMAGE_CHAR_BUDGET = 60_000
 """Base64 characters allowed for a single screenshot (roughly 45 KB of JPEG)."""
 
+IMAGE_TOTAL_CHAR_BUDGET = 100_000
+"""Data URL characters allowed across all screenshots of one observation."""
 TREE_CHAR_LIMIT = 24_000
 """Characters of accessibility tree kept in a tool result."""
 
 _DEFAULT_MAX_DIM = 768
+_MIN_FALLBACK_DIM = 256
 _JPEG_QUALITIES = (85, 60)
 
 _driver: Any = None
@@ -258,27 +264,50 @@ def image_parts(
         return [], " (当前模型不支持看图，截图已省略)"
 
     cap = max_dim or _DEFAULT_MAX_DIM
+    # Fall back to a smaller dimension before giving up on a busy screenshot.
+    dims = [cap] if cap <= _MIN_FALLBACK_DIM else [cap, max(_MIN_FALLBACK_DIM, cap // 2)]
     parts: list[ContentPart] = []
+    undecodable = 0
+    oversized = 0
+    remaining = IMAGE_TOTAL_CHAR_BUDGET
     for index, item in enumerate(images):
         raw = _image_bytes(item)
         if raw is None:
             logger.warning(
                 "computer-use: unsupported image payload {kind}", kind=type(item).__name__
             )
+            undecodable += 1
             continue
-        encoded: bytes | None = None
-        for quality in _JPEG_QUALITIES:
-            encoded = _encode_jpeg(raw, cap, quality)
-            if encoded is None or len(encoded) * 4 // 3 <= IMAGE_CHAR_BUDGET:
+        limit = min(IMAGE_CHAR_BUDGET, remaining)
+        data_url: str | None = None
+        encoded_any = False
+        for dim in dims:
+            for quality in _JPEG_QUALITIES:
+                encoded = _encode_jpeg(raw, dim, quality)
+                if encoded is None:
+                    continue
+                encoded_any = True
+                candidate = _to_data_url("image/jpeg", encoded)
+                if len(candidate) <= limit:
+                    data_url = candidate
+                    break
+            if data_url is not None:
                 break
-        if encoded is None:
+        if data_url is None:
+            if encoded_any:
+                oversized += 1
+            else:
+                undecodable += 1
             continue
-        data_url = _to_data_url("image/jpeg", encoded)
-        if len(data_url) > IMAGE_CHAR_BUDGET:
-            return parts, " (截图过大已省略，可用 zoom 取局部或调小 max_image_dimension)"
+        remaining -= len(data_url)
         part = ImageURLPart(image_url=ImageURLPart.ImageURL(url=data_url))
         parts.extend(wrap_media_part(part, tag="image", attrs={"kind": label, "index": str(index)}))
-    return parts, ""
+    notes: list[str] = []
+    if undecodable:
+        notes.append(f" ({undecodable} 张截图无法解码已省略)")
+    if oversized:
+        notes.append(" (截图过大已省略，可用 zoom 取局部或调小 max_image_dimension)")
+    return parts, "".join(notes)
 
 
 _own_pids: set[int] | None = None
@@ -364,15 +393,19 @@ def ok(
     brief: str = "",
 ) -> ToolReturnValue:
     parts, note = image_parts(images, capabilities=capabilities, max_dim=max_dim)
-    output: list[ContentPart] = [TextPart(text=text + note)]
+    output: list[ContentPart] = [TextPart(text=text)]
     output.extend(parts)
-    return ToolOk(output=output, message=message + note, brief=brief)
+    # The note travels only in ``message`` so the model does not read it twice.
+    explained = f"{message}{note}" if message else note.strip()
+    return ToolOk(output=output, message=explained, brief=brief)
 
 
 def fail(
     message: str, *, brief: str = "Computer use failed", output: str | None = None
 ) -> ToolReturnValue:
-    return ToolError(message=message, brief=brief, output=output if output is not None else message)
+    # ``output`` stays empty unless the caller has extra detail; repeating
+    # ``message`` there would send the same text to the model twice.
+    return ToolError(message=message, brief=brief, output=output or "")
 
 
 def check_result(result: Any, *, what: str) -> ToolReturnValue | None:
@@ -380,7 +413,9 @@ def check_result(result: Any, *, what: str) -> ToolReturnValue | None:
     if not getattr(result, "is_error", False):
         return None
     detail = result_text(result) or "no detail returned by the driver"
-    return ToolError(message=f"{what} failed: {detail}", brief=f"{what} failed", output=detail)
+    # Detail lives in ``message`` only; repeating it in ``output`` sent the
+    # same text to the model twice.
+    return ToolError(message=f"{what} failed: {detail}", brief=f"{what} failed", output="")
 
 
 def describe_steps(steps: list[dict[str, Any]]) -> str:

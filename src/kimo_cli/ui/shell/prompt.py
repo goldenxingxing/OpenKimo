@@ -8,6 +8,8 @@ import random
 import re
 import shlex
 import subprocess
+import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from hashlib import md5
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast, override, runtime_checkable
+from typing import IO, Any, Literal, Protocol, cast, override, runtime_checkable
 
 from kaos.path import KaosPath
 from prompt_toolkit import PromptSession
@@ -651,6 +653,7 @@ class LocalFileMentionCompleter(Completer):
         self._fragment_hint: str | None = None
         self._is_git: bool | None = None  # lazily detected
         self._git_index_mtime: float | None = None
+        self._completed_file_cache: dict[str, tuple[bool, float]] = {}
 
         self._word_completer = WordCompleter(
             self._get_paths,
@@ -728,6 +731,10 @@ class LocalFileMentionCompleter(Completer):
         if self._is_git:
             paths = list_files_git(self._root, scope)
             self._git_index_mtime = git_index_mtime(self._root)
+            if paths is not None and len(paths) > _GIT_PRE_RANK_CAP:
+                # Bound the per-keystroke fuzzy match: unlike the walk fallback,
+                # git listings are not capped by ``self._limit``.
+                paths = paths[:_GIT_PRE_RANK_CAP]
         if paths is None:
             paths = list_files_walk(self._root, scope, limit=self._limit)
 
@@ -760,10 +767,19 @@ class LocalFileMentionCompleter(Completer):
         candidate = fragment.rstrip("/")
         if not candidate:
             return False
+        now = time.monotonic()
+        cached = self._completed_file_cache.get(candidate)
+        if cached is not None and now - cached[1] <= self._refresh_interval:
+            return cached[0]
         try:
-            return (self._root / candidate).is_file()
+            is_file = (self._root / candidate).is_file()
         except OSError:
-            return False
+            is_file = False
+        if len(self._completed_file_cache) > 256:
+            # Keep the per-keystroke cache bounded.
+            self._completed_file_cache.clear()
+        self._completed_file_cache[candidate] = (is_file, now)
+        return is_file
 
     @override
     def get_completions(
@@ -813,25 +829,40 @@ def _load_history_entries(history_file: Path) -> list[_HistoryEntry]:
 
     try:
         with history_file.open(encoding="utf-8") as f:
-            for raw_line in f:
+            for lineno, raw_line in enumerate(f, start=1):
                 line = raw_line.strip()
                 if not line:
                     continue
                 try:
                     record = json.loads(line)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    # Never log the raw line: history entries are full prompts
+                    # and routinely contain tokens, keys or private code.
                     logger.warning(
-                        "Failed to parse user history line; skipping: {line}",
-                        line=line,
+                        "Failed to parse user history line; skipping: {file}:{lineno} "
+                        "(len={length}, {error})",
+                        file=history_file,
+                        lineno=lineno,
+                        length=len(line),
+                        error=exc,
                     )
                     continue
                 try:
                     entry = _HistoryEntry.model_validate(record)
                     entries.append(entry)
-                except ValidationError:
+                except ValidationError as exc:
+                    # ``str(exc)`` echoes the offending input (the prompt text),
+                    # so log only field paths and messages.
                     logger.warning(
-                        "Failed to validate user history entry; skipping: {line}",
-                        line=line,
+                        "Failed to validate user history entry; skipping: {file}:{lineno} "
+                        "(len={length}, errors={errors})",
+                        file=history_file,
+                        lineno=lineno,
+                        length=len(line),
+                        errors=[
+                            f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                            for err in exc.errors()
+                        ],
                     )
                     continue
     except (OSError, UnicodeDecodeError) as exc:
@@ -882,6 +913,8 @@ _RUNNING_REFRESH_INTERVAL = 0.1
 
 _GIT_BRANCH_TTL = 5.0
 _GIT_STATUS_TTL = 15.0
+_GIT_PRE_RANK_CAP = 5000
+"""Cap on git-derived completion paths before fuzzy matching (per keystroke)."""
 _TIP_ROTATE_INTERVAL = 30.0
 _MAX_CWD_COLS = 30
 _MAX_BRANCH_COLS = 22
@@ -901,12 +934,42 @@ class _GitStatusState:
     ahead: int = 0
     behind: int = 0
     proc: subprocess.Popen[str] | None = None
+    out: IO[str] | None = None
+    """Temp file the child writes its stdout to (never fills up like a pipe)."""
 
 
 _git_branch_state = _GitBranchState()
 _git_status_state = _GitStatusState()
 
 _GIT_STATUS_AB_RE = re.compile(r"\[(?:ahead (\d+))?(?:, )?(?:behind (\d+))?\]")
+
+
+def _terminate_process(proc: subprocess.Popen[str] | None, out: IO[str] | None = None) -> None:
+    """Terminate a helper process and reap it off the UI thread.
+
+    The child may be blocked writing into a full pipe and therefore unable to
+    observe SIGTERM, so stdout is closed first; the wait itself runs in a
+    daemon thread so prompt_toolkit's render loop never stalls on it.
+    """
+    if proc is None:
+        with contextlib.suppress(Exception):
+            if out is not None:
+                out.close()
+        return
+    with contextlib.suppress(Exception):
+        proc.terminate()
+    with contextlib.suppress(Exception):
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    def _reap() -> None:
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        with contextlib.suppress(Exception):
+            if out is not None:
+                out.close()
+
+    threading.Thread(target=_reap, name="kimo-git-reap", daemon=True).start()
 
 
 def _get_git_branch() -> str | None:
@@ -924,15 +987,25 @@ def _get_git_branch() -> str | None:
                 # Branch changed — discard any in-flight status subprocess so it cannot
                 # write stale results for the old branch, then force an immediate refresh.
                 if new_branch != state.branch:
-                    if _git_status_state.proc is not None:
-                        with contextlib.suppress(Exception):
-                            _git_status_state.proc.terminate()
-                        _git_status_state.proc = None
+                    _terminate_process(_git_status_state.proc, _git_status_state.out)
+                    _git_status_state.proc = None
+                    _git_status_state.out = None
+                    # The cached status belongs to the old branch; do not show it.
+                    _git_status_state.dirty = False
+                    _git_status_state.ahead = 0
+                    _git_status_state.behind = 0
                     _git_status_state.timestamp = 0.0
                 state.branch = new_branch
             except Exception:
                 state.branch = None
             state.proc = None
+        elif now - state.timestamp > _GIT_STATUS_TTL:
+            # A hung branch probe (e.g. unresponsive network mount) would keep
+            # state.proc non-None forever and freeze branch info for the whole
+            # shell; terminate and retry on the next TTL.
+            _terminate_process(state.proc)
+            state.proc = None
+            state.timestamp = now
 
     # Launch a new process when the TTL has expired and nothing is running
     if state.timestamp + _GIT_BRANCH_TTL <= now and state.proc is None:
@@ -964,7 +1037,11 @@ def _get_git_status() -> tuple[bool, int, int]:
         returncode = state.proc.poll()
         if returncode is not None:
             try:
-                stdout, _ = state.proc.communicate()
+                if state.out is not None:
+                    state.out.seek(0)
+                    stdout = state.out.read()
+                else:
+                    stdout = ""
                 dirty = False
                 ahead = 0
                 behind = 0
@@ -981,32 +1058,38 @@ def _get_git_status() -> tuple[bool, int, int]:
                 state.behind = behind
             except Exception:
                 pass
+            with contextlib.suppress(Exception):
+                if state.out is not None:
+                    state.out.close()
+            state.out = None
             state.proc = None
         elif now - state.timestamp > _GIT_STATUS_TTL:
-            # Subprocess is stuck (e.g. OS pipe buffer full from many untracked files).
-            # Terminate it so the toolbar is not permanently frozen; retry after next TTL.
-            with contextlib.suppress(Exception):
-                state.proc.terminate()
-            # Reap it and close the pipe. Dropping the reference leaves a
-            # zombie and an open descriptor per occurrence, and this runs once
-            # per TTL for as long as the shell is open.
-            with contextlib.suppress(Exception):
-                state.proc.wait(timeout=1)
-            with contextlib.suppress(Exception):
-                if state.proc.stdout is not None:
-                    state.proc.stdout.close()
+            # Subprocess is stuck. With stdout redirected to a temp file it can
+            # no longer block on a full pipe, but a wedged git must still not
+            # freeze the badge: terminate, reap off-thread, retry next TTL.
+            _terminate_process(state.proc, state.out)
+            state.out = None
             state.proc = None
             state.timestamp = now  # delay next spawn by one full TTL
 
     if state.timestamp + _GIT_STATUS_TTL <= now and state.proc is None:
         state.timestamp = now
-        with contextlib.suppress(Exception):
+        # stdout goes to a temp file rather than a pipe: a pipe fills at ~64
+        # KiB and would deadlock git on repositories with many untracked files.
+        # Owned by the state and closed when the result is collected or the
+        # process is discarded, so it cannot be scoped to a ``with`` block.
+        out = tempfile.TemporaryFile("w+", encoding="utf-8")  # noqa: SIM115
+        try:
             state.proc = subprocess.Popen(
                 ["git", "status", "--porcelain", "-b"],
-                stdout=subprocess.PIPE,
+                stdout=out,
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
+        except Exception:
+            out.close()
+        else:
+            state.out = out
 
     return state.dirty, state.ahead, state.behind
 
@@ -1086,7 +1169,9 @@ class _ToastEntry:
     topic: str | None
     """There can be only one toast of each non-None topic in the queue."""
     message: str
-    expires_at: float
+    duration: float
+    expires_at: float | None = None
+    """Stamped when the entry first becomes the head of its queue."""
 
 
 class RunningPromptDelegate(Protocol):
@@ -1144,7 +1229,7 @@ def toast(
 ) -> None:
     queue = _toast_queues[position]
     duration = max(duration, _IDLE_REFRESH_INTERVAL)
-    entry = _ToastEntry(topic=topic, message=message, expires_at=time.monotonic() + duration)
+    entry = _ToastEntry(topic=topic, message=message, duration=duration)
     if topic is not None:
         # Remove existing toasts with the same topic
         for existing in list(queue):
@@ -1159,11 +1244,16 @@ def toast(
 def _current_toast(position: Literal["left", "right"] = "left") -> _ToastEntry | None:
     queue = _toast_queues[position]
     now = time.monotonic()
-    while queue and queue[0].expires_at <= now:
+    while queue:
+        head = queue[0]
+        if head.expires_at is None:
+            # A queued toast starts its clock only once it is actually shown.
+            head.expires_at = now + head.duration
+            return head
+        if head.expires_at > now:
+            return head
         queue.popleft()
-    if not queue:
-        return None
-    return queue[0]
+    return None
 
 
 def _build_toolbar_tips(clipboard_available: bool) -> list[str]:

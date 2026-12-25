@@ -414,7 +414,8 @@ def _stringify_tool_calls(tool_calls: Sequence[ToolCall]) -> str:
             args_str = json.dumps(args, ensure_ascii=False)
         except (json.JSONDecodeError, TypeError):
             args_str = args_raw
-        lines.append(f"Tool Call: {tc.function.name}({args_str})")
+        call_id = f" [call_id: {tc.id}]" if tc.id else ""
+        lines.append(f"Tool Call: {tc.function.name}({args_str}){call_id}")
     return "\n".join(lines)
 
 
@@ -485,7 +486,11 @@ async def perform_export(
         if not output.is_absolute():
             output = default_dir / output
         # Keep explicit "directory intent" even when the directory does not exist yet.
-        if directory_hint or output.is_dir():
+        try:
+            is_directory = output.is_dir()
+        except OSError as e:
+            return f"Failed to inspect export path: {e}"
+        if directory_hint or is_directory:
             output = output / default_name
     else:
         output = default_dir / default_name
@@ -532,6 +537,19 @@ def is_sensitive_file(filename: str) -> bool:
     return any(pat in name for pat in _SENSITIVE_FILE_PATTERNS)
 
 
+def _context_token_count(context: object) -> int:
+    """Tokens already accounted in *context*, including pending estimates.
+
+    Pending tokens (a compacted tail that has not been re-counted yet) must
+    count towards the budget, otherwise an import slips past the check right
+    before they are charged.
+    """
+    pending_aware = getattr(context, "token_count_with_pending", None)
+    if isinstance(pending_aware, int) and not isinstance(pending_aware, bool):
+        return pending_aware
+    return int(getattr(context, "token_count", 0))
+
+
 def _validate_import_token_budget(
     estimated_tokens: int,
     current_token_count: int,
@@ -576,10 +594,19 @@ async def resolve_import_source(
     if not target_path.is_absolute():
         target_path = Path(str(work_dir)) / target_path
 
-    if target_path.exists() and target_path.is_dir():
-        return "The specified path is a directory; please provide a file to import."
+    try:
+        is_directory = target_path.is_dir()
+        is_file = target_path.is_file()
+    except OSError:
+        # An over-long or unreadable path (ENAMETOOLONG, EACCES) cannot be a
+        # local file; fall through to the session-ID interpretation instead of
+        # raising out of the import command.
+        is_directory = False
+        is_file = False
 
-    if target_path.exists() and target_path.is_file():
+    if is_directory:
+        return "The specified path is a directory; please provide a file to import."
+    if is_file:
         if not is_importable_file(target_path.name):
             return (
                 f"Unsupported file type '{target_path.suffix}'. "
@@ -691,12 +718,21 @@ async def perform_import(
     content, source_desc = result
     message = build_import_message(content, source_desc)
 
-    # Token budget check — reject before mutating context.
+    # Token budget check — reject before mutating context.  Include tokens
+    # still pending from the last turn, otherwise a nearly-full context slips
+    # past the check right before those tokens are accounted.
     estimated = estimate_text_tokens([message])
-    if error := _validate_import_token_budget(estimated, context.token_count, max_context_size):
+    if error := _validate_import_token_budget(
+        estimated, _context_token_count(context), max_context_size
+    ):
         return error
 
-    await context.append_message(message)
-    await context.update_token_count(context.token_count + estimated)
+    try:
+        await context.append_message(message)
+        # Write back a count that includes tokens still pending, so the next
+        # turn does not re-read a stale total.
+        await context.update_token_count(_context_token_count(context) + estimated)
+    except OSError as e:
+        return f"Failed to record imported content: {e}"
 
     return (source_desc, len(content))
