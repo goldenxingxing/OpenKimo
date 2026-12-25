@@ -92,14 +92,14 @@ def db_session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _write_initial_admin_credential(credential_path: Path, password: str) -> None:
-    """Atomically write (or overwrite) the initial admin credential file at 0600.
+def _prepare_initial_admin_credential(credential_path: Path, password: str) -> Path:
+    """Write *password* to a fresh 0600 temp file next to *credential_path*.
 
     The documented recovery flow deletes ``users.db`` to rebuild the admin
     account, which leaves the previous ``initial-admin-password.txt`` behind.
     Exclusive creation (``O_EXCL``) crashed startup with ``FileExistsError``;
-    replacing via a fresh 0600 temp file guarantees the password on disk is
-    the plaintext matching the admin hash inserted into this fresh database.
+    writing a temp file and replacing it after commit guarantees the published
+    password both matches the committed admin hash and carries mode 0600.
     """
     fd, tmp_name = tempfile.mkstemp(
         dir=credential_path.parent, prefix=f".{credential_path.name}.", suffix=".tmp"
@@ -108,10 +108,10 @@ def _write_initial_admin_credential(credential_path: Path, password: str) -> Non
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(f"{password}\n")
-        os.replace(tmp_path, credential_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
 
 
 def init_db() -> None:
@@ -126,39 +126,70 @@ def init_db() -> None:
         conn.execute(_CREATE_BRANDING_TABLE)
         conn.commit()
 
-        # Create default admin only when table is empty
-        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-        if row[0] == 0:
-            admin_id = str(uuid.uuid4())
-            # No published default password. A well-known credential on a
-            # privileged account is a backdoor, not a convenience: the account
-            # is created on first boot only, but that boot is exactly when the
-            # deployment is most likely to be reachable. Set
-            # KIMO_INITIAL_ADMIN_PASSWORD to choose the password; otherwise one
-            # is generated and printed once, here and nowhere else.
-            initial_password = os.environ.get("KIMO_INITIAL_ADMIN_PASSWORD")
-            if not initial_password:
-                initial_password = secrets.token_urlsafe(16)
-                # Supervisors capture stdout/stderr into durable logs, so never
-                # print the credential there. Store it once in a 0600 file and
-                # announce only the path.
-                credential_path = _get_share_dir() / "initial-admin-password.txt"
-                _write_initial_admin_credential(credential_path, initial_password)
-                print(
-                    "KIMO_INITIAL_ADMIN_PASSWORD not set; generated a random password "
-                    "for the initial 'admin' account and stored it with mode 0600 at "
-                    f"{credential_path}",
-                    file=sys.stderr,
+        # Create default admin only when table is empty. The emptiness check
+        # and the insert run in one IMMEDIATE transaction: schema creation is
+        # committed above, so without the write lock two concurrent
+        # initializers both see an empty table and one loses on
+        # UNIQUE(username) for 'admin'.
+        conn.execute("BEGIN IMMEDIATE")
+        created = False
+        credential_path = _get_share_dir() / "initial-admin-password.txt"
+        pending_credential: Path | None = None
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+            if row[0] == 0:
+                created = True
+                admin_id = str(uuid.uuid4())
+                # No published default password. A well-known credential on a
+                # privileged account is a backdoor, not a convenience: the account
+                # is created on first boot only, but that boot is exactly when the
+                # deployment is most likely to be reachable. Set
+                # KIMO_INITIAL_ADMIN_PASSWORD to choose the password; otherwise one
+                # is generated and printed once, here and nowhere else.
+                initial_password = os.environ.get("KIMO_INITIAL_ADMIN_PASSWORD")
+                if not initial_password:
+                    initial_password = secrets.token_urlsafe(16)
+                    # Supervisors capture stdout/stderr into durable logs, so never
+                    # print the credential there. Store it once in a 0600 file and
+                    # announce only the path. The file is only published once the
+                    # row below has committed.
+                    pending_credential = _prepare_initial_admin_credential(
+                        credential_path, initial_password
+                    )
+                password_hash = _hash_password(initial_password)
+                conn.execute(
+                    """
+                    INSERT INTO users (id, username, password_hash, role, is_active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (admin_id, "admin", password_hash, "admin", 1, time.time()),
                 )
-            password_hash = _hash_password(initial_password)
-            conn.execute(
-                """
-                INSERT INTO users (id, username, password_hash, role, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (admin_id, "admin", password_hash, "admin", 1, time.time()),
-            )
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            if pending_credential is not None:
+                pending_credential.unlink(missing_ok=True)
+            raise
+
+        if not created:
+            return
+        if pending_credential is not None:
+            try:
+                os.replace(pending_credential, credential_path)
+            finally:
+                pending_credential.unlink(missing_ok=True)
+            print(
+                "KIMO_INITIAL_ADMIN_PASSWORD not set; generated a random password "
+                "for the initial 'admin' account and stored it with mode 0600 at "
+                f"{credential_path}",
+                file=sys.stderr,
+            )
+        else:
+            # The admin was created from KIMO_INITIAL_ADMIN_PASSWORD. A file
+            # left over from an earlier bootstrap would advertise a password
+            # that no longer matches the stored hash.
+            with contextlib.suppress(FileNotFoundError):
+                credential_path.unlink()
 
 
 def ensure_local_owner() -> dict[str, Any] | None:
@@ -170,36 +201,44 @@ def ensure_local_owner() -> dict[str, Any] | None:
     random password and the ``admin`` role.  Safe to call repeatedly.
     """
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM users WHERE username = 'local'").fetchone()
-        if row is not None:
-            user = dict(row)
-            if not user.get("is_active") or user.get("role") != "admin":
-                conn.execute(
-                    "UPDATE users SET role = 'admin', is_active = 1 WHERE id = ?",
-                    (user["id"],),
-                )
-                conn.commit()
-                row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
-                return dict(row) if row is not None else None
-            return user
-        user_id = str(uuid.uuid4())
-        conn.execute(
-            """
-            INSERT INTO users (id, username, password_hash, role, is_active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                "local",
-                _hash_password(secrets.token_urlsafe(32)),
-                "admin",
-                1,
-                time.time(),
-            ),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        return dict(row) if row is not None else None
+        # The lookup and the insert must be one serialized write transaction:
+        # workers sharing users.db would otherwise both miss the row and one
+        # would lose on UNIQUE(username) instead of reusing the existing owner.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM users WHERE username = 'local'").fetchone()
+            if row is not None:
+                user = dict(row)
+                if not user.get("is_active") or user.get("role") != "admin":
+                    conn.execute(
+                        "UPDATE users SET role = 'admin', is_active = 1 WHERE id = ?",
+                        (user["id"],),
+                    )
+                    conn.commit()
+                    row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+                    return dict(row) if row is not None else None
+                return user
+            user_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO users (id, username, password_hash, role, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    "local",
+                    _hash_password(secrets.token_urlsafe(32)),
+                    "admin",
+                    1,
+                    time.time(),
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row is not None else None
+        except BaseException:
+            conn.rollback()
+            raise
 
 
 __all__ = [

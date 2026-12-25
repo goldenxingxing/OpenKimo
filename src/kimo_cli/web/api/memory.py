@@ -81,19 +81,19 @@ def _release_inflight_archive(key: tuple[str, str], task: asyncio.Task[None]) ->
 def _check_session_owner(
     session_id: UUID, user: dict[str, Any], session: Any | None = None
 ) -> None:
-    """Block KB access by users who don't own this session unless they are admin."""
+    """Refuse a session the caller may not access, per the /api/sessions policy.
+
+    Delegates to :func:`may_access_session` so ownerless sessions and the
+    work-dir allow-list are judged exactly as ``GET /api/sessions/{id}`` does.
+    """
+    from kimo_cli.web.api.sessions import may_access_session
+
     if session is None:
         session = load_session_by_id(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if user.get("role") == "admin":
-        return
-    owner_id = getattr(session, "owner_id", None)
-    if owner_id is None:
-        # Pre-multi-user / anonymous sessions: any logged-in user may edit.
-        return
-    if owner_id != user["id"]:
-        # 404, matching /api/sessions/{id}. A 403 here and a 404 there answers
+    if not may_access_session(session, user):
+        # 404, matching /api/sessions/{id}: a 403 here and a 404 there answer
         # two different questions about the same id: "it exists and is not
         # yours" versus "no such session" — which hands back exactly the
         # existence the 404 convention is there to withhold.
@@ -406,7 +406,10 @@ def _load_context_messages(path: Path) -> list[Message]:
             if not isinstance(obj, dict):
                 continue
             obj_dict = cast(dict[str, Any], obj)
-            if obj_dict.get("role") in _CONTEXT_NON_MESSAGE_ROLES:
+            role = obj_dict.get("role")
+            # A non-string role (e.g. ``[]``) would raise TypeError on the
+            # frozenset lookup, outside the try below, and abort the whole load.
+            if isinstance(role, str) and role in _CONTEXT_NON_MESSAGE_ROLES:
                 continue
             try:
                 out.append(Message.model_validate(obj_dict))
@@ -455,7 +458,14 @@ async def _summarize_via_llm(history: list[Message]) -> str:
     if provider_config is None:
         return ""
 
-    oauth = OAuthManager(config)
+    try:
+        oauth = await asyncio.to_thread(OAuthManager, config)
+    except Exception:
+        # Constructing the manager loads tokens, may migrate them and writes
+        # config — blocking I/O that can fail. The docstring promises "" on any
+        # failure, so the archive falls back to raw_tail_summary instead.
+        logger.warning("memory archive: oauth init failed", exc_info=True)
+        return ""
     try:
         await oauth.ensure_fresh()
     except Exception:
@@ -516,16 +526,19 @@ _BUS = MemoryEventBus()
 def _stored_summary_for(path: Path, session_id: str, summary_text: str) -> SessionSummary | None:
     """The on-disk record to report when an append dropped its input as a repeat.
 
-    Prefers this session's own record; an exact repeat of *another* session's
-    text has none, and there the identical record is the only honest answer.
+    Prefers an exact match on *summary_text* (this session's among them); only
+    when no record carries that text does this session's latest record win.
     """
     records = read_recent_summaries(path)
+    exact = [s for s in records if s.summary == summary_text]
+    own_exact = [s for s in exact if s.session_id == session_id]
+    if own_exact:
+        return own_exact[-1]
+    if exact:
+        return exact[-1]
     own = [s for s in records if s.session_id == session_id]
     if own:
         return own[-1]
-    for record in reversed(records):
-        if record.summary == summary_text:
-            return record
     return None
 
 

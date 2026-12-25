@@ -8,6 +8,7 @@ They have no knowledge of the event loop or prompt_toolkit.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -49,6 +50,40 @@ _ELLIPSIS = "..."
 _THINKING_PREVIEW_LINES = 6
 _SELF_CLOSING_BLOCKS = frozenset(("fence", "code_block", "hr", "html_block"))
 MAX_SUBAGENT_TOOL_CALLS_TO_SHOW = 4
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+
+
+def _has_blank_line(text: str) -> bool:
+    """Whether *text* contains an empty line, treating CRLF and CR as newlines."""
+    return _BLANK_LINE_RE.search(text.replace("\r\n", "\n").replace("\r", "\n")) is not None
+
+
+def _next_line_start(text: str, start: int) -> int | None:
+    """Return the offset just past the next line ending at or after *start*.
+
+    markdown-it normalizes CRLF and lone CR to LF before parsing, so line
+    numbers must be counted over the same universal newlines.
+    """
+    idx = start
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            return idx + 1
+        if ch == "\r":
+            return idx + 2 if idx + 1 < length and text[idx + 1] == "\n" else idx + 1
+        idx += 1
+    return None
+
+
+def _leading_line_ending(text: str) -> str | None:
+    """Return the line ending *text* starts with (CRLF, LF or CR), if any."""
+    if text.startswith("\r\n"):
+        return "\r\n"
+    if text.startswith(("\n", "\r")):
+        return text[0]
+    return None
+
 
 # Animated bullet frames shown after the "Thinking" label. Dots grow in
 # from the left, reach three, then drain out from the left — a continuous
@@ -155,11 +190,14 @@ def _find_committed_boundary(text: str) -> int | None:
     if len(block_maps) < 2:
         return None
 
-    # Convert end-line number to character offset by scanning newlines.
+    # Convert end-line number to character offset by scanning line endings.
     target_line = block_maps[-2][1]
     offset = 0
     for _ in range(target_line):
-        offset = text.index("\n", offset) + 1
+        next_offset = _next_line_start(text, offset)
+        if next_offset is None:
+            return None
+        offset = next_offset
     return offset
 
 
@@ -198,21 +236,43 @@ class _ContentBlock:
         self.is_think = is_think
         self._show_thinking_stream = show_thinking_stream
         self._spinner = Spinner("dots", "")
-        self.raw_text = ""
+        # Streamed chunks are buffered and joined lazily: re-concatenating the
+        # whole accumulated string on every chunk was quadratic.
+        self._chunks: list[str] = []
+        self._raw_text: str | None = None
         # Accumulated float estimate — avoids per-chunk int truncation.
         self._token_count: float = 0.0
         self._start_time = time.monotonic()
         # Incremental commitment state (composing only).
         self._committed_len = 0
         self._has_printed_bullet = False
+        self._pending_has_blank_line = False
+        self._ends_with_newline = False
 
     # -- Public API ----------------------------------------------------------
 
+    @property
+    def raw_text(self) -> str:
+        """The full accumulated text, joined on demand."""
+        if self._raw_text is None:
+            self._raw_text = "".join(self._chunks)
+        return self._raw_text
+
     def append(self, content: str) -> None:
-        self.raw_text += content
+        self._chunks.append(content)
+        self._raw_text = None
         self._token_count += _estimate_tokens(content)
-        # Block boundaries require newlines; skip parse for mid-line chunks.
-        if not self.is_think and "\n" in content:
+        if self.is_think or not content:
+            return
+        # A new top-level markdown block requires an empty line. Without one
+        # there is nothing to commit, and re-parsing the growing tail on every
+        # newline chunk made a long single block (e.g. an unclosed code fence)
+        # quadratic.
+        window = f"\n{content}" if self._ends_with_newline else content
+        self._ends_with_newline = content.endswith(("\n", "\r"))
+        if not self._pending_has_blank_line and _has_blank_line(window):
+            self._pending_has_blank_line = True
+        if self._pending_has_blank_line:
             self._flush_committed()
 
     def compose(self) -> RenderableType:
@@ -291,9 +351,11 @@ class _ContentBlock:
         # resets its internal new_line state).  Preserve the visual break by
         # printing an explicit blank line and consuming the leading newline.
         remaining = self._pending_text()
-        if remaining.startswith("\n"):
+        line_ending = _leading_line_ending(remaining)
+        if line_ending is not None:
             console.print()
-            self._committed_len += 1
+            self._committed_len += len(line_ending)
+        self._pending_has_blank_line = _has_blank_line(self._pending_text())
 
     def _compose_spinner(self) -> Spinner:
         elapsed = time.monotonic() - self._start_time
@@ -417,14 +479,22 @@ class _ToolCallBlock:
         self._last_subagent_tool_call = tool_call
 
     def append_sub_tool_call_part(self, tool_call_part: ToolCallPart):
-        if self._last_subagent_tool_call is None:
+        # Providers that interleave parallel calls tag each delta with its id;
+        # funnel those to the owning call instead of the last one seen. Untagged
+        # deltas keep following the most recent call.
+        target: ToolCall | None = None
+        if tool_call_part.tool_call_id:
+            target = self._ongoing_subagent_tool_calls.get(tool_call_part.tool_call_id)
+        if target is None:
+            target = self._last_subagent_tool_call
+        if target is None:
             return
         if not tool_call_part.arguments_part:
             return
-        if self._last_subagent_tool_call.function.arguments is None:
-            self._last_subagent_tool_call.function.arguments = tool_call_part.arguments_part
+        if target.function.arguments is None:
+            target.function.arguments = tool_call_part.arguments_part
         else:
-            self._last_subagent_tool_call.function.arguments += tool_call_part.arguments_part
+            target.function.arguments += tool_call_part.arguments_part
 
     def finish_sub_tool_call(self, tool_result: ToolResult):
         sub_tool_call = self._ongoing_subagent_tool_calls.pop(tool_result.tool_call_id, None)
@@ -436,7 +506,10 @@ class _ToolCallBlock:
             return
 
         if self._last_subagent_tool_call is sub_tool_call:
-            self._last_subagent_tool_call = None
+            # Untagged deltas continue on a call that is still streaming.
+            self._last_subagent_tool_call = next(
+                reversed(self._ongoing_subagent_tool_calls.values()), None
+            )
 
         self._finished_subagent_tool_calls.append(
             _ToolCallBlock.FinishedSubCall(

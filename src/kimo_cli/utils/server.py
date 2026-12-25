@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
+import ipaddress
 import socket
+import sys
 import textwrap
 
 
@@ -20,14 +23,37 @@ def format_url(host: str, port: int) -> str:
 
 
 def is_local_host(host: str) -> bool:
-    """Check whether *host* resolves to a loopback address."""
-    return host in {"127.0.0.1", "localhost", "::1"}
+    """Check whether *host* is a loopback address (127.0.0.0/8, ::1, localhost)."""
+    candidate = host.strip().lower()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    candidate = candidate.rstrip(".")
+    if candidate == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def _prepare_probe_socket(s: socket.socket) -> None:
+    """Configure a probe socket so ``bind`` reports a port already in use."""
+    if sys.platform == "win32":
+        # On Windows SO_REUSEADDR lets a socket bind a port another process is
+        # already listening on, so the probe would report an occupied port as
+        # free. Exclusive binding is what an availability probe needs there.
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        return
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
 
 def find_available_port(host: str, start_port: int, max_attempts: int = 10) -> int:
     """Find an available port starting from *start_port*.
 
-    Raises ``RuntimeError`` if no port is available within the range.
+    Raises ``RuntimeError`` if no port is available within the range. Other
+    ``OSError``s (unknown host, unassigned address, denied port) propagate.
     """
     if max_attempts <= 0:
         raise ValueError("max_attempts must be positive")
@@ -38,12 +64,19 @@ def find_available_port(host: str, start_port: int, max_attempts: int = 10) -> i
     for offset in range(max_attempts):
         port = start_port + offset
         with socket.socket(family, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            _prepare_probe_socket(s)
             try:
                 s.bind((host, port))
                 return port
-            except (OSError, OverflowError):
+            except OverflowError:
                 continue
+            except OSError as err:
+                # Only a busy port means "try the next one"; an unresolvable
+                # host, an unassigned address or a denied port must surface as
+                # itself instead of "cannot find available port".
+                if err.errno == errno.EADDRINUSE:
+                    continue
+                raise
     raise RuntimeError(
         f"Cannot find available port in range {start_port}-{start_port + max_attempts - 1}"
     )
@@ -103,7 +136,7 @@ def print_banner(lines: list[str]) -> None:
         return s.removeprefix("<center>").removeprefix("<nowrap>")
 
     content_lines = [strip_tags(line) for line in processed if line != "<hr>"]
-    width = max(60, *(len(line) for line in content_lines))
+    width = max([60, *(len(line) for line in content_lines)])
     top = "+" + "=" * (width + 2) + "+"
 
     print(top)

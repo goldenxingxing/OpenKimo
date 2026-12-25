@@ -527,7 +527,8 @@ type SessionsSidebarProps = {
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
   onOpenCreateDialog: () => void;
-  onCreateSessionInDir?: (workDir: string) => void;
+  /** Create a session in this directory; failures are reported by the sidebar. */
+  onCreateSessionInDir?: (workDir: string) => unknown;
   onOpenImBridge?: () => void;
   onOpenComputerUse?: () => void;
   /** The computer-use session, shown under its own entry instead of the list. */
@@ -638,9 +639,12 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
-  // Guard against re-entry: pressing Enter and the resulting blur (e.g. when
-  // the user clicks the toast to dismiss it) both call handleSaveEdit.
-  const isSavingRenameRef = useRef(false);
+  // Guard against re-entry for one edit: pressing Enter and the resulting blur
+  // (e.g. when the user clicks the toast to dismiss it) both call handleSaveEdit.
+  // The token identifies the edit a save belongs to, so a newer edit is never
+  // closed by an older request settling.
+  const renameEditTokenRef = useRef(0);
+  const savingRenameTokenRef = useRef<number | null>(null);
 
   // Session search state
   const [sessionSearch, setSessionSearch] = useState(searchQuery);
@@ -713,6 +717,24 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
     setIsMultiSelectMode(false);
     setSelectedSessionIds(new Set());
   }, []);
+
+  // Bulk actions are not atomic: processed sessions leave their list while the
+  // failed ones stay. Drop ids whose row is gone so the count, the delete
+  // confirmation and a retry only ever cover rows still on screen — otherwise
+  // already-deleted ids keep failing with 404 and cannot be deselected.
+  useEffect(() => {
+    setSelectedSessionIds((prev) => {
+      if (prev.size === 0) return prev;
+      const available = new Set<string>();
+      for (const session of sessions) available.add(session.id);
+      for (const session of archivedSessions) available.add(session.id);
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (available.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [sessions, archivedSessions]);
 
   const toggleSessionSelection = useCallback((sessionId: string) => {
     setSelectedSessionIds((prev) => {
@@ -976,6 +998,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
           toast.error(t("action.rename_busy"));
           return;
         }
+        renameEditTokenRef.current += 1;
         setEditingSessionId(session.id);
         setEditingTitle(normalizeTitle(session.title));
       }
@@ -993,7 +1016,8 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
   };
 
   const handleSaveEdit = async () => {
-    if (isSavingRenameRef.current) {
+    const editToken = renameEditTokenRef.current;
+    if (savingRenameTokenRef.current === editToken) {
       return;
     }
     if (!(editingSessionId && onRenameSession)) {
@@ -1007,21 +1031,36 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
       return;
     }
 
-    isSavingRenameRef.current = true;
+    const sessionId = editingSessionId;
+    savingRenameTokenRef.current = editToken;
     try {
       // renameSession toasts the backend's reason on failure. Either way the
       // edit ends here: a rejected save must not pin the unsaved title in the
       // input — revert to the original until the user tries again.
-      await onRenameSession(editingSessionId, trimmedTitle);
+      await onRenameSession(sessionId, trimmedTitle);
     } catch (err) {
       reportFailure(err);
     } finally {
-      isSavingRenameRef.current = false;
-      handleCancelEdit();
+      if (savingRenameTokenRef.current === editToken) {
+        savingRenameTokenRef.current = null;
+      }
+      // Close only the edit this save belongs to: text typed or another rename
+      // started while the request was in flight must survive it.
+      if (renameEditTokenRef.current === editToken) {
+        handleCancelEdit();
+      }
     }
   };
 
+  const handleEditingTitleChange = useCallback((value: string) => {
+    // Every keystroke is a new edit revision, so a save of the previous text
+    // cannot close the editor under the newer input.
+    renameEditTokenRef.current += 1;
+    setEditingTitle(value);
+  }, []);
+
   const handleCancelEdit = () => {
+    renameEditTokenRef.current += 1;
     setEditingSessionId(null);
     setEditingTitle("");
   };
@@ -1499,7 +1538,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                                   <button
                                     type="button"
                                     aria-label={t("list.newSessionIn", { name: group.displayName })}
-                                    className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 group-hover/dir:opacity-100 hover:bg-accent hover:text-foreground transition-all"
+                                    className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground opacity-0 group-hover/dir:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-accent hover:text-foreground transition-all"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       if (hasPlatformModifier(e)) {
@@ -1508,7 +1547,9 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                                         url.searchParams.set(SESSION_WORK_DIR_PARAM, group.workDir);
                                         window.open(url.toString(), "_blank");
                                       } else {
-                                        onCreateSessionInDir(group.workDir);
+                                        Promise.resolve(onCreateSessionInDir(group.workDir)).catch(
+                                          reportFailure,
+                                        );
                                       }
                                     }}
                                   >
@@ -1542,7 +1583,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                                       showCheckbox={showCheckbox}
                                       isEditing={isEditing}
                                       editingTitle={editingTitle}
-                                      onEditingTitleChange={setEditingTitle}
+                                      onEditingTitleChange={handleEditingTitleChange}
                                       onSaveEdit={handleSaveEdit}
                                       onCancelEdit={handleCancelEdit}
                                       normalizeTitle={normalizeTitle}
@@ -1601,7 +1642,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                       showCheckbox={showCheckbox}
                       isEditing={isEditing}
                       editingTitle={editingTitle}
-                      onEditingTitleChange={setEditingTitle}
+                      onEditingTitleChange={handleEditingTitleChange}
                       onSaveEdit={handleSaveEdit}
                       onCancelEdit={handleCancelEdit}
                       normalizeTitle={normalizeTitle}
@@ -1723,7 +1764,7 @@ export const SessionsSidebar = memo(function SessionsSidebarComponent({
                                   showCheckbox={showCheckbox}
                                   isEditing={false}
                                   editingTitle={editingTitle}
-                                  onEditingTitleChange={setEditingTitle}
+                                  onEditingTitleChange={handleEditingTitleChange}
                                   onSaveEdit={handleSaveEdit}
                                   onCancelEdit={handleCancelEdit}
                                   normalizeTitle={normalizeTitle}

@@ -1,4 +1,4 @@
-import { type UIEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type SessionInfo, importSession, listSessions } from "@/lib/api";
 import {
   ExplorerToolbar,
@@ -30,6 +30,7 @@ interface ProjectGroupData {
 export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [sortMode, setSortMode] = useState<SortMode>("time");
   const [grouped, setGrouped] = useState(true);
@@ -38,6 +39,8 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
   const [importing, setImporting] = useState(false);
   const [displayCount, setDisplayCount] = useState(PAGE_SIZE);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const searchText = search.trim();
 
   // Reset display count when filters change
   useEffect(() => {
@@ -57,15 +60,26 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     }
   };
 
-  useEffect(() => {
+  const loadInitialSessions = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
-    listSessions()
-      .then((updated) => {
-        if (seq === refreshSeqRef.current) setSessions(updated);
-      })
-      .catch(console.error)
-      .finally(() => setLoading(false));
+    setLoadError(null);
+    setLoading(true);
+    try {
+      const updated = await listSessions();
+      if (seq === refreshSeqRef.current) setSessions(updated);
+    } catch (err) {
+      console.error(err);
+      if (seq === refreshSeqRef.current) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === refreshSeqRef.current) setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadInitialSessions();
+  }, [loadInitialSessions]);
 
   // Keyboard: / to focus search
   useEffect(() => {
@@ -111,8 +125,8 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     }
 
     // Apply search filter (trim handles pasted IDs with whitespace)
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
+    if (searchText) {
+      const q = searchText.toLowerCase();
       result = result.filter(
         (s) =>
           s.session_id.toLowerCase().includes(q) ||
@@ -122,7 +136,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     }
 
     return result;
-  }, [sessions, search, filterMode]);
+  }, [sessions, searchText, filterMode]);
 
   const sorted = useMemo(() => {
     const arr = [...filtered];
@@ -136,14 +150,31 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     return arr;
   }, [filtered, sortMode]);
 
-  // Auto-expand when content doesn't fill the container (no scrollbar → onScroll never fires)
+  // Auto-expand when content doesn't fill the container (no scrollbar → onScroll never fires).
+  // Grouped and flat layouts have different heights, ProjectGroup collapses on
+  // its own state, and a viewport resize changes how many rows fit, so re-check
+  // on container/content resize as well as on state changes.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || displayCount >= sorted.length) return;
-    if (el.scrollHeight <= el.clientHeight) {
-      setDisplayCount((prev) => Math.min(prev + PAGE_SIZE, sorted.length));
-    }
-  }, [displayCount, sorted.length, viewMode]);
+    if (!el) return;
+
+    const expandIfNotFilled = () => {
+      setDisplayCount((prev) => {
+        if (prev >= sorted.length) return prev;
+        if (el.scrollHeight > el.clientHeight) return prev;
+        return Math.min(prev + PAGE_SIZE, sorted.length);
+      });
+    };
+
+    expandIfNotFilled();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => expandIfNotFilled());
+    observer.observe(el);
+    // Direct children include each ProjectGroup, so a collapse/expand re-checks fill.
+    for (const child of Array.from(el.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [displayCount, sorted.length, viewMode, grouped]);
 
   const groups = useMemo((): ProjectGroupData[] => {
     if (!grouped) return [];
@@ -177,7 +208,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
   // Infinite scroll handler — called via React onScroll prop
   const handleScroll = (e: UIEvent<HTMLDivElement>) => {
     // Guard: don't increment if we're already showing everything
-    if (displayCount >= sorted.length) return;
+    if (!hasMore) return;
     const el = e.currentTarget;
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) {
       setDisplayCount((prev) => Math.min(prev + PAGE_SIZE, sorted.length));
@@ -190,22 +221,30 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
     [sorted, displayCount],
   );
 
-  // Paginated groups
+  // Paginated groups: whole groups only. Slicing mid-group made ProjectGroup
+  // render `sessions.length` as a pagination remainder instead of the project's
+  // real session count.
   const displayedGroups = useMemo((): ProjectGroupData[] => {
     if (!grouped) return [];
-    // Show groups but limit total sessions rendered
-    let remaining = displayCount;
+    let shown = 0;
     const result: ProjectGroupData[] = [];
     for (const g of groups) {
-      if (remaining <= 0) break;
-      const sliced = g.sessions.slice(0, remaining);
-      result.push({ workDir: g.workDir, sessions: sliced });
-      remaining -= sliced.length;
+      if (shown >= displayCount) break;
+      result.push(g);
+      shown += g.sessions.length;
     }
     return result;
   }, [groups, grouped, displayCount]);
 
-  const hasMore = sorted.length > displayCount;
+  const displayedSessionCount = useMemo(
+    () =>
+      grouped
+        ? displayedGroups.reduce((sum, g) => sum + g.sessions.length, 0)
+        : displayedSessions.length,
+    [grouped, displayedGroups, displayedSessions],
+  );
+
+  const hasMore = sorted.length > displayedSessionCount;
 
   if (loading) {
     return (
@@ -233,6 +272,22 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
             ))}
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (loadError && sessions.length === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground">
+        <span className="text-destructive">Failed to load sessions</span>
+        <span className="text-xs break-all">{loadError}</span>
+        <button
+          type="button"
+          onClick={() => void loadInitialSessions()}
+          className="mt-2 rounded-md border px-3 py-1.5 text-xs hover:bg-muted transition-colors"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -265,7 +320,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
               sessions={g.sessions}
               onSelectSession={onSelectSession}
               compact={viewMode === "compact"}
-              searchQuery={search}
+              searchQuery={searchText}
               onSessionDeleted={handleSessionDeleted}
             />
           ))
@@ -277,7 +332,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
                 session={s}
                 onSelect={() => onSelectSession(`${s.work_dir_hash}/${s.session_id}`)}
                 compact
-                searchQuery={search}
+                searchQuery={searchText}
                 onDeleted={handleSessionDeleted}
               />
             ))}
@@ -289,7 +344,7 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
                 key={`${s.session_id}-${s.work_dir_hash}`}
                 session={s}
                 onSelect={() => onSelectSession(`${s.work_dir_hash}/${s.session_id}`)}
-                searchQuery={search}
+                searchQuery={searchText}
                 onDeleted={handleSessionDeleted}
               />
             ))}
@@ -299,24 +354,24 @@ export function SessionsExplorer({ onSelectSession }: SessionsExplorerProps) {
         {/* Infinite scroll indicator */}
         {hasMore && (
           <div className="flex justify-center py-4 text-xs text-muted-foreground">
-            Loading more sessions... ({displayCount} / {sorted.length})
+            Loading more sessions... ({displayedSessionCount} / {sorted.length})
           </div>
         )}
 
-        {filtered.length === 0 && search && (
+        {filtered.length === 0 && searchText && (
           <div className="flex items-center justify-center text-muted-foreground text-sm py-12">
-            No sessions matching &quot;{search}&quot;
+            No sessions matching &quot;{searchText}&quot;
           </div>
         )}
 
-        {filtered.length === 0 && !search && filterMode === "imported" && (
+        {filtered.length === 0 && !searchText && filterMode === "imported" && (
           <div className="flex flex-col items-center justify-center text-muted-foreground text-sm py-12 gap-2">
             <span>No imported sessions</span>
             <span className="text-xs">Import a session ZIP to get started.</span>
           </div>
         )}
 
-        {sessions.length === 0 && !search && filterMode === "all" && (
+        {sessions.length === 0 && !searchText && filterMode === "all" && (
           <div className="flex flex-col items-center justify-center text-muted-foreground py-12 gap-2">
             <span className="text-lg">No sessions found</span>
             <span className="text-sm">

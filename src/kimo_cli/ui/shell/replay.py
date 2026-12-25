@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from kosong.message import ContentPart, Message
 from kosong.tooling import ToolError, ToolOk
 
 from kimo_cli.notifications.llm import is_notification_message
+from kimo_cli.soul.compaction import COMPACTION_OUTPUT_PREFIX
 from kimo_cli.soul.message import is_system_reminder_message
 from kimo_cli.ui.shell.console import console
 from kimo_cli.ui.shell.echo import render_user_echo
@@ -33,6 +33,11 @@ from kimo_cli.wire.types import (
 )
 
 MAX_REPLAY_TURNS = 5
+
+#: First text of a context-compaction summary message (a ``role="user"``
+#: message written by the compactor, not typed by a person). Built from
+#: ``compaction.COMPACTION_OUTPUT_PREFIX`` so the two cannot drift.
+_COMPACTION_SUMMARY_MARKER = f"<system>{COMPACTION_OUTPUT_PREFIX}</system>"
 
 
 @dataclass(slots=True)
@@ -60,9 +65,8 @@ async def replay_recent_history(
     history_turns = (
         [] if start_idx is None else _build_replay_turns_from_history(history[start_idx:])
     )
-    turns = await _build_replay_turns_from_wire(wire_file)
-    if not turns or (history_turns and not _same_user_turns(turns, history_turns)):
-        turns = history_turns
+    turns, complete = await _scan_wire_turns(wire_file)
+    turns = _select_replay_turns(turns, complete=complete, history_turns=history_turns)
     if not turns:
         return
 
@@ -76,17 +80,76 @@ async def replay_recent_history(
                 show_thinking_stream=show_thinking_stream,
             )
         )
-        for event in turn.events:
-            wire.soul_side.send(event)
-            await asyncio.sleep(0)  # yield to UI loop
-        wire.shutdown()
-        with contextlib.suppress(QueueShutDown):
-            await ui_task
+        completed = False
+        try:
+            for event in turn.events:
+                wire.soul_side.send(event)
+                await asyncio.sleep(0)  # yield to UI loop
+            completed = True
+        finally:
+            # Always tear both down. Without this, cancellation or an unexpected
+            # send error left the visualize task alive and the wire open, so
+            # its Rich Live session and keyboard listener outlived the replay.
+            wire.shutdown()
+            if not completed:
+                ui_task.cancel()
+            results = await asyncio.gather(ui_task, return_exceptions=True)
+            if completed:
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, (asyncio.CancelledError, QueueShutDown)
+                    ):
+                        raise result
 
 
 async def _build_replay_turns_from_wire(wire_file: WireFile | None) -> list[_ReplayTurn]:
+    turns, _complete = await _scan_wire_turns(wire_file)
+    return turns
+
+
+def _select_replay_turns(
+    wire_turns: list[_ReplayTurn],
+    *,
+    complete: bool,
+    history_turns: list[_ReplayTurn],
+) -> list[_ReplayTurn]:
+    """Pick the turns to replay from a wire scan and the history view.
+
+    A complete scan is used when its user turns agree with history. An aborted
+    scan may have cut the last turn mid-stream, so that turn is dropped and the
+    recovered prefix is merged with the history view; a recovered prefix that
+    cannot be aligned with history falls back to history altogether.
+    """
+    if complete:
+        if not wire_turns or (history_turns and not _same_user_turns(wire_turns, history_turns)):
+            return history_turns
+        return wire_turns
+
+    if not wire_turns:
+        return history_turns
+    recovered = wire_turns[:-1]
+    if not history_turns:
+        logger.warning("Replay: wire scan aborted; dropped the truncated final turn")
+        return recovered
+    if not _is_user_turn_prefix(recovered, history_turns):
+        logger.warning("Replay: wire scan aborted; falling back to history")
+        return history_turns
+    logger.warning("Replay: wire scan aborted; replaying the last turn from history")
+    return recovered + history_turns[len(recovered) :]
+
+
+def _is_user_turn_prefix(lhs: Sequence[_ReplayTurn], rhs: Sequence[_ReplayTurn]) -> bool:
+    if len(lhs) > len(rhs):
+        return False
+    return [message_stringify(turn.user_message) for turn in lhs] == [
+        message_stringify(turn.user_message) for turn in rhs[: len(lhs)]
+    ]
+
+
+async def _scan_wire_turns(wire_file: WireFile | None) -> tuple[list[_ReplayTurn], bool]:
+    """Return the parsed turns plus whether the wire file was scanned to the end."""
     if wire_file is None or not wire_file.path.exists():
-        return []
+        return [], False
 
     size = wire_file.path.stat().st_size
     if size > 20 * 1024 * 1024:
@@ -95,9 +158,10 @@ async def _build_replay_turns_from_wire(wire_file: WireFile | None) -> list[_Rep
             file=wire_file.path,
             size=size,
         )
-        return []
+        return [], False
 
     turns: deque[_ReplayTurn] = deque(maxlen=MAX_REPLAY_TURNS)
+    complete = False
     try:
         async for record in wire_file.iter_records():
             wire_msg = record.to_wire_message()
@@ -130,13 +194,14 @@ async def _build_replay_turns_from_wire(wire_file: WireFile | None) -> list[_Rep
             if isinstance(wire_msg, StepBegin):
                 current_turn.n_steps = wire_msg.n
             current_turn.events.append(wire_msg)
+        complete = True
     except Exception:
         # Keep what was already parsed. Returning [] made the caller fall back
         # to history_turns, so a single malformed record near the end of a long
         # wire file silently replaced the whole replay with the shorter view —
         # with nothing on screen to say a turn had failed to parse.
         logger.exception("Failed to build replay turns from wire file {file}:", file=wire_file.path)
-    return list(turns)
+    return list(turns), complete
 
 
 def _message_from_user_input(user_input: str | list[ContentPart]) -> Message:
@@ -170,9 +235,17 @@ def _is_user_message(message: Message) -> bool:
         return False
     if message.extract_text().startswith("<system>CHECKPOINT"):
         return False
+    if _is_compaction_summary(message):
+        return False
     if is_notification_message(message):
         return False
     return not is_system_reminder_message(message)
+
+
+def _is_compaction_summary(message: Message) -> bool:
+    """Whether *message* is a context-compaction summary, not human input."""
+    first = message.content[0] if message.content else None
+    return isinstance(first, TextPart) and first.text == _COMPACTION_SUMMARY_MARKER
 
 
 def _find_replay_start(history: Sequence[Message]) -> int | None:
@@ -204,10 +277,14 @@ def _build_replay_turns_from_history(history: Sequence[Message]) -> list[_Replay
                 continue
             if message.tool_call_id is None:
                 continue
-            if any(
-                isinstance(part, TextPart) and part.text.startswith("<system>ERROR")
-                for part in message.content
-            ):
+            # Only the leading text part can be the error marker: a failed
+            # result is ``[<system>ERROR: ...</system>, ...output]`` while the
+            # output of a successful call is appended after the system prompt,
+            # so scanning every part misreads output that starts with that text.
+            first_text = next(
+                (part for part in message.content if isinstance(part, TextPart)), None
+            )
+            if first_text is not None and first_text.text.startswith("<system>ERROR:"):
                 result = ToolError(message=message_stringify(message), output="", brief="")
             else:
                 result = ToolOk(output=message.content)
