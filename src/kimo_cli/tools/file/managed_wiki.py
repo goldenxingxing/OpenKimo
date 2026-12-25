@@ -268,15 +268,10 @@ def _is_windows() -> bool:
 def _is_remote_managed_target(path: KaosPath, runtime: Runtime, manager: WikiManager) -> bool:
     """Use only explicitly expressible remote root mappings; never resolve locally."""
     candidate = str(path.canonical())
-    configured = cast("object", getattr(runtime, "wiki_remote_roots", ()))
     roots = [str(manager.layout.root)]
-    if isinstance(configured, (list, tuple, set, frozenset)):
-        configured_roots = cast(
-            "list[object] | tuple[object, ...] | set[object] | frozenset[object]", configured
-        )
-        for configured_root in configured_roots:
-            if isinstance(configured_root, str):
-                roots.append(configured_root)
+    for configured_root in runtime.wiki_remote_roots:
+        if isinstance(configured_root, str):
+            roots.append(configured_root)
     return any(_is_descendant_text(candidate, root) for root in roots)
 
 

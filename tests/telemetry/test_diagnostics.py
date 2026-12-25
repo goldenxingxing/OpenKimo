@@ -14,7 +14,7 @@ def _reset_state():
     telemetry_mod._session_started_sessions.clear()
     telemetry_mod._session_started_order.clear()
     telemetry_mod._event_queue.clear()
-    telemetry_mod._sink = None
+    telemetry_mod._sink.set(None)
     telemetry_mod._disabled = False
     yield
     telemetry_mod._session_started_sessions.clear()
@@ -63,7 +63,7 @@ def test_disable_survives_a_broken_sink() -> None:
         def flush_sync(self) -> None:
             return None
 
-    telemetry_mod._sink = _BrokenSink()  # type: ignore[assignment]
+    telemetry_mod._sink.set(_BrokenSink())  # type: ignore[arg-type]
 
     disable()  # must not raise
 
@@ -78,7 +78,7 @@ def test_session_started_ids_are_evicted(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(telemetry_mod, "_MAX_TRACKED_SESSIONS", 5)
 
     for index in range(20):
-        monkeypatch.setattr(telemetry_mod, "_session_id", f"session-{index}")
+        telemetry_mod._session_id.set(f"session-{index}")
         track_session_started_once(ui_mode="shell", resumed=False)
 
     assert len(telemetry_mod._session_started_sessions) <= 5

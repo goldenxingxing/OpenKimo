@@ -233,6 +233,9 @@ class Runtime:
     wiki_evidence_reporter: WikiEvidenceReporter | None = None
     wiki_trusted_paths: UserTrustedPaths | None = None
     """Folders and files the user named this session, trusted as Wiki evidence roots."""
+    wiki_remote_roots: tuple[str, ...] = ()
+    """Remote KaoS POSIX root prefixes that map to the managed Wiki
+    (produced from ``Config.wiki_remote_roots``)."""
     tool_output_offloader: ToolOutputOffloader | None = None
     """Overflowing tool output is persisted here so truncation loses nothing."""
     shell_cwd: str | None = None
@@ -458,6 +461,9 @@ class Runtime:
             workspace_id=workspace_id,
             wiki_tool_context=wiki_tool_context,
             wiki_coordinator=wiki_coordinator,
+            wiki_remote_roots=tuple(
+                root for root in (item.strip() for item in config.wiki_remote_roots) if root
+            ),
         )
         if wiki_coordinator is not None:
             from kimo_cli.wiki.evidence import WikiEvidenceReporter
@@ -513,6 +519,7 @@ class Runtime:
             wiki_tool_context=None,
             wiki_coordinator=None,
             wiki_evidence_reporter=None,
+            wiki_remote_roots=self.wiki_remote_roots,
         )
         if self.role == "root" and self.wiki_coordinator is not None:
             from kimo_cli.wiki.evidence import WikiEvidenceReporter

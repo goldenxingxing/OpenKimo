@@ -240,6 +240,11 @@ class TestManualPlanModeInjections:
         assert len(injections) == 1
         assert injections[0].type == "plan_mode"
         assert "Plan mode is active." in injections[0].content
+        # The pending flag is committed only once the injection is appended;
+        # collecting alone must not consume it.
+        assert soul._pending_plan_activation_injection is True
+        assert injections[0].on_committed is not None
+        injections[0].on_committed()
         assert soul._pending_plan_activation_injection is False
         assert soul.context.history == []
 

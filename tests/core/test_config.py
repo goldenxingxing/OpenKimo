@@ -37,6 +37,7 @@ def test_default_config_dump():
             "evolution_auto_min_evidence": 3,
             "evolution_auto_cooldown_s": 1800,
             "default_plan_mode": False,
+            "wiki_remote_roots": [],
             "default_editor": "",
             "theme": "dark",
             "show_thinking_stream": True,

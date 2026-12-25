@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -19,6 +19,10 @@ class DynamicInjection:
 
     type: str  # identifier, e.g. "plan_mode"
     content: str  # text content (will be wrapped in <system-reminder> tags)
+    on_committed: Callable[[], None] | None = None
+    """Optional callback invoked after this injection has been appended to
+    history. Providers use it to commit one-shot state only once delivery is
+    durable, so a failed append leaves the state pending for the next step."""
 
 
 class DynamicInjectionProvider(ABC):

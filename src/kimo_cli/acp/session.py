@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import ExitStack, aclosing, suppress
 from contextvars import ContextVar
 from typing import Any
 
@@ -21,6 +21,8 @@ from kimo_cli.acp.types import ACPContentBlock
 from kimo_cli.app import KimoCLI
 from kimo_cli.soul import LLMNotSet, LLMNotSupported, MaxStepsReached, RunCancelled
 from kimo_cli.soul.kimosoul import KimoSoul
+from kimo_cli.telemetry import TelemetryScope, capture_scope
+from kimo_cli.telemetry import use_scope as use_telemetry_scope
 from kimo_cli.tools import extract_key_argument
 from kimo_cli.utils.logging import logger
 from kimo_cli.wire.file import WireFile
@@ -183,6 +185,11 @@ class ACPSession:
         self._turn_state: _TurnState | None = None
         self._closed = False
         self._prompt_task: asyncio.Task[Any] | None = None
+        # Tracks the telemetry identity/sink set by KimoCLI.create() in the
+        # request task that created this session. Prompt and follow-up tasks
+        # re-enter it so concurrent ACP sessions never attribute events to
+        # each other's session id or sink.
+        self._telemetry_scope: TelemetryScope = capture_scope()
 
         # Background follow-up: armed only after the user has driven a turn on
         # this session, so loading a session with old notifications pending
@@ -258,6 +265,8 @@ class ACPSession:
         self._prompt_task = asyncio.current_task()
         token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
+        telemetry_stack = ExitStack()
+        telemetry_stack.enter_context(use_telemetry_scope(self._telemetry_scope))
         self._followup_armed = True
         # A user turn re-arms auto-follow-up after a run of failures; without
         # this the session stays disabled for its whole lifetime.
@@ -296,6 +305,7 @@ class ACPSession:
                 self._prompt_task = None
             if kaos_token is not None:
                 reset_current_kaos(kaos_token)
+            telemetry_stack.close()
             _current_turn_state.reset(token)
         return acp.PromptResponse(stop_reason="end_turn")
 
@@ -548,6 +558,8 @@ class ACPSession:
         self._turn_state = _TurnState()
         token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
+        telemetry_stack = ExitStack()
+        telemetry_stack.enter_context(use_telemetry_scope(self._telemetry_scope))
         try:
             async with aclosing(
                 self._cli.run(self._FOLLOWUP_PROMPT, self._turn_state.cancel_event)
@@ -559,6 +571,7 @@ class ACPSession:
             self._turn_state = None
             if kaos_token is not None:
                 reset_current_kaos(kaos_token)
+            telemetry_stack.close()
             _current_turn_state.reset(token)
 
     def _ensure_turn_state(self) -> None:

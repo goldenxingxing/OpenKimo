@@ -31,22 +31,22 @@ from kimo_cli.telemetry.transport import AsyncTransport
 def _reset_telemetry_state():
     """Reset telemetry module state before each test."""
     telemetry_mod._event_queue.clear()
-    telemetry_mod._device_id = None
-    telemetry_mod._session_id = None
+    telemetry_mod._device_id.set(None)
+    telemetry_mod._session_id.set(None)
     telemetry_mod._client_info = None
     telemetry_mod._session_started_sessions.clear()
     telemetry_mod._session_started_order.clear()
-    telemetry_mod._sink = None
+    telemetry_mod._sink.set(None)
     telemetry_mod._disabled = False
     telemetry_mod.set_current_trace_id(None)
     yield
     telemetry_mod._event_queue.clear()
-    telemetry_mod._device_id = None
-    telemetry_mod._session_id = None
+    telemetry_mod._device_id.set(None)
+    telemetry_mod._session_id.set(None)
     telemetry_mod._client_info = None
     telemetry_mod._session_started_sessions.clear()
     telemetry_mod._session_started_order.clear()
-    telemetry_mod._sink = None
+    telemetry_mod._sink.set(None)
     telemetry_mod._disabled = False
     telemetry_mod.set_current_trace_id(None)
 

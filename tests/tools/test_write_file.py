@@ -310,7 +310,12 @@ async def test_nonlocal_write_allows_regular_file_but_rejects_expressed_wiki_roo
     builtin_args, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = WikiManager(tmp_path / "wiki", wal=False)
-    runtime = SimpleNamespace(builtin_args=builtin_args, additional_dirs=[], wiki=manager)
+    runtime = SimpleNamespace(
+        builtin_args=builtin_args,
+        additional_dirs=[],
+        wiki=manager,
+        wiki_remote_roots=(),
+    )
     tool = WriteFile(cast("Runtime", runtime), cast("Approval", _AutoApproval()))
     normal = Path(str(builtin_args.KIMO_WORK_DIR)) / "normal-remote.txt"
 

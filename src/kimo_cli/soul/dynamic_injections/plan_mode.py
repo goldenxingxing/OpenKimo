@@ -51,7 +51,10 @@ class PlanModeInjectionProvider(DynamicInjectionProvider):
         plan_exists = plan_path is not None and plan_path.exists()
 
         # Manual toggles schedule a one-shot activation reminder for the next LLM step.
-        if soul.consume_pending_plan_activation_injection():
+        # Only peek here: the pending flag is committed by KimoSoul once the
+        # injection has actually been appended to history, so a failed or
+        # cancelled append does not lose the reminder.
+        if soul.pending_plan_activation_injection:
             self._inject_count = 1
             # When re-entering with an existing plan, use the reentry reminder.
             if plan_exists:
@@ -59,12 +62,14 @@ class PlanModeInjectionProvider(DynamicInjectionProvider):
                     DynamicInjection(
                         type="plan_mode_reentry",
                         content=_reentry_reminder(plan_path_str),
+                        on_committed=soul.consume_pending_plan_activation_injection,
                     )
                 ]
             return [
                 DynamicInjection(
                     type="plan_mode",
                     content=_full_reminder(plan_path_str, plan_exists),
+                    on_committed=soul.consume_pending_plan_activation_injection,
                 )
             ]
 

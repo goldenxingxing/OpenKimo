@@ -26,11 +26,11 @@ def _reset_state():
     """Reset telemetry + crash module state around each test."""
     # telemetry module
     telemetry_mod._event_queue.clear()
-    telemetry_mod._device_id = None
-    telemetry_mod._session_id = None
+    telemetry_mod._device_id.set(None)
+    telemetry_mod._session_id.set(None)
     telemetry_mod._client_info = None
     telemetry_mod._session_started_sessions.clear()
-    telemetry_mod._sink = None
+    telemetry_mod._sink.set(None)
     telemetry_mod._disabled = False
     # crash module
     original_excepthook = sys.excepthook
@@ -44,11 +44,11 @@ def _reset_state():
     crash_mod._original_asyncio_handler = original_crash_asyncio_backup
     crash_mod._phase = original_phase
     telemetry_mod._event_queue.clear()
-    telemetry_mod._device_id = None
-    telemetry_mod._session_id = None
+    telemetry_mod._device_id.set(None)
+    telemetry_mod._session_id.set(None)
     telemetry_mod._client_info = None
     telemetry_mod._session_started_sessions.clear()
-    telemetry_mod._sink = None
+    telemetry_mod._sink.set(None)
     telemetry_mod._disabled = False
 
 

@@ -185,6 +185,39 @@ class Shell(CallableTool2[Params]):
             f"{command}\n"
         )
 
+    def effective_cwd(self) -> str:
+        """Public view of the tracked shell cwd for callers that wrap commands."""
+        return self._effective_cwd()
+
+    def wrap_command_for_cwd_capture(self, command: str) -> tuple[str, str]:
+        """Wrap ``command`` with the cwd sentinel; return (wrapped, sentinel).
+
+        Shared by the local Shell tool and the ACP Terminal tool so both keep
+        ``runtime.shell_cwd`` in sync the same way.
+        """
+        sentinel = self._new_cwd_sentinel()
+        return self._wrap_with_cwd_capture(command, sentinel), sentinel
+
+    @staticmethod
+    def _extract_cwd_sentinel_text(text: str, sentinel: str) -> tuple[str, str | None]:
+        """Strip the trailing sentinel line from decoded text output."""
+        marker = f"\n{sentinel}"
+        idx = text.rfind(marker)
+        if idx == -1:
+            return text, None
+        tail = text[idx + 1 :]
+        if not tail.startswith(sentinel) or "\n" in tail.strip():
+            return text, None
+        new_cwd = tail[len(sentinel) :].strip()
+        return text[:idx], (new_cwd or None)
+
+    def finish_cwd_capture(self, output_text: str, sentinel: str, previous_cwd: str) -> str:
+        """Record the cwd reported by ``sentinel`` and return clean output text."""
+        clean, new_cwd = self._extract_cwd_sentinel_text(output_text, sentinel)
+        if new_cwd and new_cwd != previous_cwd and Path(new_cwd).is_dir():
+            self._runtime.shell_cwd = new_cwd
+        return clean
+
     @staticmethod
     def _extract_cwd_sentinel(raw_stdout: bytes, sentinel: str) -> tuple[bytes, str | None]:
         """Strip the trailing sentinel line from stdout, returning ``(clean, cwd)``.

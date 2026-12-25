@@ -604,6 +604,35 @@ class KimoSoul:
         """Register an additional dynamic injection provider."""
         self._injection_providers.append(provider)
 
+    async def _deliver_dynamic_injections(self) -> None:
+        """Collect dynamic injections, append them to history, then commit them.
+
+        Providers' one-shot state (e.g. the plan-mode activation reminder) is
+        committed only after ``append_message`` succeeds, so a failed or
+        cancelled append leaves the state pending for the next step.
+        """
+        injections = await self._collect_injections()
+        if not injections:
+            return
+        combined_reminders = "\n".join(system_reminder(inj.content).text for inj in injections)
+        await self._context.append_message(
+            Message(
+                role="user",
+                content=[TextPart(text=combined_reminders)],
+            )
+        )
+        for injection in injections:
+            if injection.on_committed is None:
+                continue
+            try:
+                injection.on_committed()
+            except Exception:
+                logger.warning(
+                    "injection commit callback failed (type={type})",
+                    type=injection.type,
+                    exc_info=True,
+                )
+
     async def _collect_injections(self) -> list[DynamicInjection]:
         """Collect dynamic injections from all registered providers."""
         injections: list[DynamicInjection] = []
@@ -798,6 +827,11 @@ class KimoSoul:
         """
         if self._plan_mode:
             self._pending_plan_activation_injection = True
+
+    @property
+    def pending_plan_activation_injection(self) -> bool:
+        """Whether a one-shot activation reminder is waiting to be delivered."""
+        return self._plan_mode and self._pending_plan_activation_injection
 
     def consume_pending_plan_activation_injection(self) -> bool:
         """Consume the next-step activation reminder scheduled by a manual toggle."""
@@ -1925,15 +1959,7 @@ class KimoSoul:
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.2. DYNAMIC INJECTION
         # ═══════════════════════════════════════════════════════════════════════
-        injections = await self._collect_injections()
-        if injections:
-            combined_reminders = "\n".join(system_reminder(inj.content).text for inj in injections)
-            await self._context.append_message(
-                Message(
-                    role="user",
-                    content=[TextPart(text=combined_reminders)],
-                )
-            )
+        await self._deliver_dynamic_injections()
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.3. HISTORY NORMALIZATION
@@ -1952,11 +1978,6 @@ class KimoSoul:
         # vision LLMs reject. Operates on a copy — history keeps the original
         # so the UI continues to show what the user uploaded.
         effective_history = sanitize_image_parts(effective_history)
-        request_chat_provider = chat_provider
-        request_chat_provider = with_trace_callback(
-            request_chat_provider,
-            self._set_trace_id,
-        )
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.4. LLM CALL WITH RETRY
@@ -1991,6 +2012,14 @@ class KimoSoul:
                     msg = msg.model_copy(update={"cwd": self._runtime.shell_cwd})
                 wire_send(msg)
 
+            # Resolve the provider per attempt: a 401 refresh rebuilds
+            # ``runtime.llm.chat_provider`` with the new token, and the retry
+            # must use that rebuilt provider rather than the stale one.
+            assert self._runtime.llm is not None
+            request_chat_provider = with_trace_callback(
+                self._runtime.llm.chat_provider,
+                self._set_trace_id,
+            )
             step_timeout = self._loop_control.step_timeout_s
 
             # Idle (inactivity) timeout: the countdown resets whenever the
@@ -2081,12 +2110,13 @@ class KimoSoul:
             return await self._run_with_connection_recovery(
                 "step",
                 _run_step_once,
-                chat_provider=chat_provider,
+                chat_provider=self._runtime.llm.chat_provider if self._runtime.llm else None,
             )
 
         t0 = time.monotonic()
         try:
             result = await _kosong_step_with_retry()
+            chat_provider = self._runtime.llm.chat_provider if self._runtime.llm else chat_provider
         except Exception as _step_exc:
             if isinstance(_step_exc, ChatProviderError):
                 _track_api_error(
@@ -2485,8 +2515,6 @@ class KimoSoul:
             ChatProviderError: When the chat provider returns an error.
         """
 
-        chat_provider = self._runtime.llm.chat_provider if self._runtime.llm is not None else None
-
         # The compaction request itself must fit the provider's request-body
         # limit (see upstream issue #2402): when the history is already over
         # the byte threshold, strip images first so compaction can't 400.
@@ -2537,7 +2565,9 @@ class KimoSoul:
             return await self._run_with_connection_recovery(
                 "compaction",
                 _run_compaction_once,
-                chat_provider=chat_provider,
+                chat_provider=(
+                    self._runtime.llm.chat_provider if self._runtime.llm is not None else None
+                ),
             )
 
         if not manual:
@@ -2744,6 +2774,43 @@ class KimoSoul:
             return False
         return usage.reasoning_output <= 1
 
+    def _rebuild_chat_provider_after_auth_refresh(self) -> None:
+        """Rebuild ``runtime.llm.chat_provider`` so it uses the refreshed token.
+
+        The provider created before the 401 captured the old api key at
+        construction time; retrying with it would send the same rejected token.
+        Falls back to keeping the old provider when the model/provider config
+        is unavailable.
+        """
+        llm = self._runtime.llm
+        if llm is None or llm.model_config is None or llm.provider_config is None:
+            return
+        from kimo_cli.llm import create_llm
+
+        effort = getattr(llm.chat_provider, "thinking_effort", None)
+        thinking = None if effort is None else effort != "off"
+        try:
+            rebuilt = create_llm(
+                llm.provider_config,
+                llm.model_config,
+                thinking=thinking,
+                session_id=self._runtime.session.id,
+                oauth=self._runtime.oauth,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to rebuild chat provider after token refresh; keeping the old provider.",
+                exc_info=True,
+            )
+            return
+        if rebuilt is None:
+            logger.warning(
+                "Could not rebuild chat provider after token refresh; keeping the old provider."
+            )
+            return
+        llm.chat_provider = rebuilt.chat_provider
+        logger.info("Rebuilt chat provider after OAuth token refresh")
+
     async def _run_with_connection_recovery(
         self,
         name: str,
@@ -2776,12 +2843,17 @@ class KimoSoul:
             except Exception as refresh_exc:
                 logger.exception("Token refresh failed after 401.")
                 raise error from refresh_exc
+            # Rebuild the provider with the refreshed token before retrying:
+            # the old provider instance still carries the rejected api key.
+            self._rebuild_chat_provider_after_auth_refresh()
             # Re-enter full recovery so that transient connection errors
             # on the retry are still handled by on_retryable_error.
             return await self._run_with_connection_recovery(
                 name,
                 operation,
-                chat_provider=chat_provider,
+                chat_provider=(
+                    self._runtime.llm.chat_provider if self._runtime.llm is not None else None
+                ),
                 _auth_retried=True,
             )
         except (APIConnectionError, APITimeoutError) as error:

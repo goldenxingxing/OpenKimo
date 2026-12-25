@@ -98,6 +98,16 @@ class Terminal(CallableTool2[ShellParams]):
         if not approval_result:
             return approval_result.rejection_error()
 
+        # Keep the tracked cwd in sync with local Shell execution: the tool
+        # description promises `cd` persists across calls. Wrap the command in
+        # the same EXIT-trap sentinel and report the starting cwd to the client
+        # so both paths resolve relative paths against the same directory.
+        cwd: str | None = None
+        sentinel: str | None = None
+        if isinstance(self._shell_tool, Shell):
+            cwd = self._shell_tool.effective_cwd()
+            command, sentinel = self._shell_tool.wrap_command_for_cwd_capture(command)
+
         # Params.timeout is None when unset (the shell tool defaults
         # foreground execution to 60s); mirror that default here.
         timeout_seconds = float(params.timeout if params.timeout is not None else 60)
@@ -113,6 +123,7 @@ class Terminal(CallableTool2[ShellParams]):
             resp = await self._acp_conn.create_terminal(
                 command=command,
                 session_id=self._acp_session_id,
+                cwd=cwd,
                 # Client limit is in bytes while builder.max_chars counts
                 # characters; budget 4 bytes per char so the character budget
                 # is the limit that triggers first for multi-byte UTF-8.
@@ -169,7 +180,11 @@ class Terminal(CallableTool2[ShellParams]):
                 if not timed_out:
                     raise
             if output_response is not None:
-                builder.write(output_response.output)
+                output_text = output_response.output
+                if sentinel is not None and cwd is not None:
+                    assert isinstance(self._shell_tool, Shell)
+                    output_text = self._shell_tool.finish_cwd_capture(output_text, sentinel, cwd)
+                builder.write(output_text)
                 # wait_for_terminal_exit is authoritative; only fall back to the
                 # output snapshot when the wait never produced a result (timeout).
                 if exit_status is None and output_response.exit_status:

@@ -373,7 +373,12 @@ async def test_nonlocal_replace_allows_regular_file_but_rejects_expressed_wiki_r
     builtin_args, tmp_path: Path, monkeypatch
 ) -> None:
     manager = WikiManager(tmp_path / "wiki", wal=False)
-    runtime = SimpleNamespace(builtin_args=builtin_args, additional_dirs=[], wiki=manager)
+    runtime = SimpleNamespace(
+        builtin_args=builtin_args,
+        additional_dirs=[],
+        wiki=manager,
+        wiki_remote_roots=(),
+    )
     tool = StrReplaceFile(cast("Runtime", runtime), cast("Approval", _AutoApproval()))
     normal = Path(str(builtin_args.KIMO_WORK_DIR)) / "normal-remote.txt"
     normal.write_text("old", encoding="utf-8")

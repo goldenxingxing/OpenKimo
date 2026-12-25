@@ -23,8 +23,10 @@ import atexit
 import time
 import uuid
 from collections import deque
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -43,15 +45,17 @@ _MAX_TRACKED_SESSIONS = 1000
 _event_queue: deque[dict[str, Any]] = deque(maxlen=_MAX_QUEUE_SIZE)
 """Events buffered before sink is attached."""
 
-_device_id: str | None = None
-_session_id: str | None = None
+# Per-session identifiers and sink live in ContextVars so concurrent sessions
+# (e.g. multiple ACP sessions in one process) never overwrite each other.
+_device_id: ContextVar[str | None] = ContextVar("kimo_telemetry_device_id", default=None)
+_session_id: ContextVar[str | None] = ContextVar("kimo_telemetry_session_id", default=None)
+_sink: ContextVar[EventSink | None] = ContextVar("kimo_telemetry_sink", default=None)
 _client_info: tuple[str, str | None] | None = None
 """(name, version) tuple, set atomically via set_client_info."""
 _session_started_sessions: set[str] = set()
 """Session ids that already emitted the session_started event in this process."""
 _session_started_order: deque[str] = deque()
 """Insertion order of ``_session_started_sessions``, used to evict the oldest."""
-_sink: EventSink | None = None
 _disabled: bool = False
 _background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -78,10 +82,41 @@ def get_current_trace_id() -> str | None:
 
 
 def set_context(*, device_id: str, session_id: str) -> None:
-    """Set device and session identifiers. Call once after app init."""
-    global _device_id, _session_id
-    _device_id = device_id
-    _session_id = session_id
+    """Set device and session identifiers for the current task context."""
+    _device_id.set(device_id)
+    _session_id.set(session_id)
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryScope:
+    """Snapshot of the per-session telemetry identity and sink."""
+
+    device_id: str | None
+    session_id: str | None
+    sink: EventSink | None
+
+
+def capture_scope() -> TelemetryScope:
+    """Snapshot the current context's telemetry identity and sink.
+
+    Long-lived session objects (e.g. ACP sessions) capture this after their
+    CLI is created and re-enter it for work that runs in another task context.
+    """
+    return TelemetryScope(_device_id.get(), _session_id.get(), _sink.get())
+
+
+@contextmanager
+def use_scope(scope: TelemetryScope) -> Iterator[None]:
+    """Run the enclosed code with ``scope``'s telemetry identity and sink."""
+    device_token = _device_id.set(scope.device_id)
+    session_token = _session_id.set(scope.session_id)
+    sink_token = _sink.set(scope.sink)
+    try:
+        yield
+    finally:
+        _sink.reset(sink_token)
+        _session_id.reset(session_token)
+        _device_id.reset(device_token)
 
 
 def set_client_info(*, name: str, version: str | None = None) -> None:
@@ -119,7 +154,7 @@ def track_session_started_once(
     client_version: str | None = None,
 ) -> None:
     """Emit one session_started event for the current session in this process."""
-    session_id = _session_id
+    session_id = _session_id.get()
     if not session_id or session_id in _session_started_sessions:
         return
 
@@ -148,9 +183,10 @@ def track_session_started_once(
         resumed=resumed,
     )
 
-    if _sink is not None:
+    sink = _sink.get()
+    if sink is not None:
         with suppress(Exception):
-            task = asyncio.get_running_loop().create_task(_sink.flush())
+            task = asyncio.get_running_loop().create_task(sink.flush())
             _background_tasks.add(task)
             task.add_done_callback(_on_flush_done)
 
@@ -162,9 +198,10 @@ def disable() -> None:
     _event_queue.clear()
     _session_started_sessions.clear()
     _session_started_order.clear()
-    if _sink is not None:
+    sink = _sink.get()
+    if sink is not None:
         with suppress(Exception):
-            _sink.clear_buffer()
+            sink.clear_buffer()
 
 
 def attach_sink(sink: EventSink) -> None:
@@ -176,24 +213,29 @@ def attach_sink(sink: EventSink) -> None:
     any pending events to the disk fallback) before replacing it, so
     earlier sessions' events are not silently orphaned.
     """
-    global _sink
-    if _sink is not None and _sink is not sink:
+    previous = _sink.get()
+    if previous is not None and previous is not sink:
         # flush_sync already swallows its own transport failures;
         # ``suppress`` guards against truly unexpected errors so sink
         # replacement is never blocked by a flaky predecessor.
         with suppress(Exception):
-            _sink.flush_sync()
-    _sink = sink
+            previous.flush_sync()
+    _sink.set(sink)
     # Drain events that were queued before sink was ready,
     # backfilling device_id/session_id for events tracked before set_context().
+    device_id = _device_id.get()
+    session_id = _session_id.get()
     if _event_queue:
-        for event in _event_queue:
+        for event in list(_event_queue):
             if event.get("device_id") is None:
-                event["device_id"] = _device_id
+                event["device_id"] = device_id
             if event.get("session_id") is None:
-                event["session_id"] = _session_id
-            _sink.accept(event)
-        _event_queue.clear()
+                event["session_id"] = session_id
+            # Only drain events that belong to this session; another session's
+            # queued events stay queued until their own sink attaches.
+            if event.get("session_id") == session_id:
+                _event_queue.remove(event)
+                sink.accept(event)
 
 
 def track(event: str, **properties: bool | int | float | str | None) -> None:
@@ -214,28 +256,30 @@ def track(event: str, **properties: bool | int | float | str | None) -> None:
 
     record = {
         "event_id": uuid.uuid4().hex,
-        "device_id": _device_id,
-        "session_id": _session_id,
+        "device_id": _device_id.get(),
+        "session_id": _session_id.get(),
         "event": event,
         "timestamp": time.time(),
         "properties": properties if properties else {},
     }
 
-    if _sink is not None:
-        _sink.accept(record)
+    sink = _sink.get()
+    if sink is not None:
+        sink.accept(record)
     else:
         _event_queue.append(record)
 
 
 def get_sink() -> EventSink | None:
     """Return the current sink, or None if not attached."""
-    return _sink
+    return _sink.get()
 
 
 def flush_sync() -> None:
     """Synchronously flush any buffered events. Called on exit."""
-    if _sink is not None:
-        _sink.flush_sync()
+    sink = _sink.get()
+    if sink is not None:
+        sink.flush_sync()
 
 
 # Register atexit handler to flush remaining events on normal exit
