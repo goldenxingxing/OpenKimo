@@ -168,12 +168,21 @@ def test_concurrent_settings_launch_spawns_a_single_window(tmp_path, monkeypatch
     first_spawn_started = threading.Event()
     release_first = threading.Event()
 
+    class _LiveProc(_FakeProc):
+        # A real Popen.wait() blocks until the child exits; the base fake
+        # returns immediately, which lets the settings watcher mark the window
+        # dead before the second _on_settings call checks poll() (flaky under
+        # load).
+        def wait(self) -> int:
+            self._done.wait(5)
+            return self._rc
+
     def _popen(*args: object, **kwargs: object) -> _FakeProc:
         spawns.append(1)
         if len(spawns) == 1:
             first_spawn_started.set()
             release_first.wait(5)
-        return _FakeProc()
+        return _LiveProc()
 
     monkeypatch.setattr(main.subprocess, "Popen", _popen)
 
@@ -190,6 +199,7 @@ def test_concurrent_settings_launch_spawns_a_single_window(tmp_path, monkeypatch
 
     assert len(spawns) == 1
     assert isinstance(app._settings_proc, _FakeProc)
+    app._settings_proc.terminate()  # release the watcher thread
 
 
 def test_watcher_uses_the_proc_it_was_given(tmp_path, monkeypatch) -> None:
