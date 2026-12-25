@@ -19,6 +19,7 @@ wire files are dominated by nested subagent traffic):
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -84,18 +85,22 @@ def iter_wire_events(
     being written — are skipped silently rather than aborting the scan.
     """
     try:
-        handle = wire_path.open(encoding="utf-8")
+        handle = wire_path.open("rb")
     except OSError:
         return
     with handle as f:
         while True:
             try:
-                line = next(f)
+                raw_line = next(f)
             except StopIteration:
                 break
-            except (OSError, UnicodeDecodeError):
-                # A torn or non-UTF-8 line must not abort the whole scan.
+            except OSError:
                 return
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                # A torn or non-UTF-8 line must not abort the whole scan.
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -119,7 +124,15 @@ def iter_wire_events(
             if not isinstance(payload, dict):
                 payload = {}
             timestamp = record.get("timestamp")
-            ts = float(timestamp) if isinstance(timestamp, (int, float)) else 0.0
+            ts = 0.0
+            if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+                try:
+                    candidate = float(timestamp)
+                except (OverflowError, ValueError):
+                    candidate = 0.0
+                # json also accepts Infinity/NaN; keep timestamps finite.
+                if math.isfinite(candidate):
+                    ts = candidate
 
             unwrapped: list[tuple[str, str, dict[str, Any]]] = []
             collect_events_with_origin(msg_type, payload, unwrapped)

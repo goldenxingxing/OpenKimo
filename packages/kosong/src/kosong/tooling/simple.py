@@ -33,6 +33,37 @@ type ToolType = CallableTool | CallableTool2[Any]
 """The tool type that can be added to the `SimpleToolset`."""
 
 
+def _known_tool_return_value_names() -> set[str]:
+    """Names of `ToolReturnValue` and its subclasses, bare and fully qualified."""
+    names: set[str] = set()
+    pending: list[type] = [ToolReturnValue]
+    while pending:
+        cls = pending.pop()
+        names.add(cls.__name__)
+        names.add(f"{cls.__module__}.{cls.__name__}")
+        pending.extend(cls.__subclasses__())
+    return names
+
+
+def _resolve_return_annotation(annotation: str, tool_call: Any) -> Any:
+    """Evaluate a string return annotation in the tool's globals.
+
+    Only the return annotation is evaluated — parameter annotations are left
+    untouched so an unresolvable one cannot reject an otherwise valid tool —
+    and nested quoted forward references are unwrapped.
+    """
+    namespace = getattr(tool_call, "__globals__", {})
+    resolved: Any = annotation
+    for _ in range(10):
+        if not isinstance(resolved, str):
+            return resolved
+        try:
+            resolved = eval(resolved, namespace)  # noqa: S307
+        except Exception:
+            return None
+    return resolved if not isinstance(resolved, str) else None
+
+
 class SimpleToolset:
     """A simple toolset that can handle tool calls concurrently."""
 
@@ -58,15 +89,14 @@ class SimpleToolset:
         if isinstance(return_annotation, type) and issubclass(return_annotation, ToolReturnValue):
             pass
         elif isinstance(return_annotation, str):
-            try:
-                resolved = inspect.signature(tool.__call__, eval_str=True).return_annotation
-                is_valid = isinstance(resolved, type) and issubclass(resolved, ToolReturnValue)
-            except NameError:
-                full_name = f"{ToolReturnValue.__module__}.ToolReturnValue"
-                full_parts = full_name.split(".")
-                is_valid = any(
-                    return_annotation == ".".join(full_parts[i:]) for i in range(len(full_parts))
-                )
+            resolved = _resolve_return_annotation(return_annotation, tool.__call__)
+            is_valid = isinstance(resolved, type) and issubclass(resolved, ToolReturnValue)
+            if not is_valid:
+                # Unresolvable (e.g. TYPE_CHECKING-only) annotations still match
+                # by name: `ToolReturnValue` itself or a known subclass like
+                # `ToolOk`.
+                annotation_name = return_annotation.strip("'\"")
+                is_valid = annotation_name in _known_tool_return_value_names()
             if not is_valid:
                 raise TypeError(
                     f"Expected tool `{tool.name}` to return `ToolReturnValue`, "
@@ -122,7 +152,9 @@ class SimpleToolset:
 
         try:
             arguments: JsonType = json.loads(tool_call.function.arguments or "{}", strict=False)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:
+            # json.JSONDecodeError is a ValueError; deeply nested arguments raise
+            # RecursionError, which must not escape `handle()` either.
             return ToolResult(tool_call_id=tool_call.id, return_value=ToolParseError(str(e)))
 
         async def _call():

@@ -50,6 +50,10 @@ if [ "$ENABLE_BROWSER" != "false" ]; then
     # Guard against a display that never came up.
     display_ready=false
     for _ in $(seq 1 30); do
+        if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+            echo "      ERROR: Xvfb exited before DISPLAY=:99 became usable; browser tools unavailable" >&2
+            exit 1
+        fi
         if DISPLAY=:99 xdotool getdisplaygeometry > /dev/null 2>&1; then
             display_ready=true
             echo "      Display is ready" >&2
@@ -65,11 +69,24 @@ if [ "$ENABLE_BROWSER" != "false" ]; then
     python /app/browser_guard.py --monitor > /app/logs/browser_guard.log 2>&1 &
     BROWSER_PID=$!
     # A crash here used to leave the container running with browser tools
-    # silently unavailable; give it a moment and verify it is still alive.
-    sleep 0.5
-    if ! kill -0 "$BROWSER_PID" 2>/dev/null; then
-        echo "      ERROR: Browser Guard exited during startup; see /app/logs/browser_guard.log" >&2
-        exit 1
+    # silently unavailable. Browser Guard only starts Chromium inside
+    # `browser_guard.start()` (up to 3 launches with 60s timeouts), so a single
+    # check after 0.5s missed failures that happen seconds or minutes later.
+    # Poll liveness and CDP readiness instead.
+    browser_ready=false
+    for _ in $(seq 1 240); do
+        if ! kill -0 "$BROWSER_PID" 2>/dev/null; then
+            echo "      ERROR: Browser Guard exited during startup; see /app/logs/browser_guard.log" >&2
+            exit 1
+        fi
+        if python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=1).status == 200 else 1)" 2>/dev/null; then
+            browser_ready=true
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$browser_ready" != "true" ]; then
+        echo "      WARNING: Browser Guard is running but CDP on :9222 is not ready after 120s; browser tools may be unavailable" >&2
     fi
     echo "      Browser Guard PID: $BROWSER_PID" >&2
 fi

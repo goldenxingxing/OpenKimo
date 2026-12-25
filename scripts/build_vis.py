@@ -16,11 +16,35 @@ STATIC_DIR = ROOT / "src" / "kimo_cli" / "vis" / "static"
 REQUIRED_VIS_TYPE_FILES = (
     NODE_MODULES / "vite" / "client.d.ts",
     NODE_MODULES / "typescript" / "lib" / "typescript.d.ts",
+    # Installed alongside the two above, but an interrupted `npm ci` can leave
+    # them missing while the type files exist.
+    NODE_MODULES / "@types" / "node" / "package.json",
+    NODE_MODULES / "@vitejs" / "plugin-react" / "package.json",
+    NODE_MODULES / "@tailwindcss" / "vite" / "package.json",
 )
+
+# Files npm reads when building; a newer lockfile means node_modules is stale.
+VIS_MANIFESTS = (
+    VIS_DIR / "package.json",
+    VIS_DIR / "package-lock.json",
+)
+
+# Hidden lockfile npm writes on every install; its mtime dates the install.
+INSTALL_STAMP = NODE_MODULES / ".package-lock.json"
 
 
 def has_required_vis_type_files() -> bool:
     return all(path.is_file() for path in REQUIRED_VIS_TYPE_FILES)
+
+
+def vis_dependencies_are_stale() -> bool:
+    """True when package.json or package-lock.json is newer than node_modules."""
+    if not INSTALL_STAMP.is_file():
+        return True
+    stamp_mtime = INSTALL_STAMP.stat().st_mtime
+    return any(
+        manifest.is_file() and manifest.stat().st_mtime > stamp_mtime for manifest in VIS_MANIFESTS
+    )
 
 
 def resolve_npm() -> str | None:
@@ -38,9 +62,18 @@ def check_node_version() -> bool:
     """Vite 7 requires Node.js ^20.19.0 || >=22.12.0."""
     node = shutil.which("node")
     if not node:
+        print(
+            "node not found on PATH. Install Node.js ^20.19.0 or >=22.12.0 (Vite 7) "
+            "to build the vis UI.",
+            file=sys.stderr,
+        )
         return False
     try:
         result = subprocess.run([node, "--version"], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"exit status {result.returncode}"
+            print(f"Failed to run `node --version`: {detail}", file=sys.stderr)
+            return False
         version = result.stdout.strip().lstrip("v")
         parts = [int(x) for x in version.split(".")[:3]]
         major, minor = parts[0], parts[1] if len(parts) > 1 else 0
@@ -78,7 +111,11 @@ def main() -> int:
     if not check_node_version():
         return 1
 
-    needs_install = (not NODE_MODULES.exists()) or (not has_required_vis_type_files())
+    needs_install = (
+        (not NODE_MODULES.exists())
+        or (not has_required_vis_type_files())
+        or vis_dependencies_are_stale()
+    )
     if needs_install:
         if NODE_MODULES.exists():
             print("vis dependencies are incomplete; reinstalling with devDependencies...")

@@ -36,11 +36,17 @@ def _default_toad_command() -> list[str]:
     return [sys.executable, "-m", "toad.cli"]
 
 
-def _extract_project_dir(extra_args: list[str]) -> Path | None:
+def _split_work_dir_args(extra_args: list[str]) -> tuple[Path | None, list[str]]:
+    """Extract the project directory and return the arguments left over."""
     work_dir: str | None = None
+    remaining: list[str] = []
     idx = 0
     while idx < len(extra_args):
         arg = extra_args[idx]
+        if arg == "--":
+            # Everything after `--` is positional, never an option.
+            remaining.extend(extra_args[idx + 1 :])
+            break
         if arg in ("--work-dir", "-w", "-work-dir"):
             if idx + 1 >= len(extra_args):
                 typer.echo(f"Error: {arg} requires a value.", err=True)
@@ -50,14 +56,19 @@ def _extract_project_dir(extra_args: list[str]) -> Path | None:
             continue
         elif arg.startswith(("--work-dir=", "-work-dir=", "-w=")):
             work_dir = arg.split("=", 1)[1]
-        elif arg.startswith("-w") and not arg.startswith("-wo") and len(arg) > 2:
+        elif arg.startswith("-w") and len(arg) > 2:
             work_dir = arg[2:]
+        else:
+            remaining.append(arg)
         idx += 1
 
     if not work_dir:
-        return None
+        return None, remaining
+    return Path(work_dir).expanduser().resolve(), remaining
 
-    return Path(work_dir).expanduser().resolve()
+
+def _extract_project_dir(extra_args: list[str]) -> Path | None:
+    return _split_work_dir_args(extra_args)[0]
 
 
 def run_term(ctx: typer.Context) -> None:
@@ -66,7 +77,16 @@ def run_term(ctx: typer.Context) -> None:
     acp_command = shlex.join(acp_args)
     toad_parts = _default_toad_command()
     args = [*toad_parts, "acp", acp_command]
-    project_dir = _extract_project_dir(extra_args)
+    project_dir, unsupported = _split_work_dir_args(extra_args)
+    if unsupported:
+        # Only --work-dir is wired through; silently dropping the rest hid the
+        # fact that flags like --yolo or --model had no effect.
+        typer.echo(
+            f"Unsupported arguments for `kimo term`: {' '.join(unsupported)} "
+            "(only --work-dir / -w is supported).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     if project_dir is not None:
         args.append(str(project_dir))
 

@@ -51,6 +51,14 @@ class ContentPart(BaseModel, ABC, MergeableMixin):
         if type_value is None or not isinstance(type_value, str):
             raise ValueError(invalid_subclass_error_msg)
 
+        # The registry drives global deserialization, so a second class claiming
+        # an existing `type` would silently hijack every message of that type.
+        registered = cls.__content_part_registry.get(type_value)
+        if registered is not None and registered is not cls:
+            raise ValueError(
+                f"ContentPart type {type_value!r} is already registered by {registered.__name__}"
+            )
+
         cls.__content_part_registry[type_value] = cls
 
     @classmethod
@@ -297,7 +305,9 @@ class Message(BaseModel):
 
     @field_serializer("content")
     def _serialize_content(self, content: list[ContentPart]) -> str | list[dict[str, Any]] | None:
-        if len(content) == 1 and isinstance(content[0], TextPart):
+        # Only collapse an exact, bare TextPart: subclasses may carry a custom
+        # `type` or extra fields, and `cwd` is dropped from the plain string.
+        if len(content) == 1 and type(content[0]) is TextPart and not content[0].cwd:
             return content[0].text
         return [part.model_dump() for part in content]
 

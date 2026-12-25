@@ -15,6 +15,7 @@ import contextlib
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 
 # Whitelisted keys exposed in the Settings window. Single source of truth.
@@ -38,15 +39,35 @@ EDITABLE_KEYS: tuple[str, ...] = (
     "KIMO_WEB_LAN_ONLY",
 )
 
-SECRET_KEYS: frozenset[str] = frozenset({
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "KIMO_WEB_SESSION_TOKEN",
-    # LLM_PROVIDERS embeds API keys; treat the whole blob as secret.
-    "LLM_PROVIDERS",
-})
+SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "KIMO_WEB_SESSION_TOKEN",
+        # LLM_PROVIDERS embeds API keys; treat the whole blob as secret.
+        "LLM_PROVIDERS",
+    }
+)
 
 _LINE_RE = re.compile(r"^\s*(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<val>.*)$")
+# Characters `str.splitlines()` breaks on: a value holding one of them would
+# spill into extra physical lines and orphan the remainder of the entry.
+_LINE_BREAK_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_BASH_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
+
+_WRITE_LOCKS: dict[Path, threading.Lock] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _write_lock(path: Path) -> threading.Lock:
+    """Per-path lock so overlapping saves cannot drop each other's updates."""
+    key = path.absolute()
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _WRITE_LOCKS[key] = lock
+        return lock
 
 
 # What a `.env` written before we pinned UTF-8 is encoded in. Only Windows
@@ -84,8 +105,9 @@ def _unquote(v: str) -> str:
     v = v.rstrip()
     if len(v) >= 2 and v[0] == v[-1]:
         if v[0] == "'":
-            # Single-quoted: literal value (matches bash semantics).
-            return v[1:-1]
+            # Single-quoted: literal value (matches bash semantics); ``'\''`` is
+            # what ``_quote`` emits for an embedded single quote.
+            return v[1:-1].replace("'\\''", "'")
         if v[0] == '"':
             # Double-quoted: unescape the same sequences that ``_quote`` emits.
             inner = v[1:-1]
@@ -94,20 +116,17 @@ def _unquote(v: str) -> str:
 
 
 def _quote(v: str) -> str:
+    """Render a value so bash ``source`` and ``_unquote`` both give it back.
+
+    Single quotes are fully literal in bash (no ``$``/backtick/command
+    substitution); an embedded single quote closes, escapes and reopens the
+    quoting as ``'\''``.
+    """
     if v == "":
         return ""
-    has_dq = '"' in v
-    has_sq = "'" in v
-    if not re.search(r"[\s#'\"]", v):
+    if _BASH_SAFE_RE.match(v):
         return v
-    # Prefer single quotes when the value carries embedded double quotes (JSON
-    # blobs, e.g. LLM_PROVIDERS) and no single quotes — single-quoted bash
-    # values need no escaping and round-trip unchanged through ``_unquote``.
-    if has_dq and not has_sq:
-        return "'" + v + "'"
-    # Fall back to double quotes; escape backslash and double-quote so bash
-    # ``source`` and our ``_unquote`` both reproduce the original value.
-    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return "'" + v.replace("'", "'\\''") + "'"
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -144,10 +163,31 @@ def write_env(path: Path, updates: dict[str, str]) -> None:
     invalid = [k for k in updates if k not in EDITABLE_KEYS]
     if invalid:
         raise ValueError(f"refusing to write non-whitelisted keys: {invalid}")
+    multiline = [k for k, v in updates.items() if v and _LINE_BREAK_RE.search(v)]
+    if multiline:
+        # A line break cannot live in a one-line KEY=VALUE entry: readers see
+        # only the first line and the rest lingers as an orphaned fragment.
+        raise ValueError(f"refusing to write values containing line breaks: {multiline}")
 
+    with _write_lock(path):
+        _write_env_locked(path, updates)
+
+
+def _write_env_locked(path: Path, updates: dict[str, str]) -> None:
     existing_lines: list[str] = []
     if path.exists():
-        existing_lines = _read_text(path).splitlines()
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode(LEGACY_ENCODING, errors="replace")
+            if "\ufffd" in text:
+                # Rewriting would persist the replacement characters over the
+                # original bytes and corrupt keys this save never touched.
+                raise ValueError(
+                    f"refusing to rewrite {path}: it contains bytes that cannot be decoded"
+                ) from None
+        existing_lines = text.splitlines()
 
     seen: set[str] = set()
     new_lines: list[str] = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import io
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import suppress
 from typing import Literal
@@ -257,7 +258,9 @@ class ACPKaos:
         if not self._supports_read or not _acp_supports_text_options(encoding, errors):
             return await self._fallback.readtext(abs_path, encoding=encoding, errors=errors)
         response = await self._client.read_text_file(path=abs_path, session_id=self._session_id)
-        return response.content
+        # The fallback reads through text mode (universal newlines); normalize so
+        # the two paths return the same line endings.
+        return response.content.replace("\r\n", "\n").replace("\r", "\n")
 
     async def readlines(
         self,
@@ -267,7 +270,10 @@ class ACPKaos:
         errors: Literal["strict", "ignore", "replace"] = "strict",
     ) -> AsyncGenerator[str]:
         text = await self.readtext(path, encoding=encoding, errors=errors)
-        for line in text.splitlines(keepends=True):
+        # Iterate the way text-mode file iteration does (only ``\n`` splits
+        # lines) instead of ``splitlines``, which would also break on form feeds
+        # and other control characters local reads keep inside the line.
+        for line in io.StringIO(text, newline=None):
             yield line
 
     async def writebytes(self, path: StrOrKaosPath, data: bytes) -> int:

@@ -58,6 +58,40 @@ def _normalize_remote(url: str) -> str:
 
 
 @cache
+def _source_checkout_root() -> Path | None:
+    """Return the repository root when running from a source checkout.
+
+    A non-editable install puts this module under ``site-packages`` inside some
+    other project's virtualenv; ``git`` would walk up past ``.venv`` and report
+    that unrelated project's HEAD as our build SHA. Git detection is therefore
+    skipped for installed copies and limited to our own source tree.
+    """
+    module_path = Path(__file__).resolve()
+    module_dir = module_path.parent
+    if any(part in ("site-packages", "dist-packages") for part in module_dir.parts):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=module_dir,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    toplevel = Path(result.stdout.strip())
+    try:
+        if (toplevel / "src" / "kimo_cli" / "constant.py").resolve() != module_path:
+            return None
+    except OSError:
+        return None
+    return toplevel
+
+
+@cache
 def get_build_sha() -> str:
     """Return the build identifier of this build.
 
@@ -84,32 +118,34 @@ def get_build_sha() -> str:
         pass
 
     sha = ""
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parent,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if result.returncode == 0:
-            sha = result.stdout.strip()[:12]
-    except Exception:
-        pass
-
     remote = ""
-    try:
-        result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
-            cwd=Path(__file__).resolve().parent,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if result.returncode == 0:
-            remote = _normalize_remote(result.stdout)
-    except Exception:
-        pass
+    root = _source_checkout_root()
+    if root is not None:
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if result.returncode == 0:
+                sha = result.stdout.strip()[:12]
+        except Exception:
+            pass
+
+        try:
+            result = subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if result.returncode == 0:
+                remote = _normalize_remote(result.stdout)
+        except Exception:
+            pass
 
     if remote and sha:
         return f"{remote}@{sha}"

@@ -121,8 +121,7 @@ def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
     Load agent specification from file.
 
     Raises:
-        FileNotFoundError: If the agent spec file is not found.
-        AgentSpecError: If the agent spec is not valid.
+        AgentSpecError: If the agent spec file is missing, unreadable, or invalid.
     """
     agent_spec = _load_agent_spec(agent_file)
     if agent_spec.extend is not None:
@@ -195,9 +194,16 @@ def _load_agent_spec(agent_file: Path, _seen: frozenset[Path] | None = None) -> 
         # `agent:` with an empty body parses as ``None``; `**None` would raise a
         # bare TypeError instead of the documented AgentSpecError.
         raise AgentSpecError(f"`agent` section must be a YAML mapping: {agent_file}")
+    non_str_keys = [key for key in raw_agent if not isinstance(key, str)]
+    if non_str_keys:
+        # YAML implicit key types (int, bool, null) would raise a bare TypeError
+        # from `**raw_agent`, bypassing the AgentSpecError contract.
+        raise AgentSpecError(
+            f"`agent` section keys must be strings: {non_str_keys!r} in {agent_file}"
+        )
     try:
         agent_spec = AgentSpec(**raw_agent)
-    except ValidationError as e:
+    except (ValidationError, TypeError) as e:
         raise AgentSpecError(f"Invalid agent spec in {agent_file}: {e}") from e
 
     if isinstance(agent_spec.extend, str) and not agent_spec.extend.strip():

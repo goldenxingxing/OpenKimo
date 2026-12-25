@@ -22,7 +22,11 @@ def _load_mcp_config() -> dict[str, Any]:
 
 def _save_mcp_config(config: dict[str, Any]) -> None:
     """Save MCP config to default file."""
-    save_mcp_document(config)
+    try:
+        save_mcp_document(config)
+    except (OSError, MCPConfigFileError) as e:
+        typer.echo(f"Failed to save MCP config: {e}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _get_mcp_server(name: str, *, require_remote: bool = False) -> dict[str, Any]:
@@ -267,19 +271,22 @@ def mcp_auth(
         raise typer.Exit(code=1)
 
     async def _auth() -> None:
-        import fastmcp
-
-        from kimo_cli.mcp_oauth import prepare_mcp_server_config
-
         typer.echo(f"Authorizing with '{name}'...")
         typer.echo("A browser window will open for authorization.")
 
-        client = fastmcp.Client({"mcpServers": {name: prepare_mcp_server_config(server)}})
         try:
+            import fastmcp
+
+            from kimo_cli.mcp_oauth import prepare_mcp_server_config
+
+            client = fastmcp.Client({"mcpServers": {name: prepare_mcp_server_config(server)}})
             async with client:
                 tools = await client.list_tools()
                 typer.echo(f"Successfully authorized with '{name}'.")
                 typer.echo(f"Available tools: {len(tools)}")
+        except ImportError:
+            typer.echo("OAuth support not available.", err=True)
+            raise typer.Exit(code=1) from None
         except Exception as e:
             typer.echo(f"Authorization failed: {type(e).__name__}: {e}", err=True)
             raise typer.Exit(code=1) from None

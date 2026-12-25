@@ -390,26 +390,44 @@ def clone_llm_with_model_alias(
         effort = getattr(llm.chat_provider, "thinking_effort", None)
         if effort is not None:
             thinking = effort != "off"
-    return create_llm(
+    created = create_llm(
         provider,
         model,
         thinking=thinking,
         session_id=session_id,
         oauth=oauth,
     )
+    if created is None:
+        # Returning None would silently fall back to the root model; an alias the
+        # user explicitly named must either work or fail loudly.
+        raise ValueError(
+            f"Cannot create LLM for model alias {model_alias!r}: "
+            "the provider base_url or model name is empty"
+        )
+    return created
+
+
+_VISION_MODEL_EXCLUSIONS = ("o1-mini", "o1-preview", "o3-mini")
+_VISION_MODEL_MARKERS = ("gpt-4o", "o1", "o3", "claude-3")
+
+
+def _model_name_supports_vision(model_name: str) -> bool:
+    """Name heuristic for image input, minus the text-only variants."""
+    if any(excluded in model_name for excluded in _VISION_MODEL_EXCLUSIONS):
+        return False
+    return any(marker in model_name for marker in _VISION_MODEL_MARKERS)
 
 
 def derive_model_capabilities(model: LLMModel) -> set[ModelCapability]:
+    explicit_capabilities = model.capabilities is not None
     capabilities = set(model.capabilities or ())
+    model_name = model.model.lower()
     # Models with "thinking" in their name are always-thinking models
-    if "thinking" in model.model.lower() or "reason" in model.model.lower():
+    if "thinking" in model_name or "reason" in model_name:
         capabilities.update(("thinking", "always_thinking"))
-    # These models support thinking but can be toggled on/off
-    # OpenAI GPT-4o and o1/o3 series support vision
-    if any(name in model.model.lower() for name in ("gpt-4o", "o1", "o3")):
-        capabilities.add("image_in")
-    # Anthropic Claude 3/3.5/3.7 supports vision
-    if "claude-3" in model.model.lower():
+    # An explicit capability set (config.toml or KIMO_MODEL_CAPABILITIES) wins;
+    # only infer image input when the user did not choose capabilities.
+    if not explicit_capabilities and _model_name_supports_vision(model_name):
         capabilities.add("image_in")
     return capabilities
 

@@ -54,11 +54,13 @@ async def run_hook(
             # grandchildren spawned by `sh -c '... &'`.
             start_new_session=(os.name == "posix"),
         )
+        completed = False
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(input=json.dumps(input_data).encode()),
                 timeout=timeout,
             )
+            completed = True
         except TimeoutError:
             logger.warning("Hook timed out after {}s: {}", timeout, command)
             return HookResult(action="allow", timed_out=True)
@@ -66,17 +68,24 @@ async def run_hook(
             # Reap the child on *every* exit path, not only on timeout/cancel:
             # an encoding or pipe error used to leave the hook running with open
             # pipes. ``communicate`` on the success path has already reaped it.
-            if proc.returncode is None:
+            #
+            # On POSIX we cannot key this off ``proc.returncode``: the shell
+            # leader can exit (returncode 0) while a backgrounded grandchild
+            # keeps the pipes open, so ``communicate`` still times out. With
+            # `start_new_session=True` the leader's pid *is* the group id, and
+            # the group lives as long as the grandchild does.
+            if not completed:
                 with contextlib.suppress(OSError):
                     if os.name == "posix":
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(proc.pid, signal.SIGKILL)
                     else:
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                             capture_output=True,
                             check=False,
                         )
-                        proc.kill()
+                        if proc.returncode is None:
+                            proc.kill()
                 with contextlib.suppress(asyncio.CancelledError):
                     await proc.wait()
     except Exception as e:
@@ -110,17 +119,19 @@ async def run_hook(
                 # allowing the tool call.
                 hook_output: dict[str, Any] = _as_dict(parsed.get("hookSpecificOutput"))
                 if hook_output.get("permissionDecision") == "deny":
+                    reason = hook_output.get("permissionDecisionReason")
                     return HookResult(
                         action="block",
-                        reason=str(hook_output.get("permissionDecisionReason", "")),
+                        reason=reason if isinstance(reason, str) else "",
                         stdout=stdout,
                         stderr=stderr,
                         exit_code=0,
                     )
                 if parsed.get("decision") == "block":
+                    reason = parsed.get("reason")
                     return HookResult(
                         action="block",
-                        reason=str(parsed.get("reason", "")),
+                        reason=reason if isinstance(reason, str) else "",
                         stdout=stdout,
                         stderr=stderr,
                         exit_code=0,
