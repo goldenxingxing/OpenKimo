@@ -19,7 +19,9 @@ def parse_frontmatter(text: str) -> dict[str, Any] | None:
 
     frontmatter_lines: list[str] = []
     for line in lines[1:]:
-        if line.strip() == "---":
+        # Only an unindented `---` closes the block; an indented `---` is legal
+        # content inside a YAML block scalar.
+        if line.rstrip() == "---":
             break
         frontmatter_lines.append(line)
     else:
@@ -31,7 +33,7 @@ def parse_frontmatter(text: str) -> dict[str, Any] | None:
 
     try:
         raw_data: Any = yaml.safe_load(frontmatter)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError("Invalid frontmatter YAML.") from exc
 
     if not isinstance(raw_data, dict):
@@ -54,8 +56,8 @@ def strip_frontmatter(text: str) -> str:
     """Return *text* with any leading YAML frontmatter block removed.
 
     Mirrors the detection rule used by :func:`parse_frontmatter`: a frontmatter
-    block starts with ``---`` on the first line and ends at the next ``---``
-    line. Returns the original text unchanged when no valid frontmatter is
+    block starts with ``---`` on the first line and ends at the next unindented
+    ``---`` line. Returns the original text unchanged when no valid frontmatter is
     found. Sharing this helper lets callers skip the frontmatter in exactly the
     same way :func:`parse_frontmatter` does, avoiding duplicate logic.
     """
@@ -63,7 +65,7 @@ def strip_frontmatter(text: str) -> str:
     if not lines or lines[0].strip() != "---":
         return text
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip() == "---":
             if not "".join(lines[1:i]).strip():
                 return text
             return "".join(lines[i + 1 :])

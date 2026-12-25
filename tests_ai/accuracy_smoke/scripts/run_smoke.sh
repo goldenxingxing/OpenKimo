@@ -14,6 +14,10 @@ GH_MIRROR_PREFIX="${GH_MIRROR_PREFIX:-}"
 UV_PYTHON="${UV_PYTHON:-$(command -v python3)}"
 UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR:-}"
 
+# Everything below resolves the project and the agent import path from the repo
+# root, so make invocation independent of the caller's working directory.
+cd "${REPO_ROOT}"
+
 if ! command -v harbor >/dev/null 2>&1; then
   echo "harbor is not installed. Run prepare_env.sh first." >&2
   exit 1
@@ -30,11 +34,19 @@ if [ ! -f "${BENCH_DIR}/README.md" ]; then
   exit 1
 fi
 
-if [ -z "${OPENAI_API_KEY:-}" ]; then
-  echo "Missing API key. Set OPENAI_API_KEY first." >&2
-  echo 'Example: export OPENAI_API_KEY="your_api_key"' >&2
-  exit 1
-fi
+case "${MODEL}" in
+  openai/*)
+    if [ -z "${OPENAI_API_KEY:-}" ]; then
+      echo "Missing API key. Set OPENAI_API_KEY first." >&2
+      echo 'Example: export OPENAI_API_KEY="your_api_key"' >&2
+      exit 1
+    fi
+    ;;
+  *)
+    # Non-OpenAI providers use their own credentials; Harbor and the selected
+    # agent validate those.
+    ;;
+esac
 
 mkdir -p "${WHEEL_DIR}"
 echo "Building local kimo-cli wheel into ${WHEEL_DIR}"
@@ -76,7 +88,10 @@ while IFS= read -r task || [ -n "${task}" ]; do
       --jobs-dir "${JOBS_DIR}" \
       --agent-import-path "${AGENT_IMPORT_PATH}" \
       -m "${MODEL}" \
-      --n-concurrent 1
+      --n-concurrent 1 || {
+      echo "Warning: harbor run failed for task ${task}; continuing with the remaining tasks" >&2
+      continue
+    }
 
   # Pick the job directory created by THIS run, not a stale dir from an
   # earlier run that happens to have the newest mtime.

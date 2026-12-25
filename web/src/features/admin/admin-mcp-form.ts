@@ -29,9 +29,8 @@ export interface McpFormState {
 
 /**
  * What an edit started from. The form shows only some of an entry's keys and
- * cannot express every argument (there is no escape for a literal `"`), so a
- * save keeps whatever the form did not touch rather than rebuilding the entry
- * from the fields alone.
+ * cannot express every argument exactly, so a save keeps whatever the form did
+ * not touch rather than rebuilding the entry from the fields alone.
  */
 export interface LoadedServer {
   config: Record<string, unknown>;
@@ -42,6 +41,14 @@ export interface LoadedServer {
 
 /** Keys the form edits; every other key of a loaded entry is carried over. */
 const FORM_KEYS = ["command", "args", "env", "url", "transport", "headers", "auth"];
+
+/**
+ * Keys outside the form that only make sense for one transport category, so
+ * they are dropped when an entry switches between stdio and remote. Everything
+ * else the form does not show (timeout, description, icon, ...) still applies
+ * to the new transport and is kept.
+ */
+const TRANSPORT_ONLY_KEYS = new Set(["cwd", "keep_alive", "type", "sse_read_timeout"]);
 
 export const emptyMcpForm: McpFormState = {
   name: "",
@@ -81,9 +88,9 @@ export function quoteCommandArg(arg: string): string {
 /**
  * Split a command line into command and arguments.
  *
- * Double quotes group a single argument so a path with spaces survives; there
- * is no escaping beyond that, because anything more elaborate belongs in the
- * raw JSON editor rather than in a one-line field.
+ * Double quotes group a single argument so a path with spaces survives. Inside
+ * quotes the `\\` and `\"` sequences written by {@link quoteCommandArg} are
+ * unescaped; other backslashes (e.g. Windows paths) are kept as typed.
  */
 export function splitCommandLine(text: string): string[] {
   const parts: string[] = [];
@@ -93,12 +100,18 @@ export function splitCommandLine(text: string): string[] {
 
   for (let i = 0; i < text.length; i++) {
     const char = text[i];
-    if (quoted && char === "\\" && (text[i + 1] === '"' || text[i + 1] === "\\")) {
-      // Unescape the sequences quoteCommandArg writes, leaving other
-      // backslashes (e.g. Windows paths) untouched.
-      current += text[++i];
-      started = true;
-      continue;
+    if (quoted && char === "\\") {
+      const next = text[i + 1];
+      const escapedQuote = next === '"' && text.indexOf('"', i + 2) !== -1;
+      if (next === "\\" || escapedQuote) {
+        // Unescape only the sequences quoteCommandArg writes. A `\"` with no
+        // quote left after it is a hand-typed Windows path ending in a
+        // backslash: keep the backslash and let this `"` close the argument.
+        current += next;
+        started = true;
+        i++;
+        continue;
+      }
     }
     if (char === '"') {
       quoted = !quoted;
@@ -193,12 +206,16 @@ export function buildServerConfig(state: McpFormState): BuildResult {
 
   const loaded = state.loaded;
   if (!loaded) return built;
-  // Carry over what the form does not show (cwd, timeout, ...), unless the
-  // entry switched between stdio and remote, where those keys stop applying.
+  // Carry over what the form does not show (timeout, description, ...), and
+  // drop only the keys that stop applying when the entry switches between
+  // stdio and remote.
   const wasStdio = typeof loaded.config.command === "string";
-  if (wasStdio !== (state.transport === "stdio")) return built;
+  const switched = wasStdio !== (state.transport === "stdio");
   const kept = Object.fromEntries(
-    Object.entries(loaded.config).filter(([key]) => !FORM_KEYS.includes(key)),
+    Object.entries(loaded.config).filter(
+      ([key]) =>
+        !(FORM_KEYS.includes(key) || (switched && TRANSPORT_ONLY_KEYS.has(key))),
+    ),
   );
   return { ok: true, config: { ...kept, ...built.config } };
 }
@@ -233,8 +250,9 @@ function buildFormFields(state: McpFormState): BuildResult {
       if (args.length > 0) config.args = args;
     }
     if (Object.keys(env).length > 0) config.env = env;
-    const auth = state.auth.trim();
-    if (auth) config.auth = auth;
+    // `auth` is an HTTP/SSE setting: the form only shows it for remote
+    // transports, so never write it into a stdio entry (whether hidden in
+    // state or left over from a transport switch).
     return { ok: true, config };
   }
 

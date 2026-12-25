@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { WireEvent } from "@/lib/api";
 import {
   X,
@@ -11,7 +11,8 @@ import {
 import { formatTimestamp } from "./wire-event-card";
 
 interface ToolCallPair {
-  toolCall: WireEvent;
+  /** Null for an orphan ToolResult whose ToolCall is missing from the events. */
+  toolCall: WireEvent | null;
   toolResult: WireEvent | null;
   toolName: string;
   toolCallId: string;
@@ -34,8 +35,8 @@ export function findPair(
   events: WireEvent[],
 ): ToolCallPair | null {
   let toolCallId: string | undefined;
-  let toolCall: WireEvent | undefined;
-  let toolResult: WireEvent | undefined;
+  let toolCall: WireEvent | null = null;
+  let toolResult: WireEvent | null = null;
 
   if (selected.type === "ToolCall") {
     toolCallId = selected.payload.id as string | undefined;
@@ -47,27 +48,36 @@ export function findPair(
 
   if (!toolCallId) return null;
 
-  // Find the matching pair
-  for (const e of events) {
-    if (
-      e.type === "ToolCall" &&
-      e.payload.id === toolCallId &&
-      !toolCall
-    ) {
-      toolCall = e;
+  const selectedIndex = events.indexOf(selected);
+
+  if (toolCall) {
+    // Walk forward from the selected call for its result, stopping at the next
+    // call with the same id: ids can repeat on retries, so the first global
+    // match may belong to a different attempt.
+    for (let i = selectedIndex + 1; i < events.length; i++) {
+      const e = events[i];
+      if (e.type === "ToolResult" && e.payload.tool_call_id === toolCallId) {
+        toolResult = e;
+        break;
+      }
+      if (e.type === "ToolCall" && e.payload.id === toolCallId) break;
     }
-    if (
-      e.type === "ToolResult" &&
-      e.payload.tool_call_id === toolCallId &&
-      !toolResult
-    ) {
-      toolResult = e;
+  } else {
+    // Walk backward from the selected result for the nearest preceding call
+    // with the same id (the same stack matching integrity-check uses). An
+    // orphan result simply keeps toolCall null so its payload stays viewable.
+    for (let i = selectedIndex - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e.type === "ToolCall" && e.payload.id === toolCallId) {
+        toolCall = e;
+        break;
+      }
     }
   }
 
-  if (!toolCall) return null;
+  if (!toolCall && !toolResult) return null;
 
-  const fn = toolCall.payload.function as
+  const fn = toolCall?.payload.function as
     | Record<string, unknown>
     | undefined;
   const toolName = (fn?.name as string) ?? "unknown";
@@ -157,11 +167,20 @@ export function ToolCallDetail({
         {/* Left: ToolCall args */}
         <div className="flex-1 flex flex-col overflow-hidden border-r">
           <div className="px-2 py-1 border-b text-[10px] font-medium text-muted-foreground bg-muted/10 shrink-0">
-            ToolCall · {formatTimestamp(pair.toolCall.timestamp)}
+            {pair.toolCall
+              ? `ToolCall · ${formatTimestamp(pair.toolCall.timestamp)}`
+              : "ToolCall · (not found)"}
           </div>
-          <CopyableJson
-            data={getCallArgs(pair.toolCall)}
-          />
+          {pair.toolCall ? (
+            <CopyableJson
+              key={`call:${pair.toolCallId}:${pair.toolCall.index}`}
+              data={getCallArgs(pair.toolCall)}
+            />
+          ) : (
+            <div className="flex items-center justify-center flex-1 px-2 text-center text-xs text-muted-foreground">
+              No ToolCall with this id is available
+            </div>
+          )}
         </div>
 
         {/* Right: ToolResult */}
@@ -179,6 +198,7 @@ export function ToolCallDetail({
           </div>
           {pair.toolResult ? (
             <CopyableJson
+              key={`result:${pair.toolCallId}:${pair.toolResult.index}`}
               data={getResultOutput(pair.toolResult)}
             />
           ) : (
@@ -214,16 +234,46 @@ function getResultOutput(event: WireEvent): unknown {
 
 function CopyableJson({ data }: { data: unknown }) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const text =
     typeof data === "string" ? data : JSON.stringify(data, null, 2);
 
+  useEffect(() => {
+    // New payload: the feedback belongs to the previous content.
+    setCopied(false);
+    setCopyFailed(false);
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [text]);
+
   const handleCopy = async () => {
+    // A second click restarts the window instead of letting the first timer
+    // clear the new feedback early.
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(text);
+      setCopyFailed(false);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
-      // Clipboard may be unavailable (e.g. non-secure context); ignore.
+      // Clipboard may be unavailable (e.g. non-secure context).
+      setCopied(false);
+      setCopyFailed(true);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setCopyFailed(false);
+      }, 2000);
     }
   };
 
@@ -232,9 +282,15 @@ function CopyableJson({ data }: { data: unknown }) {
       <button
         onClick={handleCopy}
         className="absolute top-1 right-1 rounded p-1 hover:bg-muted text-muted-foreground opacity-0 group-hover/json:opacity-100 transition-opacity z-10"
-        title="Copy"
+        title={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy"}
       >
-        {copied ? <Check size={12} /> : <Copy size={12} />}
+        {copied ? (
+          <Check size={12} />
+        ) : copyFailed ? (
+          <AlertCircle size={12} className="text-red-500" />
+        ) : (
+          <Copy size={12} />
+        )}
       </button>
       <pre className="p-2 text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-all">
         {text}

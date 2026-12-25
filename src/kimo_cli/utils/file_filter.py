@@ -186,8 +186,12 @@ def _parse_ls_files_output(stdout: str, *, filter_ignored: bool = True) -> list[
     return paths
 
 
-def _git_deleted_files(root: Path, scope: str | None = None) -> set[str]:
-    """Return the set of tracked files deleted from the working tree."""
+def _git_deleted_files(root: Path, scope: str | None = None) -> set[str] | None:
+    """Return the set of tracked files deleted from the working tree.
+
+    Returns ``None`` when the query itself failed, so callers can tell
+    "query failed" apart from "nothing is deleted".
+    """
     cmd = ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--deleted", *_scope_args(scope)]
     try:
         result = subprocess.run(
@@ -196,13 +200,14 @@ def _git_deleted_files(root: Path, scope: str | None = None) -> set[str]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=_GIT_LS_FILES_TIMEOUT,
         )
         if result.returncode == 0:
             return {e for e in result.stdout.split("\0") if e}
     except Exception:
         pass
-    return set()
+    return None
 
 
 def list_files_git(
@@ -224,13 +229,15 @@ def list_files_git(
     if scope and ".." in scope.split("/"):
         return None
 
+    # No `--recurse-submodules` here: `ls-files --deleted` / `--others` do not
+    # support it (`ls-files --recurse-submodules unsupported mode`), so all
+    # three listings use the same (non-recursive) traversal semantics.
     cmd = [
         "git",
         "-c",
         "core.quotepath=false",
         "ls-files",
         "-z",
-        "--recurse-submodules",
         *_scope_args(scope),
     ]
     try:
@@ -249,6 +256,10 @@ def list_files_git(
         return None
 
     deleted = _git_deleted_files(root, scope)
+    if deleted is None:
+        # Without a trustworthy deletion list, stale entries cannot be filtered
+        # out; signal failure so callers fall back instead of caching them.
+        return None
     paths = _parse_ls_files_output(result.stdout)
     if deleted:
         paths = [p for p in paths if p.endswith("/") or p not in deleted]
@@ -270,6 +281,8 @@ def list_files_git(
                 cwd=root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=_GIT_LS_FILES_TIMEOUT,
             )
             if others.returncode == 0:

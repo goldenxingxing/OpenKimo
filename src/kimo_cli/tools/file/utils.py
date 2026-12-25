@@ -38,7 +38,18 @@ _IMAGE_MIME_BY_SUFFIX = {
     ".heic": "image/heic",
     ".heif": "image/heif",
     ".avif": "image/avif",
-    ".svgz": "image/svg+xml",
+}
+_AUDIO_SUFFIXES = {
+    ".mp3",
+    ".wav",
+    ".flac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".aac",
+    ".m4a",
+    ".m4b",
+    ".wma",
 }
 _VIDEO_MIME_BY_SUFFIX = {
     ".mp4": "video/mp4",
@@ -131,15 +142,9 @@ _NON_TEXT_SUFFIXES = {
     ".deb",
     ".rpm",
     # Audio
-    ".mp3",
-    ".wav",
-    ".flac",
-    ".ogg",
-    ".oga",
-    ".opus",
-    ".aac",
-    ".m4a",
-    ".wma",
+    *_AUDIO_SUFFIXES,
+    # Compressed SVG is gzip bytes, not SVG XML; it cannot be decoded as-is.
+    ".svgz",
     # Fonts
     ".ttf",
     ".otf",
@@ -223,6 +228,7 @@ def sniff_media_from_magic(data: bytes) -> FileType | None:
 def detect_file_type(path: str | PurePath, header: bytes | None = None) -> FileType:
     suffix = PurePath(str(path)).suffix.lower()
     media_hint: FileType | None = None
+    audio_hint = suffix in _AUDIO_SUFFIXES
     if suffix in _TEXT_MIME_BY_SUFFIX:
         media_hint = FileType(kind="text", mime_type=_TEXT_MIME_BY_SUFFIX[suffix])
     elif suffix in _IMAGE_MIME_BY_SUFFIX:
@@ -230,11 +236,15 @@ def detect_file_type(path: str | PurePath, header: bytes | None = None) -> FileT
     elif suffix in _VIDEO_MIME_BY_SUFFIX:
         media_hint = FileType(kind="video", mime_type=_VIDEO_MIME_BY_SUFFIX[suffix])
     else:
-        mime_type, _ = mimetypes.guess_type(str(path))
+        mime_type, encoding = mimetypes.guess_type(str(path))
         if mime_type:
-            if mime_type.startswith("image/"):
+            if mime_type.startswith("audio/"):
+                audio_hint = True
+            # A content encoding (e.g. gzip for `.svgz`) means the bytes are not
+            # the hinted media format, so do not build a media hint from it.
+            elif encoding is None and mime_type.startswith("image/"):
                 media_hint = FileType(kind="image", mime_type=mime_type)
-            elif mime_type.startswith("video/"):
+            elif encoding is None and mime_type.startswith("video/"):
                 media_hint = FileType(kind="video", mime_type=mime_type)
 
     if media_hint and media_hint.kind in ("image", "video"):
@@ -247,6 +257,11 @@ def detect_file_type(path: str | PurePath, header: bytes | None = None) -> FileT
             # here can only be a text one (e.g. ``.svg``). Media magic in a file
             # whose suffix claims text means the suffix lies.
             if media_hint:
+                return FileType(kind="unknown", mime_type="")
+            # ASF (WMA/WMV) and generic ISO BMFF (`isom`, `mp42`, ...) are shared
+            # audio/video containers; an audio suffix or MIME hint wins over the
+            # container magic so `.wma`/`.m4a` files are not uploaded as video.
+            if audio_hint and sniffed.kind == "video":
                 return FileType(kind="unknown", mime_type="")
             return sniffed
         # UTF-16/32 text legitimately contains NUL bytes; a BOM means it is

@@ -44,6 +44,9 @@ from kimo_cli.wiki.value_gate import (
 from kimo_cli.wiki.workspaces import WorkspaceRegistry
 
 _LOCK_TIMEOUT_SECONDS = 5.0
+# Upper bound for a single workspace file an ingest source may point at; the path
+# comes from caller/model input, so reading without a cap risks exhausting memory.
+_MAX_INGEST_SOURCE_BYTES = 2 * 1024 * 1024
 _CATEGORY_LABELS = {
     "entities": "Entities",
     "concepts": "Concepts",
@@ -581,7 +584,32 @@ class WikiManager:
         resolved = self.registry.resolve(portable)
         if resolved is None:
             return DiscardedCandidate(reason="ungrounded", summary="Ingest source rejected")
-        data = resolved.read_bytes()
+        try:
+            # Bounded read: stat-then-read would still let a file that grows (or is
+            # replaced between resolve() and read) allocate without limit.
+            with resolved.open("rb") as handle:
+                data = handle.read(_MAX_INGEST_SOURCE_BYTES + 1)
+        except FileNotFoundError:
+            # Most likely replaced/renamed between resolve() and the read; a
+            # corrected candidate can still pass.
+            return DiscardedCandidate(
+                reason="ungrounded",
+                summary="Ingest source rejected",
+                detail="Ingest source disappeared before it could be read",
+                retryable=True,
+            )
+        except OSError:
+            return DiscardedCandidate(
+                reason="ungrounded",
+                summary="Ingest source rejected",
+                detail="Ingest source is not readable",
+            )
+        if len(data) > _MAX_INGEST_SOURCE_BYTES:
+            return DiscardedCandidate(
+                reason="ungrounded",
+                summary="Ingest source rejected",
+                detail="Ingest source is too large to read",
+            )
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -672,6 +700,14 @@ def _read_global_revision(layout: WikiLayout) -> int:
 
 
 def _read_raw_pages(layout: WikiLayout) -> dict[str, str]:
+    """Read every regular, in-root Markdown page.
+
+    Symlinks, non-regular files, out-of-root targets and unreadable files are
+    skipped rather than stored as an empty string: that placeholder would be
+    misreported as malformed frontmatter by `list_pages()`/`lint()` and would be
+    offered to page transactions that cannot operate on such targets. This
+    matches `read()`, which raises `FileNotFoundError` for them.
+    """
     pages: dict[str, str] = {}
     for category in CATEGORY_DIRS:
         directory = layout.root / category
@@ -686,14 +722,22 @@ def _read_raw_pages(layout: WikiLayout) -> dict[str, str]:
             relative_target = target.relative_to(directory).as_posix()
             logical_path = f"{category}/{relative_target}"
             try:
-                safe_file = (
-                    not target.is_symlink()
-                    and target.is_file()
-                    and target.resolve(strict=True).is_relative_to(resolved_root)
-                )
-                pages[logical_path] = target.read_text(encoding="utf-8") if safe_file else ""
-            except (OSError, UnicodeError, ValueError):
+                if (
+                    target.is_symlink()
+                    or not target.is_file()
+                    or not target.resolve(strict=True).is_relative_to(resolved_root)
+                ):
+                    continue
+                pages[logical_path] = target.read_text(encoding="utf-8")
+            except UnicodeError:
+                # A real page file that is not valid UTF-8: keep it listed so the
+                # parse error stays visible and the file can be repaired.
+                # (Must precede ValueError, which UnicodeError subclasses.)
                 pages[logical_path] = ""
+            except (OSError, ValueError):
+                # Permission denied, vanished, or unresolvable: not a page a
+                # transaction could overwrite or delete.
+                continue
     return pages
 
 
@@ -815,14 +859,27 @@ def _materialize_changes(
 
 
 def _merge_sources(existing: list[SourceRef], proposed: list[SourceRef]) -> list[SourceRef]:
-    result: list[SourceRef] = []
-    seen: set[str] = set()
+    """Merge stored and newly proposed provenance.
+
+    For `workspace-file`/`web` sources the identity is the locator, not the
+    observed bytes: re-citing an edited file refreshes its hash instead of
+    accumulating one entry per edit (those old-hash entries could never be
+    cleared and kept `lint` reporting `stale_provenance` forever). Conversation
+    sources keep `content_hash` in the key, because different hashes of the same
+    session denote different messages.
+    """
+    merged: dict[str, SourceRef] = {}
     for source in (*existing, *proposed):
-        key = source.model_dump_json(exclude_none=True)
-        if key not in seen:
-            seen.add(key)
-            result.append(source)
-    return result
+        merged[_source_identity(source)] = source
+    return list(merged.values())
+
+
+def _source_identity(source: SourceRef) -> str:
+    if source.kind == "workspace-file":
+        return f"workspace-file:{source.workspace_id}:{source.path}"
+    if source.kind == "web":
+        return f"web:{source.url}"
+    return source.model_dump_json(exclude_none=True)
 
 
 def _merge_conflict(

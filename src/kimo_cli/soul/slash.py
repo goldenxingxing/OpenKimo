@@ -10,7 +10,7 @@ from kosong.message import Message
 
 import kimo_cli.prompts as prompts
 from kimo_cli import logger
-from kimo_cli.soul import wire_send
+from kimo_cli.soul import StatusSnapshot, wire_send
 from kimo_cli.soul.agent import load_agents_md
 from kimo_cli.soul.context import Context
 from kimo_cli.soul.dynamic_injections.afk_mode import AFK_DISABLED_REMINDER
@@ -41,8 +41,11 @@ async def init(soul: KimoSoul, args: str):
 
     with tempfile.TemporaryDirectory() as temp_dir:
         tmp_context = Context(file_backend=Path(temp_dir) / "context.jsonl")
-        tmp_soul = KimoSoul(soul.agent, context=tmp_context)
         try:
+            # Construct inside the try: the constructor already rebinds the shared
+            # toolset's plan-mode state, so a later constructor failure must still
+            # run the rebind in `finally`.
+            tmp_soul = KimoSoul(soul.agent, context=tmp_context)
             await tmp_soul.run(prompts.INIT)
         finally:
             # The temp soul shares the live agent's tool objects, so its
@@ -67,7 +70,9 @@ async def init(soul: KimoSoul, args: str):
 @registry.command
 async def compact(soul: KimoSoul, args: str):
     """Compact the context (optionally with a custom focus, e.g. /compact keep db discussions)"""
-    if soul.context.n_checkpoints == 0:
+    if len(soul.context.history) == 0:
+        # Check real history, not checkpoints: `/import`, `/init`, and `/add-dir`
+        # append messages without creating a checkpoint.
         wire_send(TextPart(text="The context is empty."))
         return
 
@@ -345,6 +350,18 @@ async def import_context(soul: KimoSoul, args: str):
 
     source_desc, content_len = result
     wire_send(TextPart(text=f"Imported context from {source_desc} ({content_len} chars)."))
+    # Import changed the persisted token count; push a fresh usage snapshot so
+    # clients do not keep showing pre-import context usage. A soul (or stub)
+    # without a real snapshot has nothing to report.
+    snap = soul.status
+    if isinstance(snap, StatusSnapshot):
+        wire_send(
+            StatusUpdate(
+                context_usage=snap.context_usage,
+                context_tokens=snap.context_tokens,
+                max_context_tokens=snap.max_context_tokens,
+            )
+        )
     if source_desc.startswith("file") and is_sensitive_file(Path(target).name):
         wire_send(
             TextPart(

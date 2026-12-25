@@ -31,6 +31,19 @@ const ConfirmationContext = createContext<ConfirmationContextValue | null>(
   null,
 );
 
+// States in which the approval has been answered: the response state itself and
+// every terminal outcome the tool can reach afterwards (including error and
+// interruption), so an already-answered approval never renders title-only.
+const ANSWERED_STATES: ReadonlySet<ToolState> = new Set<ToolState>([
+  "approval-responded",
+  "output-denied",
+  "output-available",
+  "output-error",
+  "output-interrupted",
+]);
+
+const isAnsweredState = (state: ToolState) => ANSWERED_STATES.has(state);
+
 const useConfirmation = () => {
   const context = useContext(ConfirmationContext);
 
@@ -100,12 +113,7 @@ export const ConfirmationAccepted = ({
   const { approval, state } = useConfirmation();
 
   // Only show when approved and in response states
-  if (
-    !approval?.approved ||
-    (state !== "approval-responded" &&
-      state !== "output-denied" &&
-      state !== "output-available")
-  ) {
+  if (!approval?.approved || !isAnsweredState(state)) {
     return null;
   }
 
@@ -122,12 +130,7 @@ export const ConfirmationRejected = ({
   const { approval, state } = useConfirmation();
 
   // Only show when rejected and in response states
-  if (
-    approval?.approved !== false ||
-    (state !== "approval-responded" &&
-      state !== "output-denied" &&
-      state !== "output-available")
-  ) {
+  if (approval?.approved !== false || !isAnsweredState(state)) {
     return null;
   }
 
@@ -157,6 +160,13 @@ export const ConfirmationActions = ({
 
 export type ConfirmationActionProps = ComponentProps<typeof Button>;
 
-export const ConfirmationAction = (props: ConfirmationActionProps) => (
-  <Button className="h-8 px-3 text-sm" type="button" {...props} />
+export const ConfirmationAction = ({
+  className,
+  ...props
+}: ConfirmationActionProps) => (
+  <Button
+    type="button"
+    {...props}
+    className={cn("h-8 px-3 text-sm", className)}
+  />
 );

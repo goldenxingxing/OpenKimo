@@ -57,7 +57,8 @@ class ImBridgeManager:
             status["last_error"] = last_error
 
         async def is_whitelisted(external_id: str) -> bool:
-            return db.is_whitelisted(channel.id, external_id)
+            # sqlite calls are blocking: keep them off the event loop (see im/api.py).
+            return await asyncio.to_thread(db.is_whitelisted, channel.id, external_id)
 
         async def run_turn(external_id: str, display_name: str, user_input: list) -> str:
             return await self._runner.run_turn(
@@ -73,7 +74,7 @@ class ImBridgeManager:
             await self._runner.drop_session(channel.id, external_id)
 
         async def record_pending(external_id: str, display_name: str) -> None:
-            db.record_pending(channel.id, external_id, display_name)
+            await asyncio.to_thread(db.record_pending, channel.id, external_id, display_name)
 
         ctx = AdapterContext(
             channel_id=channel.id,
@@ -89,7 +90,8 @@ class ImBridgeManager:
 
     # ------------------------------------------------------------------ #
     async def start(self) -> None:
-        for channel in db.list_channels():
+        channels = await asyncio.to_thread(db.list_channels)
+        for channel in channels:
             if channel.enabled:
                 self._spawn(channel)
 
@@ -153,9 +155,14 @@ class ImBridgeManager:
                 runtime.task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await runtime.task
-            channel = db.get_channel(channel_id)
+            # Drop the previous incarnation's final status: a stale crash error
+            # must not resurface after the channel was reconfigured or stopped.
+            self._last.pop(channel_id, None)
+            channel = await asyncio.to_thread(db.get_channel, channel_id)
             if channel is not None and channel.enabled:
                 self._spawn(channel)
+            else:
+                self._last[channel_id] = {"running": False, "last_error": None}
 
     async def remove_channel(self, channel_id: int) -> None:
         async with self._channel_lock(channel_id):
