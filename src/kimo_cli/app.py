@@ -30,7 +30,6 @@ from kimo_cli.soul import RunCancelled, run_soul
 from kimo_cli.soul.agent import Runtime, load_agent
 from kimo_cli.soul.context import Context
 from kimo_cli.soul.kimosoul import KimoSoul
-from kimo_cli.soul.toolset import KimoToolset
 from kimo_cli.utils.aioqueue import QueueShutDown
 from kimo_cli.utils.envvar import get_env_bool
 from kimo_cli.utils.logging import logger, open_original_stderr, redirect_stderr_to_logger
@@ -129,6 +128,25 @@ def _cleanup_stale_foreground_subagents(runtime: Runtime) -> None:
         subagent_store.update_instance(agent_id, status="failed")
 
 
+async def _close_toolset_resource(toolset: Any) -> None:
+    """Clean up a partially or fully created toolset (MCP clients + loading task).
+
+    ``Runtime.close()`` knows about the Wiki only, so an app instance that
+    fails to finish starting (or is closed on its own) must release the
+    toolset here or the MCP transports and the background MCP loading task
+    outlive it.
+    """
+    cleanup = getattr(toolset, "cleanup", None)
+    if cleanup is None:
+        return
+    try:
+        result = cleanup()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        logger.warning("Error during toolset cleanup", exc_info=True)
+
+
 async def _close_runtime_resource(runtime: object) -> None:
     close = getattr(runtime, "close", None)
     if close is None:
@@ -164,15 +182,57 @@ async def _run_startup_step(
         raise
 
 
+async def _deliver_approval_answer(
+    request: ApprovalRequest,
+    *,
+    resolve: Callable[..., object],
+    untrack: Callable[[], None],
+) -> None:
+    """Await one approval answer, deliver it, and untrack it when finished.
+
+    Nothing awaits the task running this. An escaping exception therefore only
+    produced asyncio's "Task exception was never retrieved" warning, and the
+    old ``finally`` untracked the request before the task was reaped, so a
+    bridge that died before delivering looked the same as a completed one.
+    Failures are logged with the request id, and untracking happens only once
+    the work has really finished (or the task was cancelled at teardown).
+    """
+    try:
+        response = await request.wait()
+        resolve(request.id, response, feedback=request.feedback)
+    except asyncio.CancelledError:
+        untrack()
+        raise
+    except Exception:
+        logger.warning(
+            "Approval bridge failed for request {rid}; the answer was not delivered",
+            rid=request.id,
+            exc_info=True,
+        )
+        untrack()
+        return
+    untrack()
+
+
 async def _abort_startup(
     runtime: Runtime,
     background_task: asyncio.Task[None] | None,
 ) -> None:
     if background_task is not None and not background_task.done():
         background_task.cancel()
+        # Reap it: the refresh does network/OAuth work and writes config.toml,
+        # so it must not still be unwinding once the runtime is closed.
+        # gather(return_exceptions=True) absorbs the task's own CancelledError
+        # without swallowing cancellation of this cleanup.
+        await asyncio.gather(background_task, return_exceptions=True)
+    # The toolset (MCP clients + background MCP loading) is created by
+    # load_agent and is not owned by Runtime; release it before the runtime.
+    toolset = getattr(runtime, "startup_toolset", None)
+    setattr(runtime, "startup_toolset", None)  # noqa: B010 - not a declared field
+    await _close_toolset_resource(toolset)
     try:
         await _close_runtime_resource(runtime)
-    except BaseException:
+    except Exception:
         logger.exception("Runtime cleanup failed during startup abort")
 
 
@@ -392,6 +452,10 @@ class KimoCLI:
             runtime=runtime,
             background_task=bg_refresh_task,
         )
+        # load_agent starts the background MCP loading; keep the toolset
+        # reachable from the abort path so a later startup failure does not
+        # leak its MCP clients and loading task.
+        setattr(runtime, "startup_toolset", getattr(agent, "toolset", None))  # noqa: B010
         _phase_timings_ms["mcp_ms"] = int((time.monotonic() - _phase_t) * 1000)
 
         if startup_progress is not None:
@@ -554,7 +618,24 @@ class KimoCLI:
         return self._runtime.session
 
     async def close(self) -> None:
-        """Release resources owned by this app instance."""
+        """Release resources owned by this app instance.
+
+        Idempotent: cancels and reaps the managed-model refresh task, cleans
+        up the MCP toolset and closes the runtime, so callers that only hold
+        a ``KimoCLI`` (ACP sessions, IM runners) do not accumulate leaked MCP
+        clients, transports and background tasks.
+        """
+        task = self._bg_refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+            # Absorbs the task's own CancelledError while still propagating
+            # cancellation of the caller.
+            await asyncio.gather(task, return_exceptions=True)
+
+        # The toolset (MCP clients + background MCP loading) is started by
+        # load_agent on startup; cancel and reap it before closing the runtime.
+        agent = getattr(self._soul, "agent", None)
+        await _close_toolset_resource(getattr(agent, "toolset", None))
         await _close_runtime_resource(self._runtime)
 
     async def shutdown_background_tasks(self) -> None:
@@ -570,23 +651,12 @@ class KimoCLI:
         store corruption must not propagate and replace the real exit code
         with a traceback.
         """
-        # Cancel the startup managed-model refresh task if it is still running
-        # so it does not outlive the CLI process.
-        if self._bg_refresh_task is not None and not self._bg_refresh_task.done():
-            self._bg_refresh_task.cancel()
-
-        # Close MCP client connections so stdio/WebSocket transports do not
-        # outlive the CLI process and trigger firewall warnings.
-        try:
-            toolset = self.soul.agent.toolset
-            if isinstance(toolset, KimoToolset):
-                await toolset.cleanup()
-        except (Exception, asyncio.CancelledError):
-            logger.warning("Error during toolset cleanup; continuing exit", exc_info=True)
-
+        # Cancel the startup managed-model refresh task, clean up the MCP
+        # toolset and close the runtime — all idempotent, so repeated calls
+        # (and a close() the caller already ran) stay safe.
         try:
             await self.close()
-        except (Exception, asyncio.CancelledError):
+        except Exception:
             logger.warning("Error during runtime cleanup; continuing exit", exc_info=True)
 
         bg_config = self._runtime.config.background
@@ -677,21 +747,28 @@ class KimoCLI:
         task = self._bg_refresh_task
         if task is None or task.done():
             return
-        # Best-effort cleanup — errors inside the task are already logged.
-        with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        # asyncio.wait does not re-raise the task's own CancelledError (it is
+        # cancelled by shutdown_background_tasks before this runs) and does
+        # not swallow cancellation of the caller, unlike wait_for(shield()).
+        await asyncio.wait({task}, timeout=timeout)
 
     @contextlib.asynccontextmanager
     async def _env(self) -> AsyncGenerator[None]:
         original_cwd = KaosPath.cwd()
-        await kaos.chdir(self._runtime.session.work_dir)
-        try:
-            # to ignore possible warnings from dateparser
-            warnings.filterwarnings("ignore", category=DeprecationWarning)
-            async with self._runtime.oauth.refreshing(self._runtime):
-                yield
-        finally:
-            await kaos.chdir(original_cwd)
+        with warnings.catch_warnings():
+            # dateparser (imported lazily through the LLM stack) warns on import;
+            # scope the filter to it and restore the process filters on exit.
+            warnings.filterwarnings(
+                "ignore",
+                category=DeprecationWarning,
+                module=r"dateparser(\.|$)",
+            )
+            await kaos.chdir(self._runtime.session.work_dir)
+            try:
+                async with self._runtime.oauth.refreshing(self._runtime):
+                    yield
+            finally:
+                await kaos.chdir(original_cwd)
 
     async def run(
         self,
@@ -723,16 +800,18 @@ class KimoCLI:
             approval_bridge_tasks: dict[str, asyncio.Task[None]] = {}
             forwarded_approval_requests: dict[str, ApprovalRequest] = {}
 
+            def _untrack_approval(request_id: str) -> None:
+                approval_bridge_tasks.pop(request_id, None)
+                forwarded_approval_requests.pop(request_id, None)
+
             async def _bridge_approval_request(request: ApprovalRequest) -> None:
-                try:
-                    response = await request.wait()
-                    assert self._runtime.approval_runtime is not None
-                    self._runtime.approval_runtime.resolve(
-                        request.id, response, feedback=request.feedback
-                    )
-                finally:
-                    approval_bridge_tasks.pop(request.id, None)
-                    forwarded_approval_requests.pop(request.id, None)
+                approval_runtime = self._runtime.approval_runtime
+                assert approval_runtime is not None
+                await _deliver_approval_answer(
+                    request,
+                    resolve=approval_runtime.resolve,
+                    untrack=lambda: _untrack_approval(request.id),
+                )
 
             def _forward_approval_request(wire: Wire, request: ApprovalRequest) -> None:
                 if request.id in forwarded_approval_requests:

@@ -151,9 +151,14 @@ export function ChatWorkspaceContainer({
   const sessionIdRef = useRef(sessionId);
   // Synced in an effect, not during render: a render React discards under
   // concurrent rendering must not leave the ref pointing at a session that
-  // never committed.
+  // never committed. Cleared on unmount so a prompt whose upload is still in
+  // flight cannot send through a socket the stream has already closed — it is
+  // parked on its session's queue instead.
   useEffect(() => {
     sessionIdRef.current = sessionId;
+    return () => {
+      sessionIdRef.current = null;
+    };
   }, [sessionId]);
   const handleStreamError = useCallback((error: Error) => {
     const id = sessionIdRef.current;
@@ -219,6 +224,40 @@ export function ChatWorkspaceContainer({
       queueRetryCountRef.current = 0;
     };
   }, [sessionId, clearQueueRetryTimer]);
+  // One failed send (a rejected queued item or a refused prompt) costs one
+  // retry attempt and schedules the next try. The budget and the timer belong
+  // to the session whose send failed: an answer arriving after the user
+  // switched away must not reset B's budget or overwrite B's timer.
+  const scheduleQueueRetry = useCallback(
+    (ownerSessionId: string | null) => {
+      if (ownerSessionId !== sessionIdRef.current) return;
+      queueRetryCountRef.current += 1;
+      if (queueRetryCountRef.current > QUEUE_SEND_MAX_RETRIES) {
+        // Stop auto-retrying: stay parked until the next status transition
+        // re-arms the flush.
+        return;
+      }
+      const delayMs = Math.min(
+        QUEUE_SEND_RETRY_BASE_MS * 2 ** (queueRetryCountRef.current - 1),
+        QUEUE_SEND_RETRY_MAX_MS,
+      );
+      // Only one backoff timer may be pending: a newer failure supersedes
+      // whatever an older attempt scheduled.
+      clearQueueRetryTimer();
+      const retryOwnerSessionId = ownerSessionId;
+      let timerId = 0;
+      timerId = window.setTimeout(() => {
+        if (sessionIdRef.current !== retryOwnerSessionId) return;
+        // Only clear the ref when it still points at this timer: B may have
+        // armed its own backoff while this one was pending.
+        if (queueRetryTimerRef.current === timerId) queueRetryTimerRef.current = null;
+        queueArmedRef.current = true;
+        setQueueRetryTick((tick) => tick + 1);
+      }, delayMs);
+      queueRetryTimerRef.current = timerId;
+    },
+    [clearQueueRetryTimer],
+  );
   const handlePromptRejected = useCallback(
     (text: string, rejectedSessionId?: string | null) => {
       // Bind the requeue to the session whose socket refused the prompt —
@@ -232,12 +271,16 @@ export function ChatWorkspaceContainer({
       } else {
         store.requeueFront(text);
       }
-      queueArmedRef.current = true;
+      // A refusal (PROMPT_NOT_NOW / INVALID_STATE) is a failed send: it costs a
+      // retry attempt and waits for the backoff timer like any other. Arming
+      // immediately turned requeue -> arm -> flush into a hot loop while the
+      // server kept refusing.
+      scheduleQueueRetry(ownerSessionId);
       toast.info(t("queue.queuedTitle"), {
         description: t("queue.queuedDesc"),
       });
     },
-    [sessionId, t],
+    [sessionId, t, scheduleQueueRetry],
   );
 
   const sessionStream = useSessionStream({
@@ -297,16 +340,32 @@ export function ChatWorkspaceContainer({
   // when the turn is only parked in a blocking wait on background task(s):
   // the server will replace the parked turn with this prompt.
   const serverState = sessionStatus?.state;
+  // The status this effect last saw, so "a real status transition" can be told
+  // apart from a re-run caused by queueLength / the retry tick.
+  const lastStatusRef = useRef(status);
   // biome-ignore lint/correctness/useExhaustiveDependencies: queueRetryTick is the backoff timer's re-run signal, not a value the effect reads
   useEffect(() => {
     if (status === "streaming" || status === "submitted" || status === "error") {
       queueArmedRef.current = true;
-      // A real status transition refills the retry budget.
-      queueRetryCountRef.current = 0;
+      // Only a real status transition refills the retry budget. This effect
+      // also re-runs when the queue length changes; resetting the count there
+      // undid every increment the failure handler had just made (requeue ->
+      // re-run -> count back to 0 -> re-arm), so the backoff never applied.
+      if (lastStatusRef.current !== status) {
+        queueRetryCountRef.current = 0;
+      }
     }
+    lastStatusRef.current = status;
     const flushable =
       waitingOnBackground || (status === "ready" && (serverState === "idle" || serverState === "stopped"));
-    if (flushable && queueArmedRef.current && queueLength > 0) {
+    // A pending backoff timer is the only thing allowed to re-arm the flush:
+    // while it is pending every re-run above must stay parked.
+    if (
+      flushable &&
+      queueArmedRef.current &&
+      queueLength > 0 &&
+      queueRetryTimerRef.current === null
+    ) {
       queueArmedRef.current = false;
       const next = dequeue();
       if (next) {
@@ -316,41 +375,19 @@ export function ChatWorkspaceContainer({
         const ownerSessionId = useQueueStore.getState().activeSessionId;
         sendMessage(next.text).then(
           () => {
-            queueRetryCountRef.current = 0;
+            if (sessionIdRef.current === ownerSessionId) {
+              queueRetryCountRef.current = 0;
+            }
           },
           (err) => {
             console.error("[ChatWorkspace] Failed to send queued message; re-queueing", err);
             useQueueStore.getState().requeueFrontFor(ownerSessionId, next.text);
-            queueRetryCountRef.current += 1;
-            if (queueRetryCountRef.current > QUEUE_SEND_MAX_RETRIES) {
-              // Stop auto-retrying: stay parked until the next status
-              // transition above re-arms the flush.
-              return;
-            }
-            const delayMs = Math.min(
-              QUEUE_SEND_RETRY_BASE_MS * 2 ** (queueRetryCountRef.current - 1),
-              QUEUE_SEND_RETRY_MAX_MS,
-            );
-            // Only one backoff timer may be pending: a newer failure
-            // supersedes whatever an older attempt scheduled.
-            clearQueueRetryTimer();
-            // The timer is bound to the session whose send failed; if the
-            // user switches away before it fires it must not re-arm the
-            // flush for another session's queue.
-            const retryOwnerSessionId = ownerSessionId;
-            queueRetryTimerRef.current = window.setTimeout(() => {
-              queueRetryTimerRef.current = null;
-              if (sessionIdRef.current !== retryOwnerSessionId) {
-                return;
-              }
-              queueArmedRef.current = true;
-              setQueueRetryTick((tick) => tick + 1);
-            }, delayMs);
+            scheduleQueueRetry(ownerSessionId);
           },
         );
       }
     }
-  }, [status, waitingOnBackground, serverState, queueLength, queueRetryTick, dequeue, sendMessage, clearQueueRetryTimer]);
+  }, [status, waitingOnBackground, serverState, queueLength, queueRetryTick, dequeue, sendMessage, scheduleQueueRetry]);
 
   useEffect(() => {
     onStreamStatusChange?.(status);

@@ -291,9 +291,18 @@
       card.className = "provider";
       card.dataset.pid = String(++providerSeq);
 
+      // Missing capabilities mean "none known", not "all four": a legacy or
+      // new blank row used to be written out as image_in/video_in/thinking/
+      // always_thinking, overriding config.toml's name-based derivation.
+      // (Mirrors the macOS window, which starts from an empty set.)
       const caps = Array.isArray(entry.capabilities)
         ? new Set(entry.capabilities.map(String))
-        : new Set(CAPABILITIES);
+        : new Set();
+      // Flags this build does not know about (a newer kimo-cli, a hand-edited
+      // config) are saved back untouched instead of being dropped.
+      card.dataset.originalCaps = JSON.stringify(
+        Array.isArray(entry.capabilities) ? entry.capabilities.map(String) : []
+      );
 
       // Whatever is already configured stays configured: a type this build
       // does not list — a newer kimo-cli, a hand-edited config — is added to
@@ -347,6 +356,9 @@
       apiKeyField.dataset.original = originalKey;
       apiKeyField.value = maskApiKey(originalKey);
       apiKeyField.dataset.masked = apiKeyField.value;
+      // Select the whole mask on focus so typing or pasting replaces it
+      // rather than splicing bullets into the stored key.
+      apiKeyField.addEventListener("focus", () => apiKeyField.select());
       card.querySelector(".p-baseurl").value = entry.base_url || "";
       card.querySelector(".p-model").value = entry.model || "";
       card.querySelector(".p-maxctx").value = entry.max_context_size || "";
@@ -414,15 +426,42 @@
     async function load() {
       try {
         const data = await window.pywebview.api.load_env();
+        // load_env() swallows its own failures and returns {} — a real answer
+        // always carries CONFIG_TOML_DEFAULT_MODEL (possibly empty). Without
+        // this check the form would show an empty provider list and Save would
+        // be enabled over it, wiping the stored providers on the next click.
+        if (!data || typeof data !== "object" || !("CONFIG_TOML_DEFAULT_MODEL" in data)) {
+          throw new Error("the settings could not be read");
+        }
 
+        // LLM_PROVIDERS is a YAML/JSON setting at runtime; this window only
+        // parses JSON. Falling back to legacy keys on a parse or shape error
+        // rendered an empty provider list that Save then wrote back as
+        // LLM_PROVIDERS="", letting the backend prune every [models.*] and
+        // [providers.*] section. Only a genuinely blank value falls back to
+        // the legacy keys; anything else fails loudly and keeps Save disabled.
+        const rawProviders = data.LLM_PROVIDERS || "";
         let entries = [];
-        try {
-          const parsed = JSON.parse(data.LLM_PROVIDERS || "[]");
-          if (Array.isArray(parsed)) {
-            entries = parsed.filter((p) => p && typeof p === "object" && p.name);
+        if (rawProviders.trim() === "") {
+          entries = legacyEntries(data);
+        } else {
+          let parsed;
+          try {
+            parsed = JSON.parse(rawProviders);
+          } catch (e) {
+            throw new Error(
+              "LLM_PROVIDERS is not JSON (a YAML list or hand-edited value); " +
+              "it is left untouched — edit .env by hand or with the macOS Settings window"
+            );
           }
-        } catch (e) { /* fall through to legacy */ }
-        if (!entries.length) entries = legacyEntries(data);
+          if (!Array.isArray(parsed)) {
+            throw new Error("LLM_PROVIDERS is not a list; it is left untouched");
+          }
+          entries = parsed.filter((p) => p && typeof p === "object" && p.name);
+          if (parsed.length > 0 && entries.length === 0) {
+            throw new Error("LLM_PROVIDERS has no usable provider entries; it is left untouched");
+          }
+        }
 
         // The web UI's model selector writes default_model to config.toml
         // without touching .env (injected by load_env as
@@ -462,8 +501,10 @@
         initialPort = $("web_port").value;
         $("session_token").value = data.KIMO_WEB_SESSION_TOKEN || "";
         $("lan_only").checked = (data.KIMO_WEB_LAN_ONLY || "").toLowerCase() === "true";
+        return true;
       } catch (e) {
-        setError("Failed to load settings: " + e);
+        setError("Failed to load settings: " + (e && e.message ? e.message : e));
+        return false;
       }
     }
 
@@ -475,11 +516,21 @@
       let defaultName = "";
       document.querySelectorAll("#providers .provider").forEach((card) => {
         const name = card.querySelector(".p-name").value.trim();
+        const isDefault = card.querySelector(".p-default").checked;
         const apiKeyField = card.querySelector(".p-apikey");
-        const typedKey = apiKeyField.value.trim();
-        const apiKey = typedKey === (apiKeyField.dataset.masked || "")
-          ? (apiKeyField.dataset.original || "")
-          : typedKey;
+        // Compared untrimmed: a stored key ending in whitespace masks to a
+        // value that a trimmed comparison never matches, which used to save the
+        // bullet mask as the real key. A value that still carries the mask
+        // bullets is a partial edit and is rejected rather than persisted.
+        const rawKey = apiKeyField.value;
+        const masked = apiKeyField.dataset.masked || "";
+        if (rawKey !== masked && rawKey.indexOf(MASK_CHAR) !== -1) {
+          throw new Error(
+            `The API key for "${name || "this provider"}" still contains the masked ` +
+            "placeholder. Clear the field to request a new key, or paste the whole key."
+          );
+        }
+        const apiKey = rawKey === masked ? (apiKeyField.dataset.original || "") : rawKey.trim();
         const baseUrl = card.querySelector(".p-baseurl").value.trim();
         const modelId = card.querySelector(".p-model").value.trim();
         // A key is not what makes a provider real — a local endpoint (Ollama,
@@ -487,13 +538,29 @@
         // LLM_PROVIDERS while prune deleted its config.toml sections too. A
         // row with nothing but a name is still skipped: that is the
         // half-filled new row this guard is for. (Mirrors macOS.)
-        if (!name || (!apiKey && !baseUrl && !modelId)) return;
+        if (!name || (!apiKey && !baseUrl && !modelId)) {
+          // Skipping the row that is ticked as default used to fall back to
+          // initialDefault — this very provider's name — so a removed row
+          // stayed the default model (prune kept its toml sections, or
+          // default_model pointed at a nonexistent model and the server would
+          // not start). Refuse the save instead.
+          if (isDefault) {
+            throw new Error(
+              "The provider marked as default is incomplete. Fill in a name plus a " +
+              "key, base URL or model, or tick another provider as default."
+            );
+          }
+          return;
+        }
         if (seen.has(name.toLowerCase())) {
           throw new Error(`Duplicate provider name: "${name}". Names must be unique.`);
         }
         seen.add(name.toLowerCase());
-        let ctx = parseInt(card.querySelector(".p-maxctx").value.trim(), 10);
-        if (!ctx || ctx <= 0) ctx = DEFAULT_MAX_CONTEXT;
+        // Number(), not parseInt(): a number input legitimately accepts "1e6",
+        // which parseInt reads as 1 and saved as max_context_size: 1.
+        const rawCtx = card.querySelector(".p-maxctx").value.trim();
+        let ctx = rawCtx === "" ? DEFAULT_MAX_CONTEXT : Number(rawCtx);
+        if (!Number.isFinite(ctx) || !Number.isInteger(ctx) || ctx <= 0) ctx = DEFAULT_MAX_CONTEXT;
         const entry = {
           name,
           type: card.querySelector(".p-type").value,
@@ -502,10 +569,22 @@
           model: modelId,
           max_context_size: ctx,
         };
-        const caps = Array.from(card.querySelectorAll(".cap:checked")).map((c) => c.value);
-        entry.capabilities = caps;
+        const checked = Array.from(card.querySelectorAll(".cap:checked")).map((c) => c.value);
+        // Keep capability flags this build does not render (a newer kimo-cli)
+        // so an unrelated save does not strip them from LLM_PROVIDERS and
+        // config.toml.
+        let originalCaps = [];
+        try {
+          originalCaps = JSON.parse(card.dataset.originalCaps || "[]");
+        } catch (e) {
+          originalCaps = [];
+        }
+        const unknown = (Array.isArray(originalCaps) ? originalCaps : [])
+          .map(String)
+          .filter((c) => CAPABILITIES.indexOf(c) === -1);
+        entry.capabilities = checked.concat(unknown.filter((c) => checked.indexOf(c) === -1));
         list.push(entry);
-        if (card.querySelector(".p-default").checked) defaultName = name;
+        if (isDefault) defaultName = name;
       });
       return { list, defaultName };
     }
@@ -549,6 +628,10 @@
     }
 
     async function save() {
+      const saveButton = $("save");
+      // A double click would start two overlapping save_env calls (and two
+      // restart prompts); the Python side is not locked across them.
+      if (saveButton.disabled) return;
       setError("");
       let updates;
       try {
@@ -557,23 +640,30 @@
         setError(e.message || String(e));
         return;
       }
-      // Everything else is applied to the running server without restarting
-      // it. The port cannot be: the socket is already bound. Restarting ends
-      // any session that is currently working, so it is offered, never taken.
-      let restart = false;
-      if ((Number(updates.KIMO_WEB_PORT) || 0) !== (Number((initialPort || "").trim()) || 0)) {
-        restart = window.confirm(
-          "Restart the server to use the new port?\n\n" +
-          "Everything else you changed is already in effect. The port (" +
-          (initialPort || "default") + " \u2192 " + updates.KIMO_WEB_PORT +
-          ") only changes when the server restarts, which ends any session " +
-          "that is currently working."
-        );
-      }
+      saveButton.disabled = true;
       try {
+        // Everything else is applied to the running server without restarting
+        // it. The port cannot be: the socket is already bound. Restarting ends
+        // any session that is currently working, so it is offered, never taken.
+        let restart = false;
+        if ((Number(updates.KIMO_WEB_PORT) || 0) !== (Number((initialPort || "").trim()) || 0)) {
+          // window.confirm cannot be relabelled, and the save happens whoever
+          // answers: say so, instead of claiming the changes are already live
+          // (they are written only after this answer).
+          restart = window.confirm(
+            "Save all changes and restart the server to use the new port?\n\n" +
+            "OK saves every change and restarts now; Cancel also saves every " +
+            "change but keeps the current server running, so the port (" +
+            (initialPort || "default") + " \u2192 " + updates.KIMO_WEB_PORT +
+            ") only changes when the server is restarted next. A restart ends " +
+            "any session that is currently working."
+          );
+        }
         await window.pywebview.api.save_env(updates, restart);
       } catch (e) {
         setError("Failed to save: " + e);
+        // The window is still open: allow a retry.
+        saveButton.disabled = false;
       }
     }
 
@@ -609,8 +699,10 @@
     // a click on an empty form writes LLM_PROVIDERS='' over existing settings.
     $("save").disabled = true;
     const boot = async () => {
-      await load();
-      $("save").disabled = false;
+      // Enable Save only when the settings really loaded: an empty or
+      // half-populated form would write LLM_PROVIDERS='' over the stored one.
+      const loaded = await load();
+      $("save").disabled = !loaded;
     };
     if (window.pywebview && window.pywebview.api) boot();
     else window.addEventListener("pywebviewready", boot);

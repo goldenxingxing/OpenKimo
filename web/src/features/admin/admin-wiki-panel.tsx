@@ -64,6 +64,10 @@ import {
 
 type View = "pages" | "health" | "history";
 
+// The server caps `limit` at 20 (Query(le=20)); a larger default is rejected
+// with 422, so searches from this panel always ask for the maximum allowed.
+const SEARCH_LIMIT = 20;
+
 type Draft = {
   mode: "create" | "edit";
   category: string;
@@ -71,6 +75,10 @@ type Draft = {
   title: string;
   tags: string;
   body: string;
+  /** The tags input text the draft started with; used to detect tag edits. */
+  initialTags: string;
+  /** Snapshot of the page the draft was opened from. Null when creating. */
+  baseline: { title: string; tags: string[]; body: string } | null;
   /** Null when creating. */
   expectedRevision: number | null;
 };
@@ -93,19 +101,25 @@ function draftFrom(page: WikiPageDetail): Draft {
     title: page.title,
     tags: page.tags.join(", "),
     body: page.body,
+    initialTags: page.tags.join(", "),
+    baseline: { title: page.title, tags: page.tags, body: page.body },
     expectedRevision: page.revision,
   };
 }
 
-function draftIsDirty(draft: Draft, page: WikiPageDetail | null): boolean {
+// Compared against the snapshot taken when the draft was opened, not against
+// the live `page`: a reload clears `page` while the edit is still unsaved.
+// Tags are diffed as text so a stored tag containing a comma is not split just
+// by opening the editor.
+function draftIsDirty(draft: Draft): boolean {
   if (draft.mode === "create") {
     return Boolean(draft.slug || draft.title || draft.tags || draft.body);
   }
-  if (!page) return false;
+  if (!draft.baseline) return false;
   return (
-    draft.title !== page.title ||
-    draft.body !== page.body ||
-    parseTags(draft.tags).join("\n") !== page.tags.join("\n")
+    draft.title !== draft.baseline.title ||
+    draft.body !== draft.baseline.body ||
+    draft.tags !== draft.initialTags
   );
 }
 
@@ -136,18 +150,40 @@ export function AdminWikiPanel() {
 
   const [lint, setLint] = useState<WikiLintReport | null>(null);
   const [lintLoading, setLintLoading] = useState(false);
+  const [lintError, setLintError] = useState<string | null>(null);
   const [log, setLog] = useState<WikiLogEntry[] | null>(null);
   const [logLoading, setLogLoading] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  // Mirrors of the state read by async callbacks that must not re-create on
+  // every keystroke / tab switch.
+  const viewRef = useRef<View>(view);
+  const queryRef = useRef(query);
+  useEffect(() => {
+    viewRef.current = view;
+    queryRef.current = query;
+  }, [view, query]);
+
+  // Only the latest overview request may fill the list: a manual refresh and
+  // the refresh that follows a save can overlap, and an older response must
+  // not overwrite a newer one or clear its loading/error state.
+  const overviewRequest = useRef(0);
+  const refresh = useCallback(async (): Promise<boolean> => {
+    const request = ++overviewRequest.current;
     setLoading(true);
     setError(null);
     try {
-      setOverview(await getWikiOverview());
+      const loaded = await getWikiOverview();
+      if (request !== overviewRequest.current) return false;
+      setOverview(loaded);
+      return true;
     } catch (err) {
-      setError(message(err, t("errors.loadWiki")));
+      if (request === overviewRequest.current) {
+        setError(message(err, t("errors.loadWiki")));
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (request === overviewRequest.current) setLoading(false);
     }
   }, [t]);
 
@@ -196,61 +232,107 @@ export function AdminWikiPanel() {
   }, [selected, overview, loadPage]);
 
   // Full-text search runs on the server; an empty query shows the whole list.
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setHits(null);
-      setSearching(false);
-      return;
+  // `delayMs` debounces typing; writes and manual refreshes call it at once so
+  // stale hits naming deleted or renamed pages do not stay on screen.
+  const searchRequest = useRef(0);
+  const searchTimer = useRef<number | null>(null);
+  const cancelPendingSearch = useCallback(() => {
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current);
+      searchTimer.current = null;
     }
-    let cancelled = false;
-    setSearching(true);
-    const timer = window.setTimeout(() => {
-      searchWiki(trimmed)
-        .then((result) => {
-          if (!cancelled) setHits(result);
-        })
-        .catch((err) => {
-          if (!cancelled) toast.error(message(err, t("errors.search")));
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [query, t]);
+  }, []);
+  const runSearch = useCallback(
+    (rawQuery: string, delayMs = 0) => {
+      cancelPendingSearch();
+      const trimmed = rawQuery.trim();
+      const request = ++searchRequest.current;
+      if (!trimmed) {
+        setHits(null);
+        setSearching(false);
+        return;
+      }
+      setSearching(true);
+      searchTimer.current = window.setTimeout(() => {
+        searchTimer.current = null;
+        searchWiki(trimmed, SEARCH_LIMIT)
+          .then((result) => {
+            if (request === searchRequest.current) setHits(result);
+          })
+          .catch((err) => {
+            if (request === searchRequest.current) {
+              toast.error(message(err, t("errors.search")));
+            }
+          })
+          .finally(() => {
+            if (request === searchRequest.current) setSearching(false);
+          });
+      }, delayMs);
+    },
+    [t, cancelPendingSearch],
+  );
 
+  useEffect(() => {
+    runSearch(query, 250);
+    return cancelPendingSearch;
+  }, [query, runSearch, cancelPendingSearch]);
+
+  // Responses started before a write or a newer request are dropped, so an
+  // out-of-order answer can never be cached as the current report.
+  const lintRequest = useRef(0);
   const loadLint = useCallback(async () => {
+    const request = ++lintRequest.current;
     setLintLoading(true);
+    setLintError(null);
     try {
-      setLint(await lintWiki());
+      const report = await lintWiki();
+      if (request === lintRequest.current) setLint(report);
     } catch (err) {
-      toast.error(message(err, t("errors.health")));
+      if (request === lintRequest.current) {
+        const text = message(err, t("errors.health"));
+        setLintError(text);
+        toast.error(text);
+      }
     } finally {
-      setLintLoading(false);
+      if (request === lintRequest.current) setLintLoading(false);
     }
   }, [t]);
 
+  const logRequest = useRef(0);
   const loadLog = useCallback(async () => {
+    const request = ++logRequest.current;
     setLogLoading(true);
+    setLogError(null);
     try {
-      setLog(await getWikiLog(200));
+      const entries = await getWikiLog(200);
+      if (request === logRequest.current) setLog(entries);
     } catch (err) {
-      toast.error(message(err, t("errors.history")));
+      if (request === logRequest.current) {
+        const text = message(err, t("errors.history"));
+        setLogError(text);
+        toast.error(text);
+      }
     } finally {
-      setLogLoading(false);
+      if (request === logRequest.current) setLogLoading(false);
     }
   }, [t]);
+
+  // Two independent effects: neither cache's arrival may re-trigger the other
+  // loader. A failed load leaves `lint`/`log` null but records the error, so
+  // the loading label is not automatic retried in a loop.
+  useEffect(() => {
+    if (view === "health" && lint === null && !lintLoading && !lintError) loadLint();
+  }, [view, lint, lintLoading, lintError, loadLint]);
 
   useEffect(() => {
-    if (view === "health" && lint === null) loadLint();
-    if (view === "history" && log === null) loadLog();
-  }, [view, lint, log, loadLint, loadLog]);
+    if (view === "history" && log === null && !logLoading && !logError) loadLog();
+  }, [view, log, logLoading, logError, loadLog]);
 
-  const dirty = draft !== null && draftIsDirty(draft, page);
+  const dirty = draft !== null && draftIsDirty(draft);
+
+  // Bumped by every user navigation so a save that finishes later does not
+  // yank the selection back to the page it wrote.
+  const navigation = useRef(0);
 
   const open = useCallback(
     (path: string) => {
@@ -258,6 +340,7 @@ export function AdminWikiPanel() {
         toast.warning(t("errors.finishEditFirst"));
         return;
       }
+      navigation.current++;
       setDraft(null);
       setView("pages");
       setSelected(path);
@@ -270,6 +353,7 @@ export function AdminWikiPanel() {
       toast.warning(t("errors.finishEditFirst"));
       return;
     }
+    navigation.current++;
     setView("pages");
     setSelected(null);
     setDraft({
@@ -279,16 +363,31 @@ export function AdminWikiPanel() {
       title: "",
       tags: "",
       body: "",
+      initialTags: "",
+      baseline: null,
       expectedRevision: null,
     });
   }, [category, dirty, t]);
 
+  // History, health and search results describe the Wiki as it was: drop them
+  // and reload whichever is on screen. A stale in-flight request is
+  // invalidated too, so its answer cannot refill the cache after the write.
   const afterWrite = useCallback(() => {
-    // History and health describe the Wiki as it was; drop them so they reload.
+    lintRequest.current++;
+    logRequest.current++;
     setLog(null);
     setLint(null);
+    // The invalidated requests will not reset their own loading flag.
+    setLintLoading(false);
+    setLogLoading(false);
+    setLogError(null);
+    setLintError(null);
+    setHits(null);
+    runSearch(queryRef.current);
+    if (viewRef.current === "health") loadLint();
+    if (viewRef.current === "history") loadLog();
     return refresh();
-  }, [refresh]);
+  }, [refresh, runSearch, loadLint, loadLog]);
 
   const handleSave = useCallback(async () => {
     if (!draft) return;
@@ -299,19 +398,33 @@ export function AdminWikiPanel() {
       return;
     }
     const path = `${draft.category}/${slug}.md`;
+    // Untouched tags are sent back exactly as stored: re-parsing the input
+    // would split a legal tag such as "a,b" into two tags.
+    const tags =
+      draft.mode === "edit" && draft.tags === draft.initialTags
+        ? (draft.baseline?.tags ?? [])
+        : parseTags(draft.tags);
     setSaving(true);
+    const navigationAtSave = navigation.current;
     try {
       await saveWikiPage(path, {
         title: draft.title.trim(),
-        tags: parseTags(draft.tags),
+        tags,
         body: draft.body.endsWith("\n") ? draft.body : `${draft.body}\n`,
         expected_revision: draft.expectedRevision,
       });
       toast.success(draft.mode === "create" ? t("toasts.created") : t("toasts.saved"));
       setDraft(null);
-      // Refreshing the list reloads the open page; a new one is opened here.
-      await afterWrite();
+      const refreshed = await afterWrite();
+      // A page or draft opened while the refresh was in flight wins over the
+      // page that was just saved.
+      if (navigation.current !== navigationAtSave) return;
       setSelected(path);
+      // In edit mode `selected` already equals `path`, and a failed overview
+      // refresh leaves both `overview` and `selected` unchanged — reload the
+      // page explicitly so the detail view cannot keep the pre-save body and
+      // revision (a later edit would send the old expectedRevision, 409).
+      if (selected === path && !refreshed) await loadPage(path);
     } catch (err) {
       if (err instanceof WikiApiError && err.status === 409) {
         toast.error(
@@ -326,7 +439,7 @@ export function AdminWikiPanel() {
     } finally {
       setSaving(false);
     }
-  }, [draft, page, selected, afterWrite, t]);
+  }, [draft, page, selected, afterWrite, loadPage, t]);
 
   const handleDelete = useCallback(async () => {
     if (!page || page.path !== selected) return;
@@ -347,6 +460,13 @@ export function AdminWikiPanel() {
       setDeleting(false);
     }
   }, [page, selected, afterWrite, t]);
+
+  // A manual refresh invalidates the active search the same way a write does.
+  const refreshList = useCallback(() => {
+    setHits(null);
+    runSearch(queryRef.current);
+    refresh();
+  }, [refresh, runSearch]);
 
   const pages = useMemo(() => {
     const all = overview?.pages ?? [];
@@ -400,7 +520,7 @@ export function AdminWikiPanel() {
             )}
           </div>
           <div className="flex shrink-0 gap-2">
-            <Button size="sm" variant="outline" onClick={refresh} disabled={loading} className="gap-2">
+            <Button size="sm" variant="outline" onClick={refreshList} disabled={loading} className="gap-2">
               <RefreshCw className={loading ? "size-4 animate-spin" : "size-4"} />
               {t("header.refresh")}
             </Button>
@@ -486,6 +606,8 @@ export function AdminWikiPanel() {
                       </button>
                     ))
                   )
+                ) : query.trim() !== "" ? (
+                  <p className="px-2 py-4 text-sm text-muted-foreground">{t("list.searching")}</p>
                 ) : pages.length === 0 ? (
                   <p className="px-2 py-4 text-sm text-muted-foreground">
                     {overview.pages.length === 0
@@ -581,7 +703,14 @@ export function AdminWikiPanel() {
                           return {
                             ...current,
                             title,
-                            slug: followsTitle ? suggestSlug(title) : current.slug,
+                            // An emptied title empties the suggested name too,
+                            // instead of leaving "untitled" to mark a blank
+                            // create draft as dirty.
+                            slug: followsTitle
+                              ? title.trim()
+                                ? suggestSlug(title)
+                                : ""
+                              : current.slug,
                           };
                         });
                       }}
@@ -705,7 +834,11 @@ export function AdminWikiPanel() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => setDraft(draftFrom(page))}
+                        onClick={() => {
+                          navigation.current++;
+                          setDraft(draftFrom(page));
+                        }}
+                        disabled={saving}
                         className="gap-2"
                       >
                         <Pencil className="size-4" />
@@ -715,6 +848,7 @@ export function AdminWikiPanel() {
                         size="sm"
                         variant="outline"
                         onClick={() => setConfirmDelete(true)}
+                        disabled={saving}
                         className="gap-2 text-destructive hover:text-destructive"
                       >
                         <Trash2 className="size-4" />
@@ -795,16 +929,23 @@ export function AdminWikiPanel() {
           </CardHeader>
           <CardContent>
             {lint === null ? (
-              <p className="text-sm text-muted-foreground">{t("health.checking")}</p>
+              lintError ? (
+                <p className="text-sm text-destructive">{lintError}</p>
+              ) : (
+                <p className="text-sm text-muted-foreground">{t("health.checking")}</p>
+              )
             ) : lint.issues.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {t("health.noIssues", { count: lint.scanned_pages })}
               </p>
             ) : (
               <ul className="flex flex-col divide-y">
-                {lint.issues.map((issue) => (
+                {lint.issues.map((issue, index) => (
                   <li
-                    key={`${issue.code}:${issue.path}:${issue.detail}`}
+                    // `code:path:detail` is not unique (two sources in the same
+                    // workspace produce the same detail), so the position
+                    // disambiguates the key.
+                    key={`${index}:${issue.code}:${issue.path}:${issue.detail}`}
                     className="flex flex-wrap items-center gap-2 py-2 text-sm"
                   >
                     <Badge variant={issue.code === "malformed_page" ? "destructive" : "outline"}>
@@ -844,7 +985,11 @@ export function AdminWikiPanel() {
           </CardHeader>
           <CardContent>
             {log === null ? (
-              <p className="text-sm text-muted-foreground">{t("history.loading")}</p>
+              logError ? (
+                <p className="text-sm text-destructive">{logError}</p>
+              ) : (
+                <p className="text-sm text-muted-foreground">{t("history.loading")}</p>
+              )
             ) : log.length === 0 ? (
               <p className="text-sm text-muted-foreground">{t("history.empty")}</p>
             ) : (
