@@ -73,6 +73,7 @@ interface SessionCardProps {
 export function SessionCard({ session, onSelect, compact, searchQuery, onDeleted }: SessionCardProps) {
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const displayTitle =
     session.metadata?.title && session.metadata.title !== "Untitled Session"
@@ -89,22 +90,37 @@ export function SessionCard({ session, onSelect, compact, searchQuery, onDeleted
 
   const handleDeleteClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (deleting) return;
+    setDeleteError(null);
     setDeleteDialogOpen(true);
   };
 
-  const handleDeleteConfirm = () => {
+  const handleDeleteConfirm = (e?: React.MouseEvent) => {
+    // AlertDialogAction closes on click unless the event is prevented; keep the
+    // dialog open so the Deleting... state and any error stay visible.
+    e?.preventDefault();
+    if (deleting) return;
     setDeleting(true);
+    setDeleteError(null);
     deleteSession(sessionPath)
       .then(() => {
         setDeleteDialogOpen(false);
         onDeleted?.(session.session_id);
       })
-      .catch((err) => alert(err instanceof Error ? err.message : "Delete failed"))
+      .catch((err) =>
+        setDeleteError(err instanceof Error ? err.message : "Delete failed"),
+      )
       .finally(() => setDeleting(false));
   };
 
+  const handleDeleteOpenChange = (open: boolean) => {
+    if (deleting && !open) return;
+    if (!deleting) setDeleteError(null);
+    setDeleteDialogOpen(open);
+  };
+
   const deleteDialog = session.imported ? (
-    <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+    <AlertDialog open={deleteDialogOpen} onOpenChange={handleDeleteOpenChange}>
       <AlertDialogContent onClick={(e) => e.stopPropagation()}>
         <AlertDialogHeader>
           <AlertDialogTitle>Delete imported session?</AlertDialogTitle>
@@ -113,6 +129,11 @@ export function SessionCard({ session, onSelect, compact, searchQuery, onDeleted
             &quot;{displayTitle}&quot;. This action cannot be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {deleteError && (
+          <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+            {deleteError}
+          </p>
+        )}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
           <AlertDialogAction onClick={handleDeleteConfirm} disabled={deleting}>
@@ -273,6 +294,8 @@ function LazyStats({
 }) {
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -284,9 +307,14 @@ function LazyStats({
       ([entry]) => {
         if (entry.isIntersecting) {
           setLoading(true);
+          setError(null);
           getSessionSummary(sessionId)
             .then((res) => { if (!cancelled) setSummary(res); })
-            .catch((err) => { console.warn(`Failed to load summary for ${sessionId}:`, err); })
+            .catch((err) => {
+              if (!cancelled) {
+                setError(err instanceof Error ? err.message : String(err));
+              }
+            })
             .finally(() => { if (!cancelled) setLoading(false); });
           observer.disconnect();
         }
@@ -296,7 +324,7 @@ function LazyStats({
 
     observer.observe(el);
     return () => { cancelled = true; observer.disconnect(); };
-  }, [sessionId, hasWire]);
+  }, [sessionId, hasWire, retryCount]);
 
   if (!hasWire) {
     return (
@@ -320,6 +348,21 @@ function LazyStats({
               <div className="h-3 w-2/3 rounded bg-muted animate-pulse" />
             </div>
           )
+        ) : error ? (
+          <div className="flex items-center gap-1.5 text-[10px] text-red-600 dark:text-red-400">
+            <span>Failed to load stats</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setError(null);
+                setRetryCount((n) => n + 1);
+              }}
+              className="underline hover:text-foreground"
+            >
+              Retry
+            </button>
+          </div>
         ) : (
           <div className="h-4" />
         )}

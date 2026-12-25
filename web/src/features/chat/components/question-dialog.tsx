@@ -9,6 +9,12 @@ import { MessageResponse } from "@/components/ai-elements/message";
 import type { LiveMessage } from "@/hooks/types";
 import type { QuestionItem } from "@/hooks/wireTypes";
 
+/** Own-property check: question text like "constructor" or "__proto__" must
+ * not read as an already-answered question. */
+function hasOwnAnswer(answers: Record<string, string>, key: string): boolean {
+  return Object.hasOwn(answers, key);
+}
+
 type QuestionDialogProps = {
   messages: LiveMessage[];
   onQuestionResponse?: (
@@ -72,6 +78,7 @@ export function QuestionDialog({
   const dismissTimerRef = useRef<number | null>(null);
   const submittingRef = useRef(false);
   const otherInputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const savedSelectionsRef = useRef<
     Map<number, { selectedIndex: number; multiSelected: Set<number>; otherText: string }>
   >(new Map());
@@ -161,7 +168,9 @@ export function QuestionDialog({
       // Fall back to answers dict — find which option was submitted
       const targetQuestion = questions[index];
       if (targetQuestion) {
-        const prevAnswer = answers[targetQuestion.question];
+        const prevAnswer = hasOwnAnswer(answers, targetQuestion.question)
+          ? answers[targetQuestion.question]
+          : undefined;
         if (prevAnswer) {
           if (targetQuestion.multi_select) {
             const answerLabels = prevAnswer.split(", ").map((s) => s.trim());
@@ -235,7 +244,7 @@ export function QuestionDialog({
       // Keep local state in sync immediately, even if the final async submit fails.
       setAnswers(newAnswers);
 
-      const allAnswered = questions.every((q) => q.question in newAnswers);
+      const allAnswered = questions.every((q) => hasOwnAnswer(newAnswers, q.question));
       if (allAnswered) {
         if (submittingRef.current) return;
         submittingRef.current = true;
@@ -249,7 +258,7 @@ export function QuestionDialog({
       } else {
         for (let offset = 1; offset <= totalQuestions; offset++) {
           const idx = (currentQuestionIndex + offset) % totalQuestions;
-          if (!(questions[idx].question in newAnswers)) {
+          if (!hasOwnAnswer(newAnswers, questions[idx].question)) {
             setCurrentQuestionIndex(idx);
             restoreForQuestion(idx);
             break;
@@ -317,6 +326,11 @@ export function QuestionDialog({
   const handleTabClick = useCallback(
     (index: number) => {
       if (disableActions || index === currentQuestionIndex) return;
+      // Mouse clicks leave focus on the clicked button, which would make the
+      // window shortcuts stand down (buttons own Enter/Space and digits).
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
       // Save current cursor state
       savedSelectionsRef.current.set(currentQuestionIndex, {
         selectedIndex,
@@ -332,6 +346,9 @@ export function QuestionDialog({
   const handleOptionClick = useCallback(
     (idx: number) => {
       if (disableActions) return;
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
 
       if (isMultiSelect) {
         const wasSelectedBeforeToggle = multiSelected.has(idx);
@@ -372,14 +389,22 @@ export function QuestionDialog({
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-      const el = document.activeElement;
-      if (el) {
+      const el = document.activeElement as HTMLElement | null;
+      if (el && el !== document.body) {
+        // Only drive this dialog's shortcuts while focus is inside it: other
+        // overlays (menus, search, tooltips) keep their own keyboard handling.
+        if (!rootRef.current?.contains(el)) return;
         const tag = el.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-        if ((el as HTMLElement).isContentEditable) return;
-        // Let a focused button (e.g. Dismiss / Submit) keep its native
-        // Enter/Space activation instead of the window handler eating it.
-        if (tag === "BUTTON" && (event.key === "Enter" || event.key === " ")) return;
+        if (el.isContentEditable) return;
+        // A focused control keeps its native Enter/Space activation and typed
+        // digits; Escape still steps through the dismiss confirmation below.
+        if (
+          (tag === "BUTTON" || tag === "A" || el.getAttribute("role") === "button") &&
+          event.key !== "Escape"
+        ) {
+          return;
+        }
       }
 
       const totalOptions = options.length + 1;
@@ -428,14 +453,15 @@ export function QuestionDialog({
         event.preventDefault();
         handleSubmitCurrent();
       } else if (event.key === "Escape") {
-        event.preventDefault();
         // Twice, deliberately. Closing stops the whole turn — a destructive
         // action — and this listener is on the window for as long as a
         // question is pending. Radix closes its own overlays on Escape without
         // preventing default, so one press meant for a search dialog, a menu
         // or a tooltip used to kill the agent's run on its way past. The
         // Dismiss button next to this hint is still one click.
+        // Only claim the key when this dialog can actually react to it.
         if (!canDismiss) return;
+        event.preventDefault();
         if (dismissArmed) {
           handleDismiss();
         } else {
@@ -455,11 +481,13 @@ export function QuestionDialog({
   const allQuestionsAnswered =
     hasAnswer &&
     questions.every(
-      (q) => q.question in answers || q.question === currentQuestion.question,
+      (q) =>
+        hasOwnAnswer(answers, q.question) ||
+        q.question === currentQuestion.question,
     );
 
   return (
-    <div className="w-full px-0 pb-0 pt-0 sm:px-3 sm:pb-3">
+    <div ref={rootRef} className="w-full px-0 pb-0 pt-0 sm:px-3 sm:pb-3">
       <div
         className={cn(
           "relative w-full",
@@ -474,7 +502,7 @@ export function QuestionDialog({
           <div className="flex items-center gap-1.5 px-4 pt-3 pb-1">
             {questions.map((q, i) => {
               const label = q.header || `Q${i + 1}`;
-              const isAnswered = q.question in answers;
+              const isAnswered = hasOwnAnswer(answers, q.question);
               const isActive = i === currentQuestionIndex;
               return (
                 <button

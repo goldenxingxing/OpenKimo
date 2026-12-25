@@ -66,9 +66,11 @@ def emit_results(report: list[dict], *, use_color: bool) -> tuple[int, int]:
         test_file = Path(str(test.get("file", "")))
         display_file = test_file.name or str(test_file)
 
-        cases = test.get("cases", [])
+        cases = test.get("cases")
         if not isinstance(cases, list):
             raise SystemExit(f"ERROR: 'cases' must be a list in {display_file}.")
+        if not cases:
+            raise SystemExit(f"ERROR: 'cases' must not be empty in {display_file}.")
 
         for case in cases:
             if not isinstance(case, dict):
@@ -136,11 +138,16 @@ def main(argv: list[str] | None = None) -> int:
     if not tests_dir.is_dir():
         raise SystemExit(f"ERROR: tests directory '{tests_dir}' does not exist.")
 
+    report_path = tests_dir / "report.json"
+    # A report left over from an earlier run would silently turn a missing
+    # fresh report into stale passes, so remove it before invoking the agent.
+    report_path.unlink(missing_ok=True)
+
     start = time.perf_counter()
     run_agent(script_dir, tests_dir)
     duration = time.perf_counter() - start
 
-    report = load_report(tests_dir / "report.json")
+    report = load_report(report_path)
     use_color = sys.stdout.isatty()
     passed, failed = emit_results(report, use_color=use_color)
 

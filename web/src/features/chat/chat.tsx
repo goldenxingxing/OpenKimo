@@ -207,8 +207,13 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
     return newStatus;
   }, [status, isAwaitingFirstResponse, isReplayingHistory, isUploadingFiles, waitingOnBackground, messages, errorMessage, t]);
 
-  const maxTokens = maxContextSize ?? 1000000;
-  const usedTokens = Math.round(contextUsage * maxTokens);
+  // Only derive token totals from a known context limit; a hardcoded fallback
+  // would present fabricated used/total numbers in the context hovercard.
+  const maxTokens = maxContextSize;
+  const usedTokens =
+    maxContextSize === undefined
+      ? undefined
+      : Math.round(contextUsage * maxContextSize);
   const usagePercent = Math.round(contextUsage * 1000) / 10;
 
   const canSendMessage = true;
@@ -237,9 +242,13 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
   }, []);
 
   const handleApprovalAction = useCallback(
-    async (approval: ToolApproval, decision: ApprovalResponseDecision, reason?: string) => {
+    async (
+      approval: ToolApproval,
+      decision: ApprovalResponseDecision,
+      reason?: string,
+    ): Promise<boolean> => {
       if (!(approval?.id && onApprovalResponse)) {
-        return;
+        return false;
       }
 
       setPendingApprovalMap((prev) => ({
@@ -249,11 +258,15 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
 
       try {
         await onApprovalResponse(approval.id, decision, reason);
+        return true;
       } catch (error) {
         console.error("[ChatWorkspace] Failed to respond to approval", error);
         toast.error(t("approval.actionFailed"), {
           description: error instanceof Error ? error.message : String(error),
         });
+        // Report failure to callers such as ApprovalDialog, which must keep
+        // the approval answerable instead of latching its buttons shut.
+        return false;
       } finally {
         setPendingApprovalMap((prev) => {
           const next = { ...prev };
@@ -274,10 +287,10 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
           message.variant === "tool" &&
           message.toolCall?.approval?.id === requestId
         ) {
-          await handleApprovalAction(message.toolCall.approval, decision, reason);
-          return;
+          return await handleApprovalAction(message.toolCall.approval, decision, reason);
         }
       }
+      return false;
     },
     [messages, handleApprovalAction],
   );
@@ -341,7 +354,11 @@ export const ChatWorkspace = memo(function ChatWorkspaceComponent({
                 isHistoryLoaded={isHistoryLoaded}
                 pendingApprovalMap={pendingApprovalMap}
                 onApprovalAction={
-                  onApprovalResponse ? handleApprovalAction : undefined
+                  onApprovalResponse
+                    ? async (approval, decision) => {
+                        await handleApprovalAction(approval, decision);
+                      }
+                    : undefined
                 }
                 canRespondToApproval={Boolean(onApprovalResponse)}
                 blocksExpanded={blocksExpanded}

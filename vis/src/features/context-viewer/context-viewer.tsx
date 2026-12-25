@@ -220,13 +220,28 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
     return matches;
   }, [visibleMessages, searchQuery]);
 
-  // Reset nav index when search changes
+  const searchMatchIndicesRef = useRef(searchMatchIndices);
+  searchMatchIndicesRef.current = searchMatchIndices;
+
+  // Reset nav index only when the query itself changes: refreshing data or
+  // toggling internal messages rebuilds searchMatchIndices without moving the
+  // user's current match position.
   useEffect(() => {
     setSearchNavIndex(0);
-    if (searchMatchIndices.length > 0 && virtuosoRef.current) {
-      virtuosoRef.current.scrollToIndex({ index: searchMatchIndices[0], align: "center", behavior: "smooth" });
+    const matchesRef = searchMatchIndicesRef.current;
+    if (matchesRef.length > 0 && virtuosoRef.current) {
+      virtuosoRef.current.scrollToIndex({ index: matchesRef[0], align: "center", behavior: "smooth" });
     }
-  }, [searchQuery, searchMatchIndices]);
+  }, [searchQuery]);
+
+  // Clamp the current match index when refreshed data shrinks the match list.
+  useEffect(() => {
+    setSearchNavIndex((prev) =>
+      prev > 0 && prev >= searchMatchIndices.length
+        ? Math.max(0, searchMatchIndices.length - 1)
+        : prev,
+    );
+  }, [searchMatchIndices]);
 
   const searchMatchSet = useMemo(() => new Set(searchMatchIndices), [searchMatchIndices]);
 
@@ -462,7 +477,12 @@ export function ContextViewer({ sessionId, refreshKey = 0, onNavigateToWire, scr
 function SystemMessage({ message }: { message: ContextMessage }) {
   const [expanded, setExpanded] = useState(false);
   const rawMode = useRawMode();
-  const text = normalizeContent(message.content)[0]?.text ?? "";
+  // Join every part that carries text; reading only the first part dropped the
+  // rest of multi-part content while search still matched all of them.
+  const text = normalizeContent(message.content)
+    .map((part) => part.text ?? part.think ?? part.thinking ?? "")
+    .filter((value) => value.length > 0)
+    .join("\n\n");
   const preview = text.slice(0, 150);
 
   return (

@@ -36,7 +36,7 @@ function QueueItemRow({ item, isFirst, onEdit }: { item: QueuedItem; isFirst: bo
       <p className="min-w-0 text-xs text-foreground truncate leading-relaxed">
         {item.text}
       </p>
-      <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon-sm" className="size-5" aria-label={t("chat:queue.edit")} onClick={() => onEdit(item.id)}>
@@ -68,38 +68,39 @@ function QueueItemRow({ item, isFirst, onEdit }: { item: QueuedItem; isFirst: bo
   );
 }
 
-function EditingItemRow({ item, onDone }: { item: QueuedItem; onDone: () => void }): ReactElement {
+function EditingItemRow({
+  draft,
+  onDraftChange,
+  onSave,
+  onCancel,
+}: {
+  draft: string;
+  onDraftChange: (draft: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}): ReactElement {
   const { t } = useTranslation("chat");
-  const [text, setText] = useState(item.text);
-  const editQueueItem = useQueueStore((s) => s.editQueueItem);
-
-  const handleSave = useCallback(() => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    editQueueItem(item.id, trimmed);
-    onDone();
-  }, [text, item.id, editQueueItem, onDone]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing) return;
-    if (e.key === "Enter") { e.preventDefault(); handleSave(); }
-    if (e.key === "Escape") { e.preventDefault(); onDone(); }
-  }, [handleSave, onDone]);
+    if (e.key === "Enter") { e.preventDefault(); onSave(); }
+    if (e.key === "Escape") { e.preventDefault(); onCancel(); }
+  }, [onSave, onCancel]);
 
   return (
     <div className="flex items-center gap-1.5 px-3 py-1.5 bg-muted/30">
       <input
         autoFocus
         aria-label={t("queue.editMessage")}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
+        value={draft}
+        onChange={(e) => onDraftChange(e.target.value)}
         onKeyDown={handleKeyDown}
         className="flex-1 min-w-0 text-xs bg-transparent border-b border-border outline-none py-0.5"
       />
-      <Button variant="ghost" size="icon-sm" className="size-5" aria-label={t("common:actions.save")} onClick={handleSave}>
+      <Button variant="ghost" size="icon-sm" className="size-5" aria-label={t("common:actions.save")} onClick={onSave}>
         <CheckIcon className="size-3" />
       </Button>
-      <Button variant="ghost" size="icon-sm" className="size-5" aria-label={t("common:actions.cancel")} onClick={onDone}>
+      <Button variant="ghost" size="icon-sm" className="size-5" aria-label={t("common:actions.cancel")} onClick={onCancel}>
         <XIcon className="size-3" />
       </Button>
     </div>
@@ -115,17 +116,60 @@ type ToolbarQueuePanelProps = {
 export const ToolbarQueuePanel = memo(function ToolbarQueuePanelComponent({
   queue,
 }: ToolbarQueuePanelProps): ReactElement {
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const handleEditDone = useCallback(() => setEditingId(null), []);
+  // The draft lives here rather than in the row: rows unmount whenever the
+  // queue changes (e.g. the head item is auto-dequeued), which must not throw
+  // away what the user is typing.
+  const [editing, setEditing] = useState<{ id: string; draft: string } | null>(null);
+  const editQueueItem = useQueueStore((s) => s.editQueueItem);
+
+  const handleEditStart = useCallback(
+    (id: string) => {
+      const target = queue.find((item) => item.id === id);
+      if (target) setEditing({ id, draft: target.text });
+    },
+    [queue],
+  );
+
+  const handleDraftChange = useCallback((draft: string) => {
+    setEditing((prev) => (prev ? { ...prev, draft } : prev));
+  }, []);
+
+  const handleCancel = useCallback(() => setEditing(null), []);
+
+  const handleSave = useCallback(() => {
+    if (!editing) return;
+    const trimmed = editing.draft.trim();
+    if (!trimmed) return;
+    editQueueItem(editing.id, trimmed);
+    setEditing(null);
+  }, [editing, editQueueItem]);
+
+  const editingInQueue =
+    editing !== null && queue.some((item) => item.id === editing.id);
 
   return (
     <>
       {queue.map((item, idx) =>
-        editingId === item.id ? (
-          <EditingItemRow key={item.id} item={item} onDone={handleEditDone} />
+        editing?.id === item.id ? (
+          <EditingItemRow
+            key={item.id}
+            draft={editing.draft}
+            onDraftChange={handleDraftChange}
+            onSave={handleSave}
+            onCancel={handleCancel}
+          />
         ) : (
-          <QueueItemRow key={item.id} item={item} isFirst={idx === 0} onEdit={setEditingId} />
+          <QueueItemRow key={item.id} item={item} isFirst={idx === 0} onEdit={handleEditStart} />
         ),
+      )}
+      {editing && !editingInQueue && (
+        <EditingItemRow
+          key={`detached-${editing.id}`}
+          draft={editing.draft}
+          onDraftChange={handleDraftChange}
+          onSave={handleSave}
+          onCancel={handleCancel}
+        />
       )}
     </>
   );

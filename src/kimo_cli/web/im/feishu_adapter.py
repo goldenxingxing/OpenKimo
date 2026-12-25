@@ -15,6 +15,7 @@ production-tested). Threading model kept:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import time
 from pathlib import Path
 
@@ -38,6 +39,9 @@ class FeishuAdapter:
         self._seen: dict[str, float] = {}
         self._busy: set[str] = set()
         self._stop = asyncio.Event()
+        self._stopped = asyncio.Event()
+        self._stopped.set()
+        self._pending: set[concurrent.futures.Future[None]] = set()
         self._client = None
 
     # ------------------------------------------------------------------ #
@@ -67,16 +71,35 @@ class FeishuAdapter:
 
             coro = self._handle(ctx, open_id, message_id, message)
             future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            # Track in-flight handlers so teardown can cancel them; otherwise a
+            # running turn would keep replying after the channel was disabled.
+            self._pending.add(future)
             future.add_done_callback(self._on_handle_done)
         except Exception:
             logger.exception("feishu-bridge on_message error")
 
-    @staticmethod
-    def _on_handle_done(future) -> None:
+    def _on_handle_done(self, future) -> None:
+        self._pending.discard(future)
         try:
             future.result()
         except Exception:
             logger.exception("feishu-bridge message handler crashed")
+
+    def _cancel_pending(self) -> None:
+        for future in list(self._pending):
+            future.cancel()
+
+    def _is_active(self, ctx: AdapterContext) -> bool:
+        return self._ctx is ctx and not self._stop.is_set()
+
+    @staticmethod
+    def _session_key(open_id: str, message) -> str:
+        """Key sessions by chat: group chats must not share a DM session."""
+        chat_type = getattr(message, "chat_type", None) or "p2p"
+        if chat_type == "p2p":
+            return open_id
+        chat_id = getattr(message, "chat_id", None) or ""
+        return f"chat:{chat_id}" if chat_id else open_id
 
     def _is_duplicate(self, message_id: str) -> bool:
         now = time.time()
@@ -92,22 +115,25 @@ class FeishuAdapter:
     # message handling coroutines (main loop)
     # ------------------------------------------------------------------ #
     async def _handle(self, ctx: AdapterContext, open_id: str, message_id: str, message) -> None:
-        if open_id in self._busy:
+        session_key = self._session_key(open_id, message)
+        if session_key in self._busy:
             try:
                 await self._api.reply_text(message_id, "上一条消息还在处理中，请稍候～")
             except Exception:
                 logger.exception("feishu-bridge busy reply failed")
             return
-        self._busy.add(open_id)
+        self._busy.add(session_key)
         try:
-            await self._handle_inner(ctx, open_id, message_id, message)
+            await self._handle_inner(ctx, open_id, session_key, message_id, message)
         finally:
-            self._busy.discard(open_id)
+            self._busy.discard(session_key)
 
     async def _handle_inner(
-        self, ctx: AdapterContext, open_id: str, message_id: str, message
+        self, ctx: AdapterContext, open_id: str, session_key: str, message_id: str, message
     ) -> None:
         api = self._api
+        if not self._is_active(ctx):
+            return
         # Whitelist is the trust boundary (user ruling): outsiders get a
         # refusal, and are recorded so the web UI can authorize them with one
         # click instead of hunting for their open_id.
@@ -130,7 +156,7 @@ class FeishuAdapter:
 
         plain = self._plain_text(user_input)
         if plain in RESET_CMDS:
-            await ctx.drop_session(open_id)
+            await ctx.drop_session(session_key)
             await api.reply_text(message_id, "已重置本会话对应的 OpenKimo 上下文。")
             return
 
@@ -140,13 +166,18 @@ class FeishuAdapter:
             except Exception:
                 logger.exception("feishu-bridge thinking hint failed")
 
+        if not self._is_active(ctx):
+            return
         try:
-            reply = await ctx.run_turn(open_id, open_id, user_input)
+            reply = await ctx.run_turn(session_key, session_key, user_input)
         except Exception as e:
             logger.exception("feishu-bridge turn failed")
-            await api.reply_text(message_id, f"❌ 处理失败: {e}")
+            if self._is_active(ctx):
+                await api.reply_text(message_id, f"❌ 处理失败: {e}")
             return
 
+        if not self._is_active(ctx):
+            return
         if not reply:
             reply = "（OpenKimo 未返回文本内容）"
         await api.reply_text(message_id, reply)
@@ -196,6 +227,7 @@ class FeishuAdapter:
         # Private SDK API, pinned by ``lark-oapi>=1.4.0,<2`` (same as the
         # standalone bridge; start() has known loop-affinity issues).
         self._client = client
+        self._stopped = asyncio.Event()
         try:
             await client._connect()
             ctx.on_status(None)
@@ -210,11 +242,16 @@ class FeishuAdapter:
             # first — _disconnect() makes the receive loop raise, and without
             # the flag it would immediately reconnect — then close the socket.
             self._ctx = None
+            self._cancel_pending()
             try:
                 client._auto_reconnect = False
                 await client._disconnect()
             except Exception:
                 logger.exception("feishu-bridge disconnect failed: channel={id}", id=ctx.channel_id)
+            finally:
+                self._stopped.set()
 
     async def stop(self) -> None:
         self._stop.set()
+        self._cancel_pending()
+        await self._stopped.wait()

@@ -22,6 +22,17 @@ _EDITOR_CANDIDATES = [
 ]
 
 
+def _split_command(value: str) -> list[str]:
+    """Split an editor command string, preserving Windows path backslashes."""
+    if os.name == "nt":
+        parts = shlex.split(value, posix=False)
+        return [
+            part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'" else part
+            for part in parts
+        ]
+    return shlex.split(value)
+
+
 def get_editor_command(configured: str = "") -> list[str] | None:
     """Determine the editor command to use.
 
@@ -30,7 +41,7 @@ def get_editor_command(configured: str = "") -> list[str] | None:
     """
     if configured:
         try:
-            if cmd := shlex.split(configured):
+            if cmd := _split_command(configured):
                 return cmd
         except ValueError:
             logger.warning("Invalid configured editor value: {}", configured)
@@ -39,7 +50,7 @@ def get_editor_command(configured: str = "") -> list[str] | None:
         value = os.environ.get(var)
         if value:
             try:
-                if cmd := shlex.split(value):
+                if cmd := _split_command(value):
                     return cmd
             except ValueError:
                 logger.warning("Invalid {} value: {}", var, value)
@@ -78,11 +89,15 @@ def edit_text_in_editor(text: str, configured: str = "") -> str | None:
             logger.warning("Editor exited with non-zero return code: {}", returncode)
             return None
 
-        mtime_after = os.stat(tmpfile).st_mtime_ns
-        if mtime_after == mtime_before:
-            return None
+        try:
+            mtime_after = os.stat(tmpfile).st_mtime_ns
+            if mtime_after == mtime_before:
+                return None
 
-        edited = Path(tmpfile).read_text(encoding="utf-8")
+            edited = Path(tmpfile).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            logger.warning("Failed to read back edited file {}: {}", tmpfile, exc)
+            return None
         if edited.endswith("\n"):
             edited = edited[:-1]
 

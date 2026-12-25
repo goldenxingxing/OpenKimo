@@ -35,37 +35,103 @@ function useDiffContext() {
 /*                                — Helpers —                                 */
 /* -------------------------------------------------------------------------- */
 
-function hastToReact(
-  node: ReturnType<typeof refractor.highlight>["children"][number],
-  key: string,
-): React.ReactNode {
-  if (node.type === "text") return node.value;
-  if (node.type === "element") {
-    const { tagName, properties, children } = node;
-    return React.createElement(
-      tagName,
-      {
-        key,
-        className: (properties.className as string[] | undefined)?.join(" "),
-      },
-      children.map((c, i) => hastToReact(c, `${key}-${i}`)),
-    );
-  }
-  return null;
+type HastNode = ReturnType<typeof refractor.highlight>["children"][number];
+
+interface HighlightToken {
+  text: string;
+  className: string;
 }
 
-function highlight(code: string, lang: string): React.ReactNode[] {
-  const id = `${lang}:${code}`;
+function collectTokens(
+  node: HastNode,
+  inherited: string[],
+  out: HighlightToken[],
+): void {
+  if (node.type === "text") {
+    out.push({ text: node.value, className: inherited.join(" ") });
+    return;
+  }
+  if (node.type === "element") {
+    const own = (node.properties.className as string[] | undefined) ?? [];
+    const next = inherited.concat(own);
+    for (const child of node.children) collectTokens(child, next, out);
+  }
+}
+
+/** Tokenize the whole line once so tokens spanning diff segments stay intact. */
+function highlightTokens(code: string, lang: string): HighlightToken[] | null {
   let tree: ReturnType<typeof refractor.highlight>;
   try {
     tree = refractor.highlight(code, lang);
   } catch {
     // guessLang() can return languages refractor does not bundle (e.g.
     // mermaid, csv, gitignore); fall back to unhighlighted plain text.
-    return [code];
+    return null;
   }
-  const nodes = tree.children.map((c, i) => hastToReact(c, `${id}-${i}`));
-  return nodes;
+  const tokens: HighlightToken[] = [];
+  for (const child of tree.children) collectTokens(child, [], tokens);
+  return tokens;
+}
+
+function segmentClassName(type: "insert" | "delete" | "normal"): string {
+  if (type === "insert") return "bg-[var(--code-added)]/20";
+  if (type === "delete") return "bg-[var(--code-removed)]/20";
+  return "";
+}
+
+/**
+ * Highlight the reconstructed line and slice the tokens back onto the original
+ * segment ranges, so inline diff backgrounds apply without breaking tokens.
+ */
+function renderLineContent(
+  segments: LineType["content"],
+  lang: string,
+): React.ReactNode[] {
+  const tokens = highlightTokens(
+    segments.map((seg) => seg.value).join(""),
+    lang,
+  );
+  if (!tokens) {
+    return segments.map((seg, i) => (
+      <span key={i} className={segmentClassName(seg.type)}>
+        {seg.value}
+      </span>
+    ));
+  }
+
+  const out: React.ReactNode[] = [];
+  let tokenIndex = 0;
+  let tokenOffset = 0;
+  let key = 0;
+  for (const seg of segments) {
+    let remaining = seg.value.length;
+    const segClass = segmentClassName(seg.type);
+    while (remaining > 0 && tokenIndex < tokens.length) {
+      const token = tokens[tokenIndex];
+      const take = Math.min(remaining, token.text.length - tokenOffset);
+      const piece = token.text.slice(tokenOffset, tokenOffset + take);
+      out.push(
+        <span key={key++} className={cn(token.className, segClass)}>
+          {piece}
+        </span>,
+      );
+      remaining -= take;
+      tokenOffset += take;
+      if (tokenOffset >= token.text.length) {
+        tokenIndex += 1;
+        tokenOffset = 0;
+      }
+    }
+    if (remaining > 0) {
+      // Token stream shorter than the segment text: keep the tail visible.
+      out.push(
+        <span key={key++} className={segClass}>
+          {seg.value.slice(seg.value.length - remaining)}
+        </span>,
+      );
+    }
+  }
+  return out;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -111,7 +177,7 @@ export const Diff: React.FC<DiffProps> = ({
       <table
         {...props}
         className={cn(
-          "[--code-added:var(--color-green-500)] [--code-removed:var(--color-orange-600)] font-mono text-[0.8rem] w-full m-0 border-separate border-0 outline-none overflow-x-auto border-spacing-0",
+          "[--code-added:var(--color-green-500)] [--code-removed:var(--color-orange-600)] font-mono text-[0.8rem] w-full m-0 border-separate border-0 outline-none border-spacing-0",
           className,
         )}
       >
@@ -136,7 +202,7 @@ const SkipBlockRow: React.FC<{
         <ChevronsUpDown className="size-4 mx-auto" />
       </td>
       <td>
-        <span className="px-0 sticky left-2 italic opacity-50">
+        <span className="px-0 inline-block sticky left-2 italic opacity-50">
           {content || `${lines} lines hidden`}
         </span>
       </td>
@@ -181,22 +247,8 @@ const Line = React.memo(({ line }: { line: LineType }) => {
       <td className="tabular-nums text-center opacity-50 px-2 text-xs select-none">
         {line.type === "delete" ? "–" : lineNumberNew}
       </td>
-      <td className="text-nowrap pr-6">
-        <Tag>
-          {line.content.map((seg, i) => (
-            <span
-              key={i}
-              className={cn({
-                "bg-[var(--code-added)]/20": seg.type === "insert",
-                "bg-[var(--code-removed)]/20": seg.type === "delete",
-              })}
-            >
-              {highlight(seg.value, language).map((n, idx) => (
-                <React.Fragment key={idx}>{n}</React.Fragment>
-              ))}
-            </span>
-          ))}
-        </Tag>
+      <td className="whitespace-pre-wrap [overflow-wrap:anywhere] pr-6">
+        <Tag>{renderLineContent(line.content, language)}</Tag>
       </td>
     </tr>
   );

@@ -48,6 +48,9 @@ class WikiContext(BaseModel):
     reliable_source: bool = False
     operation: Operation = "remember"
     conflicting_pages: tuple[str, ...] = ()
+    allowed_source_keys: frozenset[str] = frozenset()
+    """Source keys verified when the grant was reserved; when set, conversation
+    sources must belong to this set even without explicit user confirmation."""
 
     @field_validator("conflicting_pages")
     @classmethod
@@ -68,9 +71,13 @@ class WikiContext(BaseModel):
             session_id=grant.session_provenance_id,
             cross_turn_utility=grant.high_value,
             stable=grant.stable,
-            user_confirmed=grant.grounded,
+            # grant.grounded only proves the reservation saw checkpoint
+            # evidence; it is not user confirmation. Grounding is carried by
+            # the verified source keys instead.
+            user_confirmed=False,
             reliable_source=grant.reliable_source,
             operation=operation,
+            allowed_source_keys=grant.allowed_source_keys,
         )
 
 
@@ -168,7 +175,11 @@ def _source_is_grounded(source: SourceRef, context: WikiContext) -> bool:
     if source.kind == "workspace-file":
         return True
     if source.kind == "conversation":
-        return context.user_confirmed and source.session_id == context.session_id
+        if source.session_id != context.session_id:
+            return False
+        if context.allowed_source_keys:
+            return _source_key(source) in context.allowed_source_keys
+        return context.user_confirmed
     return context.reliable_source
 
 
@@ -183,6 +194,8 @@ def _pages_are_safe_detail(candidate: WikiCandidate) -> str | None:
         for change in candidate.pages:
             WikiPage.model_validate(change.page.model_dump(mode="python"))
             render_page(change.page)
+            if contains_sensitive_text(change.page.body):
+                return f"the body of {change.page.logical_path} looks like it carries a credential"
             for text in (change.page.title, *change.page.tags):
                 if not _text_is_safe_as_page_content(change.page, text):
                     return f"the title or tags of {change.page.logical_path} are not storable"

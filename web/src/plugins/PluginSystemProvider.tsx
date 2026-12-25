@@ -10,6 +10,7 @@
  * When a plugin calls dismiss() or its render returns null, the slot is removed.
  */
 import {
+  Component,
   createContext,
   useCallback,
   useContext,
@@ -111,6 +112,18 @@ export function usePluginRegistry(): PluginRegistry {
 // Provider + Portal host
 // ---------------------------------------------------------------------------
 
+// Plugin ids become timer keys and React keys; ids that collide with object
+// prototype names (or are blank / literal "null") are refused outright.
+const UNSAFE_PLUGIN_IDS = new Set(["__proto__", "prototype", "constructor"]);
+
+export function isSafePluginId(id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  const normalized = id.trim().toLowerCase();
+  if (!normalized) return false;
+  if (UNSAFE_PLUGIN_IDS.has(normalized)) return false;
+  return !normalized.startsWith("null");
+}
+
 export function PluginSystemProvider({ children }: { children: ReactNode }) {
   const busRef = useRef(new PluginEventBus());
   const pluginsRef = useRef<UIPlugin[]>([]);
@@ -139,24 +152,44 @@ export function PluginSystemProvider({ children }: { children: ReactNode }) {
     setSlots([]);
   }, []);
 
-  const dismissPlugin = useCallback((pluginId: string) => {
+  const clearTimersFor = useCallback((pluginId: string) => {
     const t1 = autoDismissTimers.current.get(pluginId);
     if (t1) { clearTimeout(t1); autoDismissTimers.current.delete(pluginId); }
     const t2 = hardLimitTimers.current.get(pluginId);
     if (t2) { clearTimeout(t2); hardLimitTimers.current.delete(pluginId); }
-    setSlots((prev) => prev.filter((s) => s.pluginId !== pluginId));
   }, []);
 
-  // Registry implementation
+  const dismissPlugin = useCallback((pluginId: string) => {
+    clearTimersFor(pluginId);
+    setSlots((prev) => prev.filter((s) => s.pluginId !== pluginId));
+  }, [clearTimersFor]);
+
+  // Registry implementation. Re-registering or unregistering a plugin restates
+  // its slot immediately (same plugin id, at most one slot) so a queued timer
+  // or stale plugin object can never outlive the registration it came from.
   const registry = useRef<PluginRegistry>({
     register(plugin: UIPlugin) {
+      if (!isSafePluginId(plugin?.id)) {
+        console.warn("[PluginSystem] rejected plugin with unsafe id", plugin?.id);
+        return () => undefined;
+      }
       pluginsRef.current = [...pluginsRef.current.filter((p) => p.id !== plugin.id), plugin];
+      // Deterministic slot replacement: drop the old slot and its timers, then
+      // show nothing until the replacement plugin emits its own event.
+      clearTimersFor(plugin.id);
+      setSlots((prev) => prev.filter((s) => s.pluginId !== plugin.id));
       return () => {
         pluginsRef.current = pluginsRef.current.filter((p) => p !== plugin);
+        // A replacement plugin with the same id keeps its slot and timers.
+        if (pluginsRef.current.some((p) => p.id === plugin.id)) return;
+        clearTimersFor(plugin.id);
+        setSlots((prev) => prev.filter((s) => s.plugin !== plugin));
       };
     },
     unregister(pluginId: string) {
       pluginsRef.current = pluginsRef.current.filter((p) => p.id !== pluginId);
+      clearTimersFor(pluginId);
+      setSlots((prev) => prev.filter((s) => s.pluginId !== pluginId));
     },
     getPlugins() {
       return pluginsRef.current;
@@ -206,6 +239,12 @@ export function PluginSystemProvider({ children }: { children: ReactNode }) {
           });
 
           const dismissSlot = (pid: string) => {
+            // Clear the sibling timer too: deleting its handle without
+            // clearing it leaves an orphan that could dismiss a later overlay.
+            const autoTimer = timers.get(pid);
+            if (autoTimer) clearTimeout(autoTimer);
+            const hardTimer = hardTimers.get(pid);
+            if (hardTimer) clearTimeout(hardTimer);
             timers.delete(pid);
             hardTimers.delete(pid);
             setSlots((s) => s.filter((slot) => slot.pluginId !== pid));
@@ -326,7 +365,28 @@ function PluginPortalHost({
   );
 }
 
-function PluginOverlaySlot({
+class PluginSlotErrorBoundary extends Component<
+  { pluginId: string; onError: () => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(err: unknown) {
+    console.error(`[Plugin:${this.props.pluginId}] render error:`, err);
+    this.props.onError();
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+/** Runs the plugin's render as its own component so its hooks are isolated. */
+function PluginOverlayContent({
   plugin,
   event,
   dismiss,
@@ -336,13 +396,7 @@ function PluginOverlaySlot({
   dismiss: () => void;
 }) {
   const pendingDismissRef = useRef(false);
-
-  let content: ReactNode = null;
-  try {
-    content = plugin.render({ event, dismiss });
-  } catch (err) {
-    console.error(`[Plugin:${plugin.id}] render error:`, err);
-  }
+  const content = plugin.render({ event, dismiss });
 
   // If render returned null, schedule dismiss in an effect (can't setState during render)
   if (content === null) {
@@ -360,4 +414,20 @@ function PluginOverlaySlot({
 
   if (content === null) return null;
   return <>{content}</>;
+}
+
+function PluginOverlaySlot({
+  plugin,
+  event,
+  dismiss,
+}: {
+  plugin: UIPlugin;
+  event: PluginEvent;
+  dismiss: () => void;
+}) {
+  return (
+    <PluginSlotErrorBoundary pluginId={plugin.id} onError={dismiss}>
+      <PluginOverlayContent plugin={plugin} event={event} dismiss={dismiss} />
+    </PluginSlotErrorBoundary>
+  );
 }

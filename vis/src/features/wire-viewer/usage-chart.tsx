@@ -18,67 +18,57 @@ interface ToolStats {
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+  return String(Math.round(n));
 }
 
 export function ToolTokenBreakdown({ events }: ToolTokenBreakdownProps) {
   const breakdown = useMemo(() => {
     const byTool = new Map<string, ToolStats>();
 
-    // Accumulate token totals from per-step StatusUpdate deltas
-    let lastInputTotal = 0;
-    let lastOutputTotal = 0;
+    // A StatusUpdate's token_usage is the inference usage of one LLM step. It
+    // belongs to the ToolCalls produced by that step (emitted between the
+    // previous StatusUpdate and this one), not to whichever tools happened to
+    // be running when it arrived.
+    let pendingNames: string[] = [];
 
-    // Open tool calls: id -> { name, inputAtStart, outputAtStart }
-    const openCalls = new Map<
-      string,
-      { name: string; inputAtStart: number; outputAtStart: number }
-    >();
+    const attribute = (name: string, input: number, output: number) => {
+      const existing = byTool.get(name) ?? { input: 0, output: 0, calls: 0 };
+      existing.input += input;
+      existing.output += output;
+      existing.calls += 1;
+      byTool.set(name, existing);
+    };
 
     for (const e of events) {
-      if (e.type === "StatusUpdate") {
-        const tu = e.payload.token_usage as Record<string, number> | undefined;
-        if (tu) {
-          lastInputTotal += (tu.input_other ?? 0) + (tu.input_cache_read ?? 0) + (tu.input_cache_creation ?? 0);
-          lastOutputTotal += tu.output ?? 0;
-        }
-      } else if (e.type === "ToolCall") {
-        const id = e.payload.id as string;
+      if (e.type === "ToolCall") {
         const fn = e.payload.function as
           | { name: string; arguments: string }
           | undefined;
-        if (id && fn?.name) {
-          openCalls.set(id, {
-            name: fn.name,
-            inputAtStart: lastInputTotal,
-            outputAtStart: lastOutputTotal,
-          });
-        }
-      } else if (e.type === "ToolResult") {
-        const toolCallId = e.payload.tool_call_id as string;
-        const open = openCalls.get(toolCallId);
-        if (open) {
-          const inputDelta = Math.max(0, lastInputTotal - open.inputAtStart);
-          const outputDelta = Math.max(0, lastOutputTotal - open.outputAtStart);
-
-          const existing = byTool.get(open.name) || {
-            input: 0,
-            output: 0,
-            calls: 0,
-          };
-          existing.input += inputDelta;
-          existing.output += outputDelta;
-          existing.calls += 1;
-          byTool.set(open.name, existing);
-
-          openCalls.delete(toolCallId);
+        if (fn?.name) pendingNames.push(fn.name);
+      } else if (e.type === "StatusUpdate") {
+        const tu = e.payload.token_usage as Record<string, number> | undefined;
+        // Status updates without usage (e.g. mode switches) do not close the
+        // step, so pending calls are kept until a usage-carrying update.
+        if (!tu) continue;
+        const input =
+          (tu.input_other ?? 0) +
+          (tu.input_cache_read ?? 0) +
+          (tu.input_cache_creation ?? 0);
+        const output = tu.output ?? 0;
+        const names = pendingNames;
+        pendingNames = [];
+        if (names.length === 0) continue;
+        // Split the step's usage evenly across the calls it produced.
+        for (const name of names) {
+          attribute(name, input / names.length, output / names.length);
         }
       }
     }
 
-    // Sort by total tokens descending
+    // Sort by total tokens descending; drop rows with no attributed usage.
     const sorted = Array.from(byTool.entries())
       .map(([name, stats]) => ({ name, ...stats, total: stats.input + stats.output }))
+      .filter((tool) => tool.total > 0)
       .sort((a, b) => b.total - a.total);
 
     return sorted;
@@ -109,11 +99,14 @@ export function ToolTokenBreakdown({ events }: ToolTokenBreakdownProps) {
           return (
             <div key={tool.name} className="flex items-center gap-2">
               {/* Tool name + call count */}
-              <div className="w-[140px] shrink-0 text-right pr-1">
-                <span className="text-[11px] text-foreground truncate">
+              <div className="w-[140px] shrink-0 flex items-center justify-end gap-1 pr-1 overflow-hidden">
+                <span
+                  className="text-[11px] text-foreground block truncate min-w-0"
+                  title={tool.name}
+                >
                   {tool.name}
                 </span>
-                <span className="text-[10px] text-muted-foreground ml-1">
+                <span className="text-[10px] text-muted-foreground shrink-0">
                   x{tool.calls}
                 </span>
               </div>

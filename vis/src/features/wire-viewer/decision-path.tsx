@@ -5,6 +5,7 @@ import {
   Brain,
   Wrench,
   CheckCircle,
+  Clock,
   XCircle,
   ChevronDown,
   ChevronRight,
@@ -135,9 +136,12 @@ function extractDecisionChains(events: WireEvent[]): DecisionChain[] {
       if (name === "Agent") {
         isAgentCall = true;
         try {
-          const parsed = JSON.parse(args) as Record<string, unknown>;
-          agentDescription = parsed.description as string | undefined;
-          agentType = parsed.subagent_type as string | undefined;
+          const parsed: unknown = JSON.parse(args);
+          if (parsed && typeof parsed === "object") {
+            const record = parsed as Record<string, unknown>;
+            if (typeof record.description === "string") agentDescription = record.description;
+            if (typeof record.subagent_type === "string") agentType = record.subagent_type;
+          }
         } catch { /* ignore */ }
       }
 
@@ -327,7 +331,11 @@ function StepView({
       <div className="relative ml-6">
         <div
           className={`absolute -left-[17px] top-[7px] w-[7px] h-[7px] rounded-full border border-background z-10 ${
-            step.isError ? "bg-red-500" : "bg-green-500"
+            !step.toolResultEvent
+              ? "bg-amber-500"
+              : step.isError
+                ? "bg-red-500"
+                : "bg-green-500"
           }`}
         />
         <button
@@ -338,19 +346,31 @@ function StepView({
           }}
           disabled={!step.toolResultEvent}
           className={`group flex items-start gap-1.5 w-full text-left border-l-2 pl-2 py-1 rounded-r transition-colors ${
-            step.isError
-              ? "border-red-500/40 hover:bg-red-500/5"
-              : "border-green-500/40 hover:bg-green-500/5"
-          } ${!step.toolResultEvent ? "opacity-50 cursor-default" : ""}`}
+            !step.toolResultEvent
+              ? "border-amber-500/40"
+              : step.isError
+                ? "border-red-500/40 hover:bg-red-500/5"
+                : "border-green-500/40 hover:bg-green-500/5"
+          } ${!step.toolResultEvent ? "cursor-default" : ""}`}
         >
-          {step.isError ? (
+          {!step.toolResultEvent ? (
+            <Clock size={12} className="text-amber-500 shrink-0 mt-0.5" />
+          ) : step.isError ? (
             <XCircle size={12} className="text-red-500 shrink-0 mt-0.5" />
           ) : (
             <CheckCircle size={12} className="text-green-500 shrink-0 mt-0.5" />
           )}
           <div className="flex-1 min-w-0">
-            <div className={`text-[10px] font-medium ${step.isError ? "text-red-600 dark:text-red-400" : "text-green-600 dark:text-green-400"}`}>
-              {step.isError ? "Error" : "Success"}
+            <div
+              className={`text-[10px] font-medium ${
+                !step.toolResultEvent
+                  ? "text-amber-600 dark:text-amber-400"
+                  : step.isError
+                    ? "text-red-600 dark:text-red-400"
+                    : "text-green-600 dark:text-green-400"
+              }`}
+            >
+              {!step.toolResultEvent ? "No result" : step.isError ? "Error" : "Success"}
               {step.durationSec > 0 && (
                 <span className="ml-1 text-muted-foreground font-normal">
                   {step.durationSec.toFixed(1)}s
