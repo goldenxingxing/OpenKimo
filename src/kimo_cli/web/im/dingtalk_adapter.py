@@ -31,7 +31,7 @@ from dingtalk_stream.frames import Headers
 
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.im.adapter import AdapterContext
-from kimo_cli.web.im.parser import _MAX_B64_INLINE, _sniff_image_mime
+from kimo_cli.web.im.parser import _IMAGE_MIME_SUFFIXES, _MAX_B64_INLINE, _sniff_image_mime
 
 RESET_CMDS = ("/ok_reset", "/reset")
 _DEDUP_TTL = 600.0
@@ -71,7 +71,8 @@ class _CancellableStreamClient(ds.DingTalkStreamClient):
         self.pre_start()
         while not self._stop_flag.is_set():
             try:
-                connection = self.open_connection()
+                # open_connection does blocking HTTP; keep it off the event loop.
+                connection = await asyncio.to_thread(self.open_connection)
                 if not connection:
                     if self._on_error is not None:
                         self._on_error("open connection failed (check credentials)")
@@ -118,7 +119,10 @@ class _BotHandler(ds.ChatbotHandler):
         ack.message = "ok"
         loop = self._adapter._loop
         if loop is not None:
-            asyncio.run_coroutine_threadsafe(self._adapter.handle(incoming), loop)
+            future = asyncio.run_coroutine_threadsafe(self._adapter.handle(incoming), loop)
+            # Nobody awaits this future; without a callback a raised exception
+            # (or task cancellation) is silently dropped.
+            future.add_done_callback(self._adapter._log_handle_failure)
         return ack
 
 
@@ -134,6 +138,10 @@ class DingTalkAdapter:
         self._stop = threading.Event()
         self._client: _CancellableStreamClient | None = None
         self._handler: _BotHandler | None = None
+        # In-flight `handle()` tasks, so teardown can cancel them.
+        self._tasks: set[asyncio.Task[Any]] = set()
+        # The image download writes here; make sure it exists up front.
+        self._media_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -170,6 +178,7 @@ class DingTalkAdapter:
             # Disabled or cancelled: drop late events and close the socket so
             # the platform stops dispatching here (same ruling as Feishu).
             self._ctx = None
+            self._cancel_inflight()
             client.callback_handler_map.clear()
             ws = client.websocket
             client.websocket = None
@@ -181,17 +190,33 @@ class DingTalkAdapter:
     async def stop(self) -> None:
         """Ask the receive loop to exit (the manager also cancels the task)."""
         self._stop.set()
+        self._cancel_inflight()
         client = self._client
         if client is not None and client.websocket is not None:
             with contextlib.suppress(Exception):
                 await client.websocket.close()
+
+    def _cancel_inflight(self) -> None:
+        """Cancel handler tasks still running for the channel being torn down."""
+        current = asyncio.current_task()
+        for task in list(self._tasks):
+            if task is not current and not task.done():
+                task.cancel()
+
+    def _log_handle_failure(self, future: Any) -> None:
+        """Surface an exception from a `handle()` coroutine nobody awaits."""
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.opt(exception=exc).error("dingtalk-bridge message handler failed")
 
     # ------------------------------------------------------------------ #
     # message pipeline
     # ------------------------------------------------------------------ #
     async def handle(self, incoming: ds.ChatbotMessage) -> None:
         ctx = self._ctx
-        if ctx is None:
+        if ctx is None or self._stop.is_set():
             return
         message_id = incoming.message_id or ""
         if not message_id or self._is_duplicate(message_id):
@@ -205,17 +230,37 @@ class DingTalkAdapter:
                 return
             if not incoming.is_in_at_list:
                 return
-        if external_id in self._busy:
+        # A group chat is shared by several users: the session (and the busy
+        # flag) must be keyed by group + sender, or one member's turn bleeds
+        # into another's context and history.
+        session_key = self._session_key(incoming, external_id)
+        if session_key in self._busy:
             await self._reply(incoming, "上一条消息还在处理中，请稍候～")
             return
-        self._busy.add(external_id)
+        self._busy.add(session_key)
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
         try:
-            await self._handle_inner(ctx, incoming, external_id)
+            await self._handle_inner(ctx, incoming, external_id, session_key)
         finally:
-            self._busy.discard(external_id)
+            self._busy.discard(session_key)
+            if task is not None:
+                self._tasks.discard(task)
+
+    @staticmethod
+    def _session_key(incoming: ds.ChatbotMessage, external_id: str) -> str:
+        """Session identity: the sender in 1:1 chats, group + sender in groups."""
+        if incoming.conversation_type == "2" and incoming.conversation_id:
+            return f"{incoming.conversation_id}:{external_id}"
+        return external_id
 
     async def _handle_inner(
-        self, ctx: AdapterContext, incoming: ds.ChatbotMessage, external_id: str
+        self,
+        ctx: AdapterContext,
+        incoming: ds.ChatbotMessage,
+        external_id: str,
+        session_key: str,
     ) -> None:
         # Whitelist is the trust boundary: outsiders get a refusal and are
         # recorded so the web UI can authorize them with one click.
@@ -225,12 +270,12 @@ class DingTalkAdapter:
             return
 
         user_input = await self._parse(incoming)
-        if not user_input:
+        if not user_input or self._ctx is not ctx or self._stop.is_set():
             return
 
         plain = "\n".join(p["text"] for p in user_input if p.get("type") == "text").strip()
         if plain in RESET_CMDS:
-            await ctx.drop_session(external_id)
+            await ctx.drop_session(session_key)
             await self._reply(incoming, "已重置本会话对应的 OpenKimo 上下文。")
             return
 
@@ -238,10 +283,13 @@ class DingTalkAdapter:
             await self._reply(incoming, "🤔 正在思考中…")
 
         try:
-            reply = await ctx.run_turn(external_id, incoming.sender_nick or external_id, user_input)
+            reply = await ctx.run_turn(session_key, incoming.sender_nick or external_id, user_input)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.exception("dingtalk-bridge turn failed")
-            await self._reply(incoming, f"❌ 处理失败: {e}")
+            if self._ctx is ctx and not self._stop.is_set():
+                await self._reply(incoming, f"❌ 处理失败: {e}")
             return
 
         await self._reply(incoming, reply or "（OpenKimo 未返回文本内容）")
@@ -312,7 +360,8 @@ class DingTalkAdapter:
                     }
                 )
             else:
-                path = self._media_dir / f"{uuid.uuid4().hex[:8]}_image.jpg"
+                suffix = _IMAGE_MIME_SUFFIXES.get(_sniff_image_mime(b64), ".jpg")
+                path = self._media_dir / f"{uuid.uuid4().hex[:8]}_image{suffix}"
                 path.write_bytes(data)
                 text_bits.append(
                     f"[用户发送了一张图片，已保存到: {path}，请用 ReadMediaFile 工具查看内容]"
@@ -324,6 +373,10 @@ class DingTalkAdapter:
     async def _reply(self, incoming: ds.ChatbotMessage, text: str) -> None:
         handler = self._handler
         if handler is None:
+            return
+        # Disabled/cancelled: drop late replies so nothing is dispatched to the
+        # platform after teardown (same ruling as Feishu).
+        if self._ctx is None or self._stop.is_set():
             return
         for chunk in _chunks(text, _REPLY_CHUNK):
             try:

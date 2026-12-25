@@ -1,7 +1,10 @@
+import os
 from collections import deque
 from pathlib import Path
 from typing import override
 
+from kaos import get_current_kaos
+from kaos.local import LocalKaos
 from kaos.path import KaosPath
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from pydantic import BaseModel, Field, model_validator
@@ -16,6 +19,17 @@ from kimo_cli.utils.sensitive import is_sensitive_file
 MAX_LINES = 1000
 MAX_LINE_LENGTH = 2000
 MAX_BYTES = 100 << 10  # 100KB
+
+
+def _real_path(path: KaosPath) -> KaosPath:
+    """Resolve symlinks for local filesystems; other backends are left as-is.
+
+    ``KaosPath.canonical()`` is purely lexical, so containment and sensitive-file
+    checks on it can be bypassed by a symlink pointing elsewhere.
+    """
+    if not isinstance(get_current_kaos(), LocalKaos):
+        return path
+    return KaosPath(os.path.realpath(path.unsafe_to_local_path()))
 
 
 class Params(BaseModel):
@@ -81,11 +95,16 @@ class ReadFile(CallableTool2[Params]):
     async def _validate_path(self, path: KaosPath) -> ToolError | None:
         """Validate that the path is safe to read."""
         resolved_path = path.canonical()
+        # A symlink inside the workspace that points outside it is not within
+        # the workspace: check the real target, not only the lexical path.
+        real_path = _real_path(resolved_path)
+        real_work_dir = _real_path(self._work_dir)
+        real_additional_dirs = [_real_path(d) for d in self._additional_dirs]
+        within_workspace = is_within_workspace(
+            resolved_path, self._work_dir, self._additional_dirs
+        ) and is_within_workspace(real_path, real_work_dir, real_additional_dirs)
 
-        if (
-            not is_within_workspace(resolved_path, self._work_dir, self._additional_dirs)
-            and not path.is_absolute()
-        ):
+        if not within_workspace and not path.is_absolute():
             # Outside files can only be read with absolute paths
             return ToolError(
                 message=(
@@ -110,8 +129,9 @@ class ReadFile(CallableTool2[Params]):
             if err := await self._validate_path(p):
                 return err
             p = p.canonical()
+            real_p = _real_path(p)
 
-            if is_sensitive_file(str(p)):
+            if is_sensitive_file(str(p)) or is_sensitive_file(str(real_p)):
                 return ToolError(
                     message=(
                         f"`{params.path}` appears to contain secrets "
@@ -216,12 +236,13 @@ class ReadFile(CallableTool2[Params]):
             else "No lines read from file."
         )
         message += f" Total lines in file: {total_lines}."
-        if max_lines_reached:
+        # Reaching EOF exactly on the cap is not truncation: report EOF first.
+        if not lines or start_line + len(lines) - 1 >= total_lines:
+            message += " End of file reached."
+        elif max_lines_reached:
             message += f" Max {MAX_LINES} lines reached."
         elif max_bytes_reached:
             message += f" Max {MAX_BYTES} bytes reached."
-        elif not lines or start_line + len(lines) - 1 >= total_lines:
-            message += " End of file reached."
         if truncated_line_numbers:
             message += f" Lines {truncated_line_numbers} were truncated."
         return ToolOk(
@@ -250,19 +271,29 @@ class ReadFile(CallableTool2[Params]):
         line_limit = min(params.n_lines, MAX_LINES)
         candidates = all_entries[:line_limit]
 
-        # Step 2: Apply MAX_BYTES — if candidates exceed the byte budget,
-        # reverse-scan to keep the newest (closest to EOF) lines that fit.
+        # Step 2: Apply MAX_BYTES. When the window reaches EOF, keep the newest
+        # (closest to EOF) lines that fit. When `n_lines` cut the window short
+        # of EOF, keep a prefix instead so the requested start line is preserved
+        # (Step 1 and Step 2 must share one anchor).
         total_candidate_bytes = sum(len(entry[1].encode("utf-8")) for entry in candidates)
         if total_candidate_bytes > MAX_BYTES:
             max_bytes_reached = True
             kept = 0
             n_bytes = 0
-            for entry in reversed(candidates):
-                n_bytes += len(entry[1].encode("utf-8"))
-                if n_bytes > MAX_BYTES:
-                    break
-                kept += 1
-            candidates = candidates[len(candidates) - kept :]
+            if len(candidates) == len(all_entries):
+                for entry in reversed(candidates):
+                    n_bytes += len(entry[1].encode("utf-8"))
+                    if n_bytes > MAX_BYTES:
+                        break
+                    kept += 1
+                candidates = candidates[len(candidates) - kept :]
+            else:
+                for entry in candidates:
+                    n_bytes += len(entry[1].encode("utf-8"))
+                    if n_bytes > MAX_BYTES:
+                        break
+                    kept += 1
+                candidates = candidates[:kept]
         else:
             max_bytes_reached = False
 

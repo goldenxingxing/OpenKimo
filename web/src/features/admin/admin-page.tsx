@@ -2,6 +2,7 @@ import {
   useState,
   useEffect,
   useCallback,
+  useRef,
   type FormEvent,
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -130,8 +131,23 @@ function CreateUserDialog({ open, onOpenChange, onCreated }: CreateUserDialogPro
     [username, password, role, onCreated, handleClose, t],
   );
 
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      // While the request is in flight, closing would let its result land in
+      // state (error) or close a dialog the user opened again meanwhile.
+      if (!nextOpen && isLoading) return;
+      if (nextOpen) {
+        setError(null);
+        onOpenChange(true);
+      } else {
+        handleClose();
+      }
+    },
+    [isLoading, onOpenChange, handleClose],
+  );
+
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("users.create.title")}</DialogTitle>
@@ -215,17 +231,37 @@ function ResetPasswordDialog({ user, onOpenChange, onUpdated }: ResetPasswordDia
   const [newPassword, setNewPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Which user the dialog currently shows; lets an in-flight request tell
+  // whether its result still belongs to the visible dialog.
+  const activeUserIdRef = useRef<string | null>(null);
+  activeUserIdRef.current = user?.id ?? null;
+
+  // A different (or no) user means a fresh dialog: drop the previous draft.
+  useEffect(() => {
+    setNewPassword("");
+    setError(null);
+  }, [user?.id]);
 
   const handleClose = useCallback(() => {
+    if (isLoading) return;
     setNewPassword("");
     setError(null);
     onOpenChange(false);
-  }, [onOpenChange]);
+  }, [isLoading, onOpenChange]);
+
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen) return;
+      handleClose();
+    },
+    [handleClose],
+  );
 
   const handleSubmit = useCallback(
     async (e?: FormEvent) => {
       e?.preventDefault();
-      if (!user) return;
+      const target = user;
+      if (!target) return;
       if (!newPassword) {
         setError(t("users.reset.required"));
         return;
@@ -233,21 +269,28 @@ function ResetPasswordDialog({ user, onOpenChange, onUpdated }: ResetPasswordDia
       setError(null);
       setIsLoading(true);
       try {
-        await updateUser(user.id, { password: newPassword });
-        toast.success(t("users.reset.success", { username: user.username }));
+        await updateUser(target.id, { password: newPassword });
+        toast.success(t("users.reset.success", { username: target.username }));
         onUpdated();
-        handleClose();
+        // Only close/reset if the dialog is still showing this same user;
+        // otherwise the user switched targets while the request was in flight.
+        if (activeUserIdRef.current === target.id) {
+          setNewPassword("");
+          onOpenChange(false);
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : t("users.reset.failed"));
+        if (activeUserIdRef.current === target.id) {
+          setError(err instanceof Error ? err.message : t("users.reset.failed"));
+        }
       } finally {
         setIsLoading(false);
       }
     },
-    [user, newPassword, onUpdated, handleClose, t],
+    [user, newPassword, onUpdated, onOpenChange, t],
   );
 
   return (
-    <Dialog open={!!user} onOpenChange={handleClose}>
+    <Dialog open={!!user} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("users.reset.title")}</DialogTitle>
@@ -321,20 +364,32 @@ export function AdminPage({ currentUser }: AdminPageProps) {
   const [tomlContent, setTomlContent] = useState<string>("");
   const [savedTomlContent, setSavedTomlContent] = useState<string>("");
   const [tomlPath, setTomlPath] = useState<string>("");
+  const [isLoadingToml, setIsLoadingToml] = useState(false);
   const [isEditingToml, setIsEditingToml] = useState(false);
   const [isSavingToml, setIsSavingToml] = useState(false);
   const [tomlError, setTomlError] = useState<string | null>(null);
 
+  // Monotonic request id: only the newest list request may write `users`, so
+  // a slower earlier snapshot cannot overwrite a toggle/delete made meanwhile.
+  const loadUsersSeqRef = useRef(0);
+  const invalidateUsersLoad = useCallback(() => {
+    loadUsersSeqRef.current += 1;
+    setIsLoading(false);
+  }, []);
+
   const loadUsers = useCallback(async () => {
+    const seq = ++loadUsersSeqRef.current;
     setIsLoading(true);
     setError(null);
     try {
       const data = await listUsers();
+      if (seq !== loadUsersSeqRef.current) return;
       setUsers(data);
     } catch (err) {
+      if (seq !== loadUsersSeqRef.current) return;
       setError(err instanceof Error ? err.message : t("users.loadFailed"));
     } finally {
-      setIsLoading(false);
+      if (seq === loadUsersSeqRef.current) setIsLoading(false);
     }
   }, [t]);
 
@@ -352,6 +407,7 @@ export function AdminPage({ currentUser }: AdminPageProps) {
   }, [t]);
 
   const loadToml = useCallback(async () => {
+    setIsLoadingToml(true);
     try {
       const toml: ConfigToml = await apiClient.config.getConfigTomlApiConfigTomlGet();
       setTomlContent(toml.content);
@@ -363,6 +419,8 @@ export function AdminPage({ currentUser }: AdminPageProps) {
       setTomlPath("");
       setTomlError(message);
       toast.error(message);
+    } finally {
+      setIsLoadingToml(false);
     }
   }, [t]);
 
@@ -376,6 +434,8 @@ export function AdminPage({ currentUser }: AdminPageProps) {
       if (resp.success) {
         toast.success(t("models.saved"));
         setSavedTomlContent(tomlContent);
+        // Closing the editor triggers a reload, so the draft and baseline are
+        // re-synced from the server (a reopen shows the saved text).
         setIsEditingToml(false);
         loadModels();
       } else {
@@ -396,22 +456,34 @@ export function AdminPage({ currentUser }: AdminPageProps) {
   }, [loadUsers]);
 
   useEffect(() => {
-    if (activeTab === "models") {
-      loadModels();
-      loadToml();
+    // While the editor is open, a reload would replace the draft and its
+    // baseline underneath the user; only load when the editor is closed.
+    if (activeTab !== "models" || isEditingToml) return;
+    loadModels();
+    loadToml();
+  }, [activeTab, isEditingToml, loadModels, loadToml]);
+
+  useEffect(() => {
+    // Leaving the tab drops editor state, so returning always starts from a
+    // fresh load instead of reopening the dialog with stale state.
+    if (activeTab !== "models") {
+      setIsEditingToml(false);
     }
-  }, [activeTab, loadModels, loadToml]);
+  }, [activeTab]);
 
   const closeTomlEditor = useCallback(() => {
+    if (isSavingToml) return;
     setIsEditingToml(false);
     setTomlContent(savedTomlContent);
     setTomlError(null);
-  }, [savedTomlContent]);
+  }, [isSavingToml, savedTomlContent]);
 
   const handleToggleActive = useCallback(
     async (user: AdminUser) => {
       if (togglingUserId !== null) return;
       setTogglingUserId(user.id);
+      // Local patch wins over any list snapshot already in flight.
+      invalidateUsersLoad();
       try {
         const updated = await updateUser(user.id, { is_active: !user.is_active });
         setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
@@ -426,12 +498,13 @@ export function AdminPage({ currentUser }: AdminPageProps) {
         setTogglingUserId(null);
       }
     },
-    [t, togglingUserId],
+    [t, togglingUserId, invalidateUsersLoad],
   );
 
   const handleDeleteConfirm = useCallback(async () => {
     if (!deleteTargetUser) return;
     setIsDeleting(true);
+    invalidateUsersLoad();
     try {
       await deleteUser(deleteTargetUser.id);
       setUsers((prev) => prev.filter((u) => u.id !== deleteTargetUser.id));
@@ -442,10 +515,11 @@ export function AdminPage({ currentUser }: AdminPageProps) {
     } finally {
       setIsDeleting(false);
     }
-  }, [deleteTargetUser, t]);
+  }, [deleteTargetUser, invalidateUsersLoad, t]);
 
   const totalUsers = users.length;
   const activeUsers = users.filter((u) => u.is_active).length;
+  const isModelsBusy = isLoadingModels || isLoadingToml;
 
   return (
     <div className="min-h-[100dvh] bg-background text-foreground overflow-y-auto">
@@ -644,13 +718,18 @@ export function AdminPage({ currentUser }: AdminPageProps) {
                   variant="outline"
                   size="sm"
                   onClick={() => { loadModels(); loadToml(); }}
-                  disabled={isLoadingModels}
+                  disabled={isLoadingModels || isLoadingToml || isEditingToml}
                   className="gap-2"
                 >
-                  <RefreshCw className={isLoadingModels ? "animate-spin size-4" : "size-4"} />
+                  <RefreshCw className={isModelsBusy ? "animate-spin size-4" : "size-4"} />
                   {t("actions.refresh")}
                 </Button>
-                <Button size="sm" onClick={() => setIsEditingToml(true)} className="gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => setIsEditingToml(true)}
+                  disabled={isModelsBusy || isEditingToml}
+                  className="gap-2"
+                >
                   {t("models.editConfig")}
                 </Button>
               </div>

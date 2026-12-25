@@ -40,19 +40,32 @@ from kimo_cli.wiki.value_gate import DiscardedCandidate, WikiContext
 _ARCHIVE_SUFFIXES = frozenset({".7z", ".bz2", ".gz", ".rar", ".tar", ".tgz", ".xz", ".zip"})
 _EXPLICIT_REMEMBER_INTENT = re.compile(
     r"(?is)(?:"
+    # English: only the narrow "remember this ..." phrasing, or a write verb
+    # whose object is explicitly the wiki/memory/knowledge store. A bare
+    # "save the output, then check the wiki" is an ordinary instruction.
     r"\bremember\s+(?:this|that|the\s+following)\b|"
-    r"\b(?:record|save|store|add)\b.{0,48}\b(?:wiki|memory|knowledge)\b|"
-    r"\b(?:wiki|memory|knowledge)\b.{0,48}\b(?:record|save|store|add)\b|"
-    r"(?:记住|记录|保存|写入|添加).{0,32}(?:wiki|知识库|记忆|这(?:个|些)?|此)|"
-    r"(?:wiki|知识库|记忆).{0,32}(?:记录|保存|写入|添加)"
+    r"\b(?:record|save|store|add)\s+(?:(?:this|that|it|the\s+following)\s+)?"
+    r"(?:to|into|in)\s+(?:the\s+)?(?:wiki|memory|knowledge\s*base)\b|"
+    # Chinese: "记住" is a memory verb and may take "这个/这些"; the generic
+    # write verbs (记录/保存/写入/添加) must name wiki/知识库/记忆 explicitly, so
+    # "保存这个文件" or "记录这个问题" are not consent to persist anything.
+    r"记住.{0,32}(?:wiki|知识库|记忆|这(?:个|些)?|此)|"
+    r"(?:wiki|知识库|记忆).{0,32}(?:记录|保存|写入|添加|记住)|"
+    r"(?:记录|保存|写入|添加).{0,32}(?:wiki|知识库|记忆)"
     r")"
 )
 _EXPLICIT_REMEMBER_NEGATION = re.compile(
     r"(?is)(?:"
     r"\b(?:do\s+not|don't|never)\b.{0,16}\b(?:remember|record|save|store|add)\b|"
-    r"(?:不要|别|无需|不必).{0,8}(?:记住|记录|保存|写入|添加)"
+    r"(?:不要|别|无需|不必|不用).{0,8}(?:记住|记录|保存|写入|添加)"
     r")"
 )
+# A clause names what a revocation is about; a negation aimed at something else
+# ("don't save the password") must not veto (or retract) consent to remember.
+_REMEMBER_OBJECT = re.compile(
+    r"(?is)(?:\b(?:this|that|it|the\s+following)\b|wiki|knowledge|知识库|记忆|这(?:个|些)|此|它)"
+)
+_CLAUSE_SPLIT = re.compile(r"[,，.。!！?？;；\n]+")
 
 
 WikiDiscardReason = Literal[
@@ -145,6 +158,9 @@ class WikiToolContext:
     user_confirmed: bool
     reliable_source: bool
     explicit_remember_intent: bool = False
+    # True when `user_confirmed` exists only because of explicit remember intent,
+    # so a later steer can retract both together.
+    user_confirmed_by_intent: bool = False
 
 
 _current_wiki_turn_context = ContextVar[WikiToolContext | None](
@@ -185,6 +201,10 @@ def set_wiki_turn_context(
             user_confirmed=base.user_confirmed or explicit_remember_intent,
             reliable_source=base.reliable_source,
             explicit_remember_intent=(base.explicit_remember_intent or explicit_remember_intent),
+            user_confirmed_by_intent=(
+                base.user_confirmed_by_intent
+                or (explicit_remember_intent and not base.user_confirmed)
+            ),
         )
     )
 
@@ -205,12 +225,32 @@ def extend_wiki_turn_context(user_text: str) -> None:
         hashes.add(content_hash(user_text.encode("utf-8")))
     if normalized:
         hashes.add(content_hash(normalized.encode("utf-8")))
+    if _is_remember_revocation(normalized):
+        # Consent is retractable within a turn: "actually, don't remember that"
+        # clears the intent (and the confirmation it alone granted) instead of
+        # being OR-ed into the flags for the rest of the turn.
+        _current_wiki_turn_context.set(
+            replace(
+                active,
+                conversation_hashes=frozenset(hashes),
+                user_confirmed=(
+                    False if active.user_confirmed_by_intent else active.user_confirmed
+                ),
+                explicit_remember_intent=False,
+                user_confirmed_by_intent=False,
+            )
+        )
+        return
     _current_wiki_turn_context.set(
         replace(
             active,
             conversation_hashes=frozenset(hashes),
             user_confirmed=active.user_confirmed or explicit_remember_intent,
             explicit_remember_intent=(active.explicit_remember_intent or explicit_remember_intent),
+            user_confirmed_by_intent=(
+                active.user_confirmed_by_intent
+                or (explicit_remember_intent and not active.user_confirmed)
+            ),
         )
     )
 
@@ -498,9 +538,14 @@ class Wiki(CallableTool2[Params]):
         sources = await coordinator.checkpoint_sources(checkpoint.checkpoint_id)
         if not sources:
             return candidate
+        # Fill empty pages only from what the candidate itself names when it
+        # names anything. Filling them with the checkpoint's full list while
+        # leaving `candidate.sources` narrower made page sources a non-subset of
+        # candidate sources, which `_is_grounded` then rejects as ungrounded.
+        fill = list(candidate.sources) or list(sources)
         pages = [
             change.model_copy(
-                update={"page": change.page.model_copy(update={"sources": list(sources)})}
+                update={"page": change.page.model_copy(update={"sources": list(fill)})}
             )
             if not change.page.sources
             else change
@@ -508,7 +553,7 @@ class Wiki(CallableTool2[Params]):
         ]
         return candidate.model_copy(
             update={
-                "sources": list(candidate.sources) or list(sources),
+                "sources": list(fill),
                 "pages": pages,
             }
         )
@@ -759,7 +804,29 @@ class Wiki(CallableTool2[Params]):
                 # the agent was actually asked to do, so declining it must not
                 # end the turn.
                 return result.rejection_error(stops_turn=False)
-        committed = await asyncio.to_thread(manager.commit, prepared)
+        # Cancelling the await does not stop the worker thread, which can still
+        # commit pages and bump the revision. Shield it, and on cancellation
+        # wait for the real outcome before resolving the grant/checkpoint, so a
+        # committed write is reported as persisted rather than failed.
+        commit_task = asyncio.create_task(asyncio.to_thread(manager.commit, prepared))
+        try:
+            committed = await asyncio.shield(commit_task)
+        except asyncio.CancelledError:
+            committed: PreparedWikiChange | None
+            try:
+                committed = await commit_task
+            except Exception:
+                committed = None
+            if committed is not None:
+                track_wiki_event(
+                    "wiki_committed",
+                    page_count=len(committed.pages),
+                    global_revision=committed.global_revision,
+                    checkpoint_id=_checkpoint_id_of(resolvable),
+                )
+                await self._finish_grant(grant, "persisted")
+                await self._consume_checkpoint(resolvable)
+            raise
         track_wiki_event(
             "wiki_committed",
             page_count=len(committed.pages),
@@ -1000,12 +1067,28 @@ def _is_archive_source(source: CurrentSource) -> bool:
 
 
 def _has_explicit_remember_intent(user_text: str) -> bool:
-    """Recognize a narrow user-authored request to persist durable knowledge."""
-    return bool(
-        user_text
-        and not _EXPLICIT_REMEMBER_NEGATION.search(user_text)
-        and _EXPLICIT_REMEMBER_INTENT.search(user_text)
-    )
+    """Recognize a narrow user-authored request to persist durable knowledge.
+
+    Negation is scoped to the clause it appears in: "Don't save the password,
+    but remember this release rule" is consent, while "don't remember this" is
+    not.
+    """
+    if not user_text:
+        return False
+    for clause in _CLAUSE_SPLIT.split(user_text):
+        if _EXPLICIT_REMEMBER_INTENT.search(clause) and not _EXPLICIT_REMEMBER_NEGATION.search(
+            clause
+        ):
+            return True
+    return False
+
+
+def _is_remember_revocation(user_text: str) -> bool:
+    """True when a steer explicitly retracts consent to remember."""
+    for clause in _CLAUSE_SPLIT.split(user_text):
+        if _EXPLICIT_REMEMBER_NEGATION.search(clause) and _REMEMBER_OBJECT.search(clause):
+            return True
+    return False
 
 
 def _user_trusted_workspace_ids(runtime: Runtime) -> frozenset[UUID]:

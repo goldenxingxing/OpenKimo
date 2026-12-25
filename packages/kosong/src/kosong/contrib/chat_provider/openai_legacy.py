@@ -154,12 +154,23 @@ class OpenAILegacy:
         # was not explicitly configured. This prevents server validation errors from APIs
         # (e.g. One API) that require reasoning_effort when messages contain reasoning_content.
         # See: https://github.com/MoonshotAI/kimi-cli/issues/1616
-        if isinstance(reasoning_effort, Omit) and self._reasoning_keys:
+        if isinstance(reasoning_effort, Omit) and self._reasoning_keys and self._replay_reasoning:
             has_think_part = any(
                 isinstance(part, ThinkPart) for message in history for part in message.content
             )
             if has_think_part:
                 reasoning_effort = "medium"
+
+        # `GenerationKwargs` accepts arbitrary extra items, so a caller may have
+        # supplied keys we also pass explicitly. Pop them out first: passing the
+        # same keyword twice raises `TypeError` before the request is even sent.
+        if isinstance(reasoning_effort, Omit):
+            reasoning_effort = generation_kwargs.pop("reasoning_effort", omit)
+        else:
+            generation_kwargs.pop("reasoning_effort", None)
+        stream_options = generation_kwargs.pop(
+            "stream_options", {"include_usage": True} if self.stream else omit
+        )
 
         try:
             response = await self.client.chat.completions.create(
@@ -167,7 +178,7 @@ class OpenAILegacy:
                 messages=messages,
                 tools=(tool_to_openai(tool) for tool in tools),
                 stream=self.stream,
-                stream_options={"include_usage": True} if self.stream else omit,
+                stream_options=stream_options,
                 reasoning_effort=reasoning_effort,
                 **generation_kwargs,
             )
@@ -188,6 +199,13 @@ class OpenAILegacy:
     def with_thinking(self, effort: ThinkingEffort) -> Self:
         new_self = copy.copy(self)
         new_self._reasoning_effort = thinking_effort_to_reasoning_effort(effort)
+        # Copies must not share a client: `on_retryable_error` closes the
+        # replaced client, which would break the original or sibling copies.
+        new_self.client = create_openai_client(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            client_kwargs=self._client_kwargs,
+        )
         return new_self
 
     def with_generation_kwargs(self, **kwargs: Unpack[GenerationKwargs]) -> Self:
@@ -200,6 +218,11 @@ class OpenAILegacy:
         new_self = copy.copy(self)
         new_self._generation_kwargs = copy.deepcopy(self._generation_kwargs)
         new_self._generation_kwargs.update(kwargs)
+        new_self.client = create_openai_client(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            client_kwargs=self._client_kwargs,
+        )
         return new_self
 
     @property
@@ -254,6 +277,7 @@ class OpenAILegacyStreamedMessage:
         reasoning_keys: tuple[str, ...] | None,
     ):
         self._reasoning_keys: tuple[str, ...] | None = reasoning_keys
+        self._response: ChatCompletion | AsyncStream[ChatCompletionChunk] = response
         if isinstance(response, ChatCompletion):
             self._iter = self._convert_non_stream_response(response)
         else:
@@ -270,6 +294,9 @@ class OpenAILegacyStreamedMessage:
         this generator. `kosong.generate` calls this in a finally.
         """
         await self._iter.aclose()
+        # Closing a never-started async generator does not run its body (so the
+        # generator's own `finally` is skipped); close the response directly too.
+        await close_response_stream(self._response)
 
     def __aiter__(self) -> AsyncIterator[StreamedMessagePart]:
         return self
