@@ -1,0 +1,434 @@
+{
+  "rules": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0008] 原意见摘要：`astral-sh/setup-uv` disables its dependency cache by default (`enable-cache: false`), so `uv sync --frozen` … —— 误报原因：setup-uv v7 的 enable-cache 默认值是 auto 而非 false，在本工作流的 push/PR 事件和 GitHub 托管 runner 上默认已启用缓存。 反证：ci.yml:77,150 使用 astral-sh/setup-uv@37802adc... (v7) 未传 enable-cache。实测拉取该 SHA 的 action.yml 显示 `enable-cache: default: \"auto\"`（restore-cache/save-cac…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": ".github/workflows/release-kimo-cli.yml",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0523] 原意见摘要：Two issues with this Gatekeeper check: (1) `-t install` assesses against the installer-package rule (intended… —— 误报原因：实测 spctl -t install 对有效公证的 Mach-O 可执行文件同样返回 accepted（Notarized Developer ID），且被检文件与打包文件一致，未构成误拒。 反证：本机 macOS 实测 spctl -a -vvv -t install 与 -t execute 对公证 Developer ID 二进制均返回 accepted、source=Notarized Developer ID (rc=0)，并非只限 .pkg。:263 注明在线检查（用 Apple…\n2. [C0524] 原意见摘要：Same assessment mismatch as the onefile check: `-t install` is the installer-package assessment rule rather t… —— 误报原因：与 C0523 同理：spctl -t install 实测可通过已公证 Mach-O，且 onedir 打包直接归档同一目录，不存在评估规则或对象不一致导致的漏检/误拒。 反证：同 C0523 实测：-t install 对已公证 Mach-O 同样 accepted。:323 在线检查 dist/onedir/kimo/kimo，:402-423 打包直接把该目录下各项原样归档为 kimo/<name>，被检文件即用户解压运行文件；步骤明确定位 online check…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "klips/.pre-commit-config.yaml",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0571] 原意见摘要：`orphan` is not a recognized top-level key in pre-commit's `.pre-commit-config.yaml` schema (and does not loo… —— 误报原因：pre-commit 对根级未知键只打印 WARNING 不报错退出，实测 validate-config 与 run 均以退出码 0 通过。 反证：在隔离 uv 环境（--with pre-commit）中于 klips/ 实测：`pre-commit validate-config .pre-commit-config.yaml` 输出 `[WARNING] Unexpected key(s) present at root: orphan…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packages/kaos/.pre-commit-config.yaml",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1916] 原意见摘要：`orphan` is not a valid top-level key in a pre-commit configuration (valid root keys include `repos`, `defaul… —— 误报原因：实测 pre-commit 对根级未知键 orphan 只打印 WARNING 并正常加载配置执行 hooks，不会拒绝加载。 反证：在隔离 venv 安装 pre_commit 实测：clientlib.load_config 返回成功；运行 pre-commit run --config packages/kaos/.pre-commit-config.yaml --files packages/kaos/pyproject…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packages/kaos/src/kaos/__init__.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0573] 原意见摘要：`_reader = ssh_reader` checks static assignability from `SSHReader[bytes]` (line 17), but `AsyncReadable` req… —— 误报原因：asyncssh 2.24.2 中 SSHReader 本身具备全部行读取方法，且 pyright strict 对该类型检查 0 报错，意见依赖的 SSHLineReader 并不存在。 反证：用仓库 .venv（asyncssh 2.24.2）实测：from asyncssh.stream import SSHLineReader 抛 ImportError，只有 SSHReader；hasattr 检查 SSHReader 的 __aiter__/readline/readuntil…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packages/kosong/src/kosong/chat_provider/echo/dsl.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0605] 原意见摘要：`_parse_tool_call_part` silently drops two kinds of data in dict payloads: 1. `tool_call_id` is never read fr… —— 误报原因：文档与测试明确规定 tool_call_part 的 dict 形式就是 arguments_part 包装器、空值映射为 None，缺少该键返回 None 并非“静默丢失参数”。 反证：echo.py docstring 明确写明：`tool_call_part: a string/JSON with arguments_part; null becomes None`，并未承诺支持裸 JSON 参数块或包装器里的 tool_call_id 字段；dsl.py:178 `argu…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packages/kosong/src/kosong/chat_provider/openai_common.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1922] 原意见摘要：`convert_error` only recognizes `httpx.HTTPError` from httpx 0.28, but the supported OpenAI 3.x range (`opena… —— 误报原因：批注假设原始 `httpx2` 超时/网络/协议错误会在流式传输中泄漏到 convert_error 与调用方 catch 边界，但 openai 3.68 的流式解码层已用 timeout_exceptions()/request_exceptions()（显式包含 http… 反证：实测 httpx2 MockTransport 流中途 raise httpx2.RemoteProtocolError，openai 3.68 抛 `openai.APIConnectionError`（OpenAIError 子类），convert_error 正确映射为可重试 kosong …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packages/kosong/src/kosong/contrib/chat_provider/google_genai.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0619] 原意见摘要：**Stream-time `TimeoutError` is not converted to `APITimeoutError`.** `_convert_error` explicitly maps `Timeo… —— 误报原因：核心论断称原始 TimeoutError 逃逸会『绕过依赖 ChatProviderError 子类型的重试处理』，但本仓重试判定 is_retryable_llm_error 明确将内置 TimeoutError 与 ConnectionError 判为可重试，注释还专门说明… 反证：kimosoul.py:341-349 is_retryable_llm_error 明确 `if isinstance(e, (TimeoutError, ConnectionError)): return True`，注释说明刻意支持 asyncio/socket 内置 TimeoutErro…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packaging/app_main/configtoml.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0038] 原意见摘要：Same tomlkit `Array` type mismatch as in `get_skipped_skill_dirs`: `doc.get(\"skip_skill_dirs\")` is a `tomlkit… —— 误报原因：tomlkit 的 Array 在本仓库环境继承 list，isinstance 判断成立，快路径正常生效。 反证：实测 .venv 中 tomlkit 0.14.0：`issubclass(tomlkit.items.Array, list)` 为 True。对原值调用 `set_skipped_skill_dirs`，configtoml.py:72-74 快路径命中直接返回，实测文件 mtime_ns 与…\n2. [C0655] 原意见摘要：`tomlkit.parse()` returns `tomlkit.items.Array` for TOML arrays, which implements the mutable-sequence protoc… —— 误报原因：tomlkit Array 是 list 子类，get_skipped_skill_dirs 对非空数组返回正确列表而非空。 反证：实测先 `set_skipped_skill_dirs(p, ['~/.claude/skills'])` 再读 `get_skipped_skill_dirs`，返回 `['~/.claude/skills']`。因 tomlkit 0.14.0 的 Array 继承 list，configto…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packaging/app_main/dotenv_io.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1940] 原意见摘要：`_quote` does not actually guarantee bash-safe round-tripping for `scripts/start.sh` (which runs `source \"$en… —— 误报原因：bash `source` 顺序赋值与 `read_env` 循环覆盖同为“后出现的键值生效”，两者对重复键取值完全一致；且 write_env 会把更新键的所有重复行改成同一个新值，不存在旧值残留分歧。 反证：dotenv_io.py:118-125 `out[m[\"key\"]] = _unquote(m[\"val\"])` 后者覆盖前者；bash 顺序执行 `K=V1; K=V2` 同样最终为 `V2`。write_env L154-165 对 `existing_lines` 中每个匹配 `key i…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packaging/app_main_win/settings_window.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0687] 原意见摘要：`LLM_PROVIDERS` is parsed only after `dotenv_io.write_env` has already persisted the raw string to `.env`, an… —— 误报原因：所述 {} 与坏 JSON 输入在当前生产调用链不可达，正常表单永远发送 JSON.stringify 的对象数组。 反证：settings_window.py:125 先写 .env 再解析、异常被吞仍退出码 4 的机制直接调 API 可复现，但唯一生产调用方 settings.html 的 gather()（:530）恒以 JSON.stringify(list) 生成对象数组字符串（空表走 :540 写 ''），…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "packaging/app_main_win/userenv.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1959] 原意见摘要：This `env_overlay` is never called by the supervisor it is meant to configure. `app_main_win/server.py` re-ex… —— 误报原因：Windows 复用 macOS env_overlay 与 parity 路径是 paths.py 明文记录的既定接线，不是遗漏；user-site 叠加可正常工作。 反证：app_main_win/paths.py:29-35、:186-189 明确记录刻意复用 macOS env_overlay，并将 bundled_python_bin 指向 runtime/python、userbase_bin 指向 Scripts 供其 PATH/PYTHONPATH 生效…\n2. [C1960] 原意见摘要：Returning `{}` never prepends any `Scripts\\` directory (or the bundled Python directory) to `PATH`, contradic… —— 误报原因：属未接线函数上的假设性担忧，且当前生效的 env_overlay 已经把两个目标目录都加入了 PATH。 反证：意见自述为 Once this function is wired in 的假设风险，该函数当前无调用方。而实际生效的 app_main.userenv.env_overlay 已在 PATH 合并（userenv.py:285-287）放入 userbase_bin（Scripts）与 bund…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "scripts/install.sh",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0739] 原意见摘要：This makes the installer non-idempotent and causes avoidable failures on re-runs. `uv tool install` exits wit… —— 误报原因：核心机制被实测证伪：当前 uv 对重复执行 `uv tool install` 不会报 `already installed` 并非零退出。用隔离 UV_TOOL_DIR/UV_TOOL_BIN_DIR 实测 `uv tool install ruff` 两次：第一次 exit… 反证：隔离环境实测（uv 0.11.29，UV_TOOL_DIR/UV_TOOL_BIN_DIR/UV_CACHE_DIR 指向临时目录）：`uv tool install ruff` -> first exit=0；再次 `uv tool install ruff` -> 输出 `` `ruff` i…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "scripts/start-sandbox.sh",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0069] 原意见摘要：`$kernel_port` (from `JUPYTER_KERNEL_PORT`) is interpolated directly into Python source code passed to `pytho… —— 误报原因：发现声称畸形 JUPYTER_KERNEL_PORT 会让 python -c 探针语法错误被吞掉、空转 30 秒并误报 not listening，该链条被循环内的进程存活检查阻断：kernel_server.py:364 用 `type=int` 解析 --port，非整数… 反证：scripts/start-sandbox.sh:92 每次循环先查 `kill -0 \"$KERNEL_PID\"`；app/kernel_server.py:364 `parser.add_argument(\"--port\", type=int, default=8888)`；本地按 79-11…\n2. [C1972] 原意见摘要：Xvfb is started with `-ac` (disables all X11 access control) and without `-nolisten tcp`. Xvfb's TCP transpor… —— 误报原因：跨容器 TCP 攻击面前提不成立：Dockerfile.sandbox 基于 python:3.12-slim-bookworm 安装 xvfb（xorg-server 21.1.x），上游 xserver 的 configure.ac 明确 `--enable-listen-… 反证：Dockerfile.sandbox:11、:20；上游 xserver xorg-server-21.1.7 分支 configure.ac:409-411：`[Listen on TCP by default (default:disabled)]`、`[LISTEN_TCP=no]`；scr…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/acp/kaos.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0072] 原意见摘要：`release_terminal` failures are swallowed silently with `suppress(Exception)` and no logging, so leaked clien… —— 误报原因：所述挂起 wait() 与 CancelledError 论点与代码不符，且目标类未接入生产调用链，仅余与现有一致的清理加固建议。 反证：kaos.py:191 的 suppress(Exception) 本就不吞 BaseException 子类 CancelledError；feed_eof 与 _exit_future.set_result 已在 :187-190 先于 release_terminal 完成，wait() 和…\n2. [C0750] 原意见摘要：stdout buffering has no backpressure and grows without bound if the consumer is absent or slow. `asyncio.Stre… —— 误报原因：目标类 ACPProcess 在生产无实例化调用，且 _last_output 正常受客户端 output_byte_limit 约束不会无限增长。 反证：全仓 grep 显示 ACPProcess 仅在 kaos.py 定义、单测及 klip-2-acpkaos.md:87（注明 intent only）出现，ACPKaos.exec(kaos.py:312-313) 直接委托 fallback.exec，生产从不构造该类，缓冲问题无现实触发。且 …\n3. [C1974] 原意见摘要：This overlap search is O(N^2) in string bytes copied and runs synchronously on the event loop. `previous[-ove… —— 误报原因：重叠循环 O(N^2) 切片开销虽实测存在，但 ACPProcess 未接入生产调用链，冻结事件循环属不可达影响。 反证：重叠循环每轮 previous[-overlap:] 切片分配（O(N^2) 拷贝）实测 200KB 零重叠对耗时约 282ms 属实，但 ACPProcess 无生产实例化点（ACPKaos.exec 委托 fallback，仅单测构造，klip-2 标 intent only），生产事件循环不…\n4. [C1975] 原意见摘要：Two defects in this `output_response.exit_status` branch make completion/cancellation inconsistent with the `… —— 误报原因：类内退出码与任务取消不一致可复现，但承载类 ACPProcess 无生产调用方，所述线上挂起/误报成功不可达。 反证：类内问题实测可复现（exit_status=0 且 exit_task 抛 CancelledError 时 proc.wait() 返回 0 而 _poll_task 为取消态；:160 await exit_task 无超时），但 ACPProcess 在生产无实例化点（仅测试直接构造，ACP…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/auth/platforms.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0781] 原意见摘要：A missing, negative, non-finite, or non-numeric `context_length` is normalized to `0` by `_parse_context_leng… —— 误报原因：该代码段在当前生产路径不可达：PLATFORMS 为空列表，refresh_managed_models 对所有 managed provider 都提前 continue，_apply_models 不会被调用。 反证：platforms.py:50 `PLATFORMS=[]`，:52 `_PLATFORM_BY_ID` 仅由它构建且生产无写入，get_platform_by_id（:57）恒返回 None，:124-127 恒 `continue`。src 内 `_apply_models` 仅有的两处调用（…\n2. [C0782] 原意见摘要：The caller's `config` is mutated here before the later `load_config()` / `save_config(config_for_save)` cycle… —— 误报原因：所述先改内存 config 再落盘失败分叉的分支依赖 changed=True，而 changed 在 PLATFORMS 为空的当前代码中恒为 False，生产不可达。 反证：platforms.py:210-212 的 `updates.append` 和 `_apply_models` 位于 :124-127 `platform is None: continue` 之后；因 :50 `PLATFORMS=[]` 且无生产注册点，循环恒提前 continue，cha…\n3. [C0783] 原意见摘要：This runs synchronously on the event loop inside `async def refresh_managed_models` (invoked via `asyncio.cre… —— 误报原因：事件循环上同步 load_config/save_config 的性能块被 if changed 包裹，而 changed 因平台表为空恒为 False，生产路径不可达。 反证：platforms.py:214-221 同步 load_config/save_config 被 `if changed:` 保护；changed 只在循环内 `_apply_models`（:211）置 True，而 `_apply_models` 位于 :124-127 的 `platfor…\n4. [C0784] 原意见摘要：`ensure_fresh(force=True)` is not scoped to the provider that received the 401: `OAuthManager.ensure_fresh` i… —— 误报原因：401 后调用 ensure_fresh(force=True) 的分支在 platform 为 None 即 continue 的位置之后，生产路径走不到该重试逻辑。 反证：platforms.py:166-168 `ensure_fresh(force=True)` 属于 list_models 的 401 异常分支，前提是进入 :151 try；但 :124-127 因 :50 `PLATFORMS=[]`（get_platform_by_id 恒 None）对所…\n5. [C0785] 原意见摘要：OAuth setup and key resolution sit outside a guarded per-provider block. `OAuthManager(config)` runs storage … —— 误报原因：OAuthManager 创建与 resolve_api_key 均在 platform is None 提前 continue 之后，生产路径不会执行，异常逃逸论断不成立。 反证：platforms.py:131-144 的 OAuthManager 创建与 resolve_api_key（以及 :178 重试处调用）都在 :124-127 `if platform is None: continue` 之后。因 :50 `PLATFORMS=[]` 且 `_PLATFOR…\n6. [C1989] 原意见摘要：`_apply_models` treats `models` as a complete, authoritative catalogue and deletes every stored model for thi… —— 误报原因：_apply_models 的删除剪枝逻辑本身存在，但其在 src 内仅有的两个调用点均因平台表为空而不可达，生产不会清空已存模型。 反证：platforms.py:356-363 的删除剪枝在 src 内仅由 `_apply_models` 被 :211、:218 两处调用触发，二者均在 :124-127 `platform is None: continue` 之后；因 :50 `PLATFORMS=[]` 恒提前 continu…\n7. [C1990] 原意见摘要：`updates` was captured from `config.providers` before the network fetches, but it is replayed onto a freshly … —— 误报原因：重放 updates 到 config_for_save 的写盘循环被 if changed 保护，而 changed 因平台表为空恒为 False，生产不可达。 反证：platforms.py:217-219 对 config_for_save 重放 updates 位于 `if changed:`（:214）内；changed 仅由 :211 `_apply_models` 置 True，而 `_apply_models` 因 :50 `PLATFORMS=[…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/background/agent_runner.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0787] 原意见摘要：Inspecting `exc.__cause__` for `asyncio.CancelledError` does not reliably identify the task-level timeout fro… —— 误报原因：发现声称内部超时（举例 aiohttp TimeoutError）抛出的 TimeoutError 没有 `__cause__` CancelledError，因此进入 else 分支被当通用失败而漏标 timed_out——这与代码及实测结果正好相反：第 144-162 行的… 反证：src/kimo_cli/background/agent_runner.py:118-120 外层超时手动 `raise TimeoutError(...) from asyncio.CancelledError()`、:145 `if isinstance(exc.__cause__, asy…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/background/store.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0793] 原意见摘要：Task creation is only partially initialized once `spec.json` is published, and reusing an existing ID leaves … —— 误报原因：缺文件时读端返回与 create_task 完全相同的默认值，且 ID 复用前提在生产调用链中不可达。 反证：store.py:169、:183、:197 文件不存在时返回的 TaskRuntime()/TaskControl()/TaskConsumerState() 与 :84-86 初始写入默认值一致。ID 生产仅由 manager.py 经 generate_task_id 生成（36 字符集 8…\n2. [C0795] 原意见摘要：`consumer.json` updates are unsynchronized whole-file overwrites, so concurrent read-modify-write callers los… —— 误报原因：TaskOutput 写回在事件循环上同步执行且排在持锁的 checkpoint 投递之后，所述读写交错窗口不存在。 反证：tools/background/__init__.py:268 先 await `checkpoint_block_for_task`（内部持 manager.py:426 的 `_checkpoint_delivery_lock`），随后 :273-279 read_consumer→writ…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/cli/vis.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0818] 原意见摘要：The `-h` alias on `--host` conflicts with the help option inherited from the root CLI. The root command in `k… —— 误报原因：实测子命令中 `-h` 仍绑定到 `--host` 并正常传参启动，并不会触发帮助退出；help 选项在子命令里只剩 `--help`。 反证：实测真实根 cli（help_option_names=['-h','--help']）+ Typer CliRunner（patch run_vis_server）：['vis','-h','0.0.0.0'] 退出码 0 且调用 run_vis_server(host='0.0.0.0',..…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/cli/web.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0819] 原意见摘要：The `-h` short alias for `--host` collides with the help option. The root CLI configures `context_settings={\"… —— 误报原因：实测 `kimo web -h <ip>` 会绑定到指定 host 并启动服务，不会打印帮助退出；审查关于帮助选项覆盖 -h 的推断错误。 反证：实测真实根 cli + Typer CliRunner（patch run_web_server）：['web','-h','0.0.0.0'] 退出码 0 且绑定 host='0.0.0.0'；['web','-h'] 退出码 2 报 Option '-h' requires an argume…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/constant.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1998] 原意见摘要：`metadata.version(\"kimo-cli\")` raises `importlib.metadata.PackageNotFoundError` whenever the distribution's `… —— 误报原因：误报：虽然 kimo.spec 与 src/kimo_cli/utils/pyinstaller.py 手工 datas 里确实没有显式添加 kimo-cli 的 .dist-info，但 PyInstaller 的 Analysis 会自动运行 PyiModuleGraph.… 反证：kimo.spec:5, 13-22 (datas 来自 pyinstaller.py)；src/kimo_cli/utils/pyinstaller.py:34-61 (手工 datas 仅含 fastmcp dist-info，但 PyInstaller 会自动追加)；.venv/.../Py…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/evolution/auto_evolve.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0828] 原意见摘要：The preflight evidence set does not match what `editor.propose` and `verify.verify` actually consume. Both `e… —— 误报原因：误报，两条具体指控均不成立：1) KaosPath 崩溃的说法与源码直接矛盾——auto_evolve.py:126 明确写了 `wd = Path(str(work_dir))` 把 str(work_dir) 转成了本地 `Path`，随后第 127-128 行 `wd /… 反证：src/kimo_cli/evolution/auto_evolve.py:119-136 (第 126 行 `wd = Path(str(work_dir))` 显式转换，三个 roots 均为 Path 拼接)；src/kimo_cli/evolution/library.py:397-458…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/memory/archivist.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0101] 原意见摘要：Returning `\"\"` when `llm is None` conflates a missing model with a model that legitimately found nothing wort… —— 误报原因：complete 在 llm is None 时返回空串会被 carryover 的 looks_like_refusal 视为无内容可提（而非报错），且 _note_what_came_up 在此之前已运行——这些代码细节属实，但整条 propose_candidates 调… 反证：src/kimo_cli/memory/archivist.py:177 是 propose_candidates 唯一调用点（位于 archive_compaction 内），而全仓检索 src/kimo_cli 无任何 `archive_compaction(` 调用；tests/memory…\n2. [C0859] 原意见摘要：`append_summary` performs synchronous blocking I/O while holding an exclusive file lock: `fcntl.flock` (or `m… —— 误报原因：_archive 在 async 函数内同步调用含文件锁、重写与 fsync 的 append_summary 属实，但 _archive 的两个调用方（archive_compaction、archive_on_session_end）在 src/kimo_cli 中均无任何… 反证：src/kimo_cli/memory/archivist.py:135 `_archive` 直接调用 `append_summary`，仅被 172 行（archive_compaction）和 208 行（archive_on_session_end）调用；全仓检索确认 src/kimo_c…\n3. [C0860] 原意见摘要：`_note_what_came_up` synchronously calls `stamp_relevance`, which acquires an exclusive file lock, reads and … —— 误报原因：propose_candidates 确实在长度阈值短路前无条件执行 _note_what_came_up 的排他锁读写且未先检查 llm 是否存在，但 propose_candidates 仅由 archive_compaction 调用，而 archive_compacti… 反证：src/kimo_cli/memory/archivist.py:223-227 先 `text = extract_text(...)`、`_note_what_came_up(soul, text[-TAIL_CHARS:])` 再调 `carryover_propose`；250-255 直…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/skill/__init__.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0894] 原意见摘要：`candidate.is_dir()` is not guarded against `OSError` here (unlike `skills_dir.is_dir()` and the `extra_skill… —— 误报原因：KaosPath.is_dir() 内部已吞掉 OSError 返回 False，candidate.is_dir() 不会因 EACCES/EIO 抛出，指控不成立。 反证：packages/kaos/src/kaos/path.py:154-160 async def is_dir: try: st = await self.stat(...) except OSError: return False（已用 .venv/bin/python inspect 确认实际…\n2. [C0895] 原意见摘要：The `merge_brands=True` branch also calls `candidate.is_dir()` without an `OSError` guard; the identical loop… —— 误报原因：同上：merge_brands 分支的 candidate.is_dir() 也是 KaosPath.is_dir，OSError 被内部吸收返回 False，不会中断剩余根目录发现。 反证：src/kimo_cli/skill/__init__.py:188-191 与 find_project_skills_dirs 的候选循环均调用 KaosPath.is_dir；packages/kaos/src/kaos/path.py:154-160 明确 try/except OSErr…\n3. [C0902] 原意见摘要：Two block-selection problems cause valid flow skills to lose their flow: 1. It scans raw `content` including … —— 误报原因：KLIP-10 明确规定 flow skill 取 SKILL.md 中“第一个 mermaid/d2 代码块”，解析失败即降级为 standard，现实现与契约一致；“应继续尝试后续块”是违背既有规格的改造建议。 反证：klips/klip-10-agent-flow.md:22 “从 SKILL.md 中的第一个 Mermaid/D2 代码块解析流程”，:121-123 “查找第一个 mermaid 或 d2 fenced codeblock…未找到有效流程图或解析失败时，记录日志并将其作为普通 skill 处…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/skill/manager.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0110] 原意见摘要：The fallback `name = selected.name` only catches `OSError`, but `_describe` also raises `ValueError` from `pa… —— 误报原因：name_index 的 ValueError 均被现有调用方兜住：分析端有 except 兜底，manager 内调用前先经 list_skills。 反证：实测坏 frontmatter 令 `name_index()` 抛 ValueError，但 analytics/skill_usage.py:527、:682 均有 `try/except Exception` 后回退；manager 内调用 `_lookup_rows` 的只有 get 与 …\n2. [C2012] 原意见摘要：Fresh-install bulk disable turns every unmentioned skill ON. When no state file exists, `_load_state()` retur… —— 误报原因：新装默认关下 bulk disable 物化白名单的行为是代码显式设计且被现有单测断言的预期结果。 反证：tests/skill/test_manager.py:188-207 在无 state 文件的新装 manager 上 `bulk_action(['alpha','beta'],'disable')` 后断言 `states == {'alpha':False,'beta':False,'ga…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/soul/kimosoul.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0950] 原意见摘要：`FlowRunner._flow_turn` emits `TurnBegin` but only sends `TurnEnd` after `await soul._turn(...)` returns norm… —— 误报原因：内层 _flow_turn 异常/取消少发 TurnEnd 不违反 wire 契约：TurnEnd 明确允许中断省略，外层收尾、StepInterrupted 及下游消费者均能正常收敛。 反证：wire/types.py:86 明确中断时 TurnEnd 可省略。kimosoul.py:1218 外层 finally 仍补 TurnEnd（turn_balance 测试 :60/:91 断言），致命错另有 :1634 StepInterrupted；web 用布尔 _worker_tur…\n2. [C2030] 原意见摘要：In `ralph_loop`, the `CONTINUE` edge points from decision node `R2` back to `R2` itself instead of to task no… —— 误报原因：报告把 R2 误判为只问 CONTINUE/STOP 的空转分类器，实际 R2 提示词包含原文且执行完整 agent 回合；当前拓扑已被快照测试明确锁定。 反证：_flow_turn（kimosoul.py:3086-3090）跑带完整工具的 soul._turn 可继续干活，R2 label 以 {prompt_text} 开头每轮重送原文文本。test_kimosoul_ralph_loop.py:136-149 快照用含 ImageURLPart 输…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/subagents/runner.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0124] 原意见摘要：`if not final_response` accepts whitespace-only summaries (e.g. `\"\\n\"` or a long run of spaces) as a successf… —— 误报原因：`ForegroundSubagentRunner` 在代码库中无任何实例化调用方（死代码），实际子代理路径走 BackgroundAgentRunner 已对空白 summary 做 .strip() 拒绝。 反证：runner.py:242 `class ForegroundSubagentRunner` 及 ForegroundRunRequest 在全仓（src 与 tests）除类定义自身外零引用，仅 core.py:3 docstring 与 test_agent_tool.py:1547 注释残留…\n2. [C0966] 原意见摘要：Setup runs before the `try` block below, so exceptions or cancellation here bypass the run's status and stage… —— 误报原因：所述 begin_run/prepare_soul 在 try 外的问题仅存在于无人实例化的 ForegroundSubagentRunner.run，线上路径的 prepare_soul 已被外层异常处理与提前置 running 保护。 反证：Grep 确认 ForegroundSubagentRunner 无任何实例化点（runner.py:242 唯一类定义），故 runner.py:265-291 setup 在 try 外不会在生产发生。实际运行链路为 AgentTool._launch_agent_task（tools/age…\n3. [C0967] 原意见摘要：Checkpoint delivery runs outside `run()`'s `try` block and only after the instance was already marked `status… —— 误报原因：checkpoint 投递在 try 外导致已完成结果被吞的调用点仅存在于死类 ForegroundSubagentRunner.run，当前运行链路根本不调用 deliver_subagent_checkpoint。 反证：core.py:143 `coordinator.render_checkpoints` 确在 try 外，但 Grep `deliver_subagent_checkpoint` 在 src 内唯一调用点是 subagents/runner.py:402，位于 ForegroundSubagen…\n4. [C2034] 原意见摘要：Non-atomic check-then-act on resume: this guard checks `record.status`, but `status=\"running_foreground\"` is … —— 误报原因：resume 的 check-then-act 竞态仅见于未使用的 ForegroundSubagentRunner；实际前台与后台 Agent 启动都在同一个无 await 的同步函数里检查并同步落盘 running 状态。 反证：runner.py:414-420 位于死类 ForegroundSubagentRunner._prepare_instance（无实例化）。实际 resume 走 AgentTool._launch_agent_task——注意它是普通 `def`（tools/agent/__init__.p…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/computer/observe.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1000] 原意见摘要：The suppression cap only counts *consecutive* suppressions for this exact `key`, so it does not bound how lon… —— 误报原因：计数按 key 存于 _frames 且只在真正重发时才清零，其它目标的读取不会重置它，每个 key 最多连续抑制 MAX_IDENTICAL_FRAMES=4 次，不存在“indefinitely”失明。 反证：observe.py:120-124：判断用 `previous[1] == digest and previous[2] < MAX_IDENTICAL_FRAMES`，抑制时写回 `(previous[0], digest, previous[2]+1)`；其它 key 只改各自条目，scre…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/computer/shared.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1004] 原意见摘要：`_shutdown_driver` runs `asyncio.run(_driver.shutdown())` on a brand-new event loop inside an `atexit` hook, … —— 误报原因：UniFFI 异步桥接不绑定首次调用的事件循环，在新 loop 上 await shutdown 不会触发跨 loop future 错误。 反证：实测 .venv 中 cua_driver 0.73.7 的 shutdown 为 async UniFFI 方法，走 _uniffi_rust_call_async；查 cua_driver/_native.py:2236-2265，每次调用都在当前 running loop 上 eventlo…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/file/glob.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1006] 原意见摘要：`KaosPath.canonical()` only normalizes `.`/`..` lexically — it explicitly does not resolve symlinks — and `is… —— 误报原因：KaosPath.is_absolute 是普通方法，glob.py 里 `dir_path.is_absolute()` 是正确的方法调用，不存在“当属性访问”的问题。 反证：packages/kaos/src/kaos/path.py:80-82 `def is_absolute(self) -> bool: return self._path.is_absolute()`；glob.py:79-80 就是带括号调用 `dir_path.is_absolute()`（…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/file/grep_local.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0137] 原意见摘要：On Windows (`os.sep != \"/\"`), this fallback runs for lines that start with `search_base` but contain no `\\0` … —— 误报原因：content 模式恒带 --null 且 rg 对多行匹配每一行都输出 path\\0，不会走到把内容行整体替换 / 的分支。 反证：_build_rg_args（grep_local.py:328）无条件添加 --null。用仓库自带 src/kimo_cli/deps/bin/rg（15.0.0）实测 --multiline --multiline-dotall --null 在带 -n 和不带 -n 时，多行匹配的每一行（…\n2. [C2041] 原意见摘要：Sensitive-file filtering is bypassed by continuation lines of multiline matches in `content` mode. With `mult… —— 误报原因：ripgrep 在 --null 下会对多行匹配的每一行重复输出 'path\\0'，敏感文件续行不会落入无 NUL 分支。 反证：用仓库自带 src/kimo_cli/deps/bin/rg（15.0.0）在含 SECRET 的 .env 上实测：参数与 _build_rg_args 一致（--multiline --multiline-dotall --null --hidden，分别测 -n、不带 -n，以及模式含字面 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/plan/enter.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0142] 原意见摘要：`_plan_file_path_getter` is typed `Callable[[], Path | None]` (and `KimoSoul.get_plan_file_path()` returns `N… —— 误报原因：`_ensure_plan_mode_on()` 在启用 plan mode 时必然分配 plan session ID，因此紧随其后的 `_plan_file_path_getter()` 不会返回 None，`Plan file: None` 无法发生。 反证：src/kimo_cli/tools/plan/enter.py:113-120 与 :190-200 都是先 `await self._ensure_plan_mode_on()` 再取 path；kimosoul.py:731-738 `_set_plan_mode(enabled=True)…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/tools/wiki.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1070] 原意见摘要：Cleanup awaits in the exception paths are themselves unprotected. If `_finish_grant` (or `_release_or_finish`… —— 误报原因：报告设想的“_finish_grant 抛非取消异常替换 CancelledError 并被 __call__ 转为普通 ToolError、导致 grant 泄漏”在现有实现中缺乏可达路径。 反证：_finish_grant(wiki.py:565-577)只调 coordinator.finish_grant，triggers.py:828-850 锁内仅做内存字典更新，埋点走 _safe_track 与 track_wiki_event(telemetry.py:54-57 吞掉所有 E…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/__init__.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1079] 原意见摘要：Waiting on bare `await idle_events.get()` while `deferred_for_approval` is latched means the deferred backgro… —— 误报原因：deferred_for_approval 等到用户发话属代码注释明示的刻意设计，用户发言本身即可推进挂起通知。 反证：__init__.py:552-555 注释明写 do not re-check on a timer、Wait for an actual user event，通知保留至用户说话；638 行用户 input 事件清除两个 defer 标志后进入正常 run_soul 回合，后台通知随该回合注入…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/console.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1083] 原意见摘要：`pydoc` resolves its pager once at module import time via `pager = getpager()`, and `getpager()` captures the… —— 误报原因：前提不成立：标准库 pydoc.pager 不是导入期解析 pager，而是首次调用时才 getpager()，第一次解析就发生在 show() 的 MANPAGER 剥离窗口内。 反证：实测 Python 3.12.13：pydoc.pager 源码为 def pager(text): global pager; pager = getpager(); pager(text)，且在 os.environ MANPAGER 存在时 getpager 才选取 MANPAGER；Pyt…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/task_browser.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0159] 原意见摘要：The footer advertises `Y`, `N`, `S`, `R`, and `Q` as the hotkeys to press, but `_build_app()` only registers … —— 误报原因：footer 大写字母是键名标签惯例而非要求按 Shift，且项目测试明确锁定该标签契约。 反证：task_browser.py:211-226 用 Y/N/S/R/Q 作 class:footer.key 标签（与 Tab/Enter 大写一致）；tests/ui_and_conv/test_task_browser.py:168 显式断言 assert \"S\" in footer，证明大写…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/visualize/_approval_panel.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1125] 原意见摘要：Non-summary `DiffDisplayBlock`s are only rendered when `collect_diff_hunks` produces non-empty `hunks`. A non… —— 误报原因：光标落在宽字符上时使用 reverse 样式染的是该宽字符自身的两个显示单元，不会挤占或错位后续字符。 反证：用 rich Text/cell_len 实测 _approval_panel.py:48-56 逻辑：text=\"a汉b\"、cursor=1 时 plain 文本 cell_len=4，渲染 Text 的 cell_len 同样为 4（非加宽或错位）；Text(text[cursor], sty…\n2. [C1127] 原意见摘要：`set_request` resets `_feedback_draft` and the panel selection without clearing the shared prompt input buffe… —— 误报原因：提前计算的 _preview_renderables 正是内联审批面板直接展示的预览内容，并非只有打开 pager 才用的浪费工作。 反证：_approval_panel.py:197 在 render() 中直接 content_lines.extend(self._preview_renderables)，用户不打开 pager 也能看到该预览；且 __init__ 只计算并缓存一次，不在每次 render 重算。collect_…\n3. [C2069] 原意见摘要：When a custom/unknown block has more lines than the remaining `non_diff_budget`, this branch truncates the pr… —— 误报原因：c-e 在内联反馈期间打开 pager 是 should_handle 与 handle 两处一致刻意设计的快捷键，并非处理顺序疏漏。 反证：_approval_panel.py:421-423 should_handle_running_prompt_key 与 440-443 handle_running_prompt_key 均把 c-e 放在 _is_inline_feedback_active() 之前，过滤与处理一致，说明反…\n4. [C2070] 原意见摘要：All resolution paths (`_submit_current_request`, inline-feedback Enter, and both Escape branches) call `reque… —— 误报原因：外部解决请求时模态框同步推进且草稿被清空，不存在所述把旧文本误提交到旧请求的窗口，重复生效也被 runtime 层拦截。 反证：_approval_panel.py:388-390 set_request 替换整个 self._panel 并清空 _feedback_draft，后续按键作用的是新请求 R2 而非旧 R1；shell/__init__.py:1195-1204 外部 ApprovalResponse 同步 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/visualize/_interactive.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1134] 原意见摘要：Cancelling `_btw_refresh_task` here freezes streamed BTW text on screen when the main turn ends before the BT… —— 误报原因：误报：refresh task 虽被取消，但 CustomPromptSession 常驻 _refresh 循环在存在活动 delegate 时仍每 0.1s 调 app.invalidate()，btw 模态仍在 _modal_delegates 中，流式文本照常重绘。 反证：_interactive.py:264-266 取消 _btw_refresh_task；但 prompt.py:1859-1889 `_refresh` 循环按 `self._active_prompt_delegate() is not None` 取 _RUNNING_REFRESH_INT…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/shell/visualize/_live_view.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1138] 原意见摘要：Messages from `external_task` are explicitly allowed to be `StepInterrupted` in the main loop (`if isinstance… —— 误报原因：drain 路径输入源是 _external_messages 队列，生产代码只会向该队列放 ApprovalRequest 不会放 StepInterrupted，断言路径不可达。 反证：drain 只读 external_task（_external_messages）。全仓生产 enqueue_external_message 唯一调用点 shell/__init__.py:1381 只传 ApprovalRequest。StepInterrupted 走主 wire 的 wi…\n2. [C1142] 原意见摘要：Clearing `_current_approval_request_panel` before calling `show_next_approval_request()` breaks that method's… —— 误报原因：_reconcile_approval_requests 分支缺口静态存在，但生产调用链中 _LiveView 审批面板字段永远不会被填充，面板残留场景不可达。 反证：缺口需 _current_approval_request_panel 非空才触发。生产非交互 _LiveView 仅由 replay.py:73 创建，:125 is_event 过滤且实测 ApprovalRequest 非 event，回放不建审批面板；交互 Shell 用 _PromptL…\n3. [C1143] 原意见摘要：Only the `ToolResult` branch requests a repaint. `set_subagent_metadata()` rebuilds the tool block's cached `… —— 误报原因：进行中的子工具调用根本不在 _renderable 渲染，只有 ToolResult 完成时重建渲染，而 ToolResult 分支已调 refresh_soon，报告子调用不重绘论断不成立。 反证：_blocks.py:414-427 append_sub_tool_call/part 只写 _ongoing_subagent_tool_calls 不重建 _renderable，该字典从不被 _compose(:457) 读取；完成时 finish_sub_tool_call(:448) …\n4. [C2074] 原意见摘要：`self.cleanup()` is only called on the `QueueShutDown` and `StepInterrupted` break paths, never on abnormal e… —— 误报原因：_LiveView 生产由不经 run_soul 的 replay 创建且关闭时重入队未决审批，报告的审批挂起与丢失不成立。 反证：0.5s 取消来自 run_soul，而 Shell 活视图是 _PromptLiveView；_LiveView 只由 replay.py:73 建，replay 发完即 shutdown 并无超时 await，不经 run_soul。视图关闭时 _clear_active_view（shell…\n5. [C2075] 原意见摘要：`cleanup()` does more than reset per-step streaming state: it resolves every pending approval in `_approval_r… —— 误报原因：StepBegin 的 cleanup 确实 reject 面板字段，但生产中 _LiveView 这些面板/队列根本不会有后台审批进入，误拒场景不可达。 反证：cleanup 拒绝的字段只由 ApprovalRequest/外部 sink 填。实测 ApprovalRequest 非 event，生产唯一建 _LiveView 的 replay.py:125 过滤后不建面板且无 sink；交互 Shell 的后台审批由 prompt modal（shel…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/ui/theme.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1147] 原意见摘要：`PTKStyle.from_dict` does not parse or validate style strings eagerly; it only stores `(class_name, style_str… —— 误报原因：本环境 prompt_toolkit 3.0.52 的 Style.from_dict 会立即解析并校验样式字符串，非法颜色当场抛 ValueError 被现有守卫拦截。 反证：实测 prompt_toolkit 3.0.52 的 Style.from_dict 对 \"None\"、\"bg:bogus\"、\"fg:notacolor\" 立即抛 ValueError；\"#zzz\" 被 theme.py:26 hex 正则拦下。_is_valid_ptk_style（22-32）…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/utils/changelog.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0163] 原意见摘要：Unbracketed headings with the standard Keep a Changelog ASCII hyphen date separator (e.g. `## v0.10.1 - 2025-… —— 误报原因：仓库 CHANGELOG 与测试均不存在 `## vX - YYYY-MM-DD` 这种无括号 ASCII 连字符标题，版本查找不会失效。 反证：CHANGELOG.md 全部二级标题形如 `## [v0.6.0] — 2026-12-20`（grep `^## ` 全部是 `[vX] — date`，被 changelog.py:55-60 括号分支与 `—` 分支正确取值）；tests/utils/test_changelog.py:2…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/utils/rich/syntax.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1186] 原意见摘要：`KimoSyntax` only substitutes `KIMO_ANSI_THEME` when `theme` is omitted or `None`, and forwards any string `t… —— 误报原因：rich 15.0.0 对未知字符串 theme 不会抛 ClassNotFound，且全仓 KimoSyntax 调用点都不传 theme，所述失败与不一致均不发生。 反证：实测 .venv/bin/python：KimoSyntax('x=1','python',theme='kimo-ansi') 与 theme=KIMO_ANSI_THEME_NAME 均正常渲染无异常；inspect 显示 rich 15.0.0 的 PygmentsSyntaxTheme._…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/utils/subprocess_env.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1197] 原意见摘要：When `LD_LIBRARY_PATH` was unset before launching the frozen application, PyInstaller's bootloader sets `LD_L… —— 误报原因：前提不成立：PyInstaller 启动器只有在 LD_LIBRARY_PATH 原本已设置时才会写 *_ORIG，未设置时根本不创建 LD_LIBRARY_PATH_ORIG，因此 elif 分支的删除是正确的恢复逻辑。 反证：PyInstaller bootloader 源码（develop 分支 bootloader/src/pyi_utils_posix.c:370-420 `pyi_utils_set_library_search_path`）：`orig_library_path = pyi_getenv(va…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/web/app.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C2094] 原意见摘要：Container mode fails open to unsandboxed host execution. When KIMO_USE_CONTAINERS is enabled (e.g. docker-com… —— 误报原因：ContainerRunner 导入失败而回退的触发前提在正常安装中不成立。 反证：web/app.py:69-73 捕获导入异常；但 runner/container.py:14-35 仅导入标准库及 logger、resolve_owner_id、get_clean_env、SessionActivity、process.KimoCLIRunner 等——process 模块…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/web/im/feishu_adapter.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1261] 原意见摘要：placeholder —— 误报原因：输入内容为占位符 placeholder 且行号区间为 0-0，不包含任何可核验的缺陷论断。 反证：batch_004.json 中该条 content 仅为字符串 `placeholder`，start_line=0、end_line=0，而 feishu_adapter.py 共 220 行且第 0 行不存在；existing_code 与标题均为占位内容，无法映射到任何真实代码位置或行为主…\n2. [C2100] 原意见摘要：Loop-affinity contradiction / stranded receive tasks: this comment (and `self._loop = asyncio.get_running_loo… —— 误报原因：lark_oapi 首次导入发生在运行中的 uvicorn 循环内，SDK 模块级 loop 实际就是运行中的循环，收包任务不会被搁置。 反证：feishu_adapter.py:164 在 async start() 内局部 import lark_oapi（全 src 唯一导入点），已在 uvicorn 运行循环内；lark_oapi/ws/client.py:35 的 get_event_loop() 返回该运行中循环（实测协程内 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/wiki/initialize.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C2116] 原意见摘要：Metadata migrations run and commit `manifest.json` without any cross-thread/cross-process serialization and w… —— 误报原因：当前代码中元数据迁移循环不可达，所描述的未加锁迁移写入路径无法被执行。 反证：initialize.py:44 _METADATA_MIGRATIONS 为空字典，paths.py:8 WIKI_SCHEMA_VERSION = 1。L147 while 循环只有 schema_version != 1 进入，且 L150-152 用 .get 取不到就抛 Unsuppor…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/wiki/manager.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1307] 原意见摘要：`_with_source` uses the full `model_dump_json` (including `content_hash`) as the deduplication key, which has… —— 误报原因：论断与代码相反：_with_source 明确同时写入 candidate.sources 与每个 page.sources（docstring “to a candidate and each of its pages”）；且即使页面 sources 为空，value_gat… 反证：manager.py:740-760：_extend 同时用于 update 的 \"sources\" 与每个 change.page 的 \"sources\"。manager.py:231-236 prepare 先经 evaluate_candidate，value_gate.py:155-164…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/wiki/search.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1314] 原意见摘要：SQLite's FTS5 `trigram` tokenizer defaults to `case_sensitive=1` (case-sensitive), unlike the non-trigram fal… —— 误报原因：前提与结论均不成立：本环境 SQLite 的 FTS5 trigram 默认不区分大小写（并非 case_sensitive=1），查询 Search 可命中小写页面，与 _like_search 一致，不存在漏检或与 unicode61 回退行为不一致。 反证：实测（系统 python3 自带 sqlite3，SQLite 3.53.1）：`CREATE VIRTUAL TABLE f USING fts5(body, tokenize='trigram')` 插入 'the Search engine' 与 'the search engine' 后，…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "src/kimo_cli/wiki/triggers.py",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1323] 原意见摘要：`pending_batch` filters only on `state == 'pending'`, unlike `_pending_where`, `checkpoint_sources`, `resolva… —— 误报原因：`pending_batch` 缺少 active turn 过滤属实，但生产代码从不调用它（实际交付链路走有 active-turn 过滤的 `_pending_where`），且现有测试明确依赖其跨 turn 聚合语义，不存在所述线上抢占问题。 反证：全仓 Grep `pending_batch` 显示除 triggers.py:614 定义外仅出现在 tests/ 下；`kimosoul.py:1758,1765` 的交付路径调用 `undelivered_pending()`/`awaiting_reminder()`，二者走 `_pend…\n2. [C2122] 原意见摘要：`finish_turn` snapshots matching checkpoints under the lock, then releases the lock across per-checkpoint `aw… —— 误报原因：`finish_turn` 在快照与清空 `_active_root_turn_id` 之间实际上不会发生协程让出，所述并发窗口在当前单事件循环且无锁内 await 的实现下不可达。 反证：虽然 triggers.py:959-963 在锁外 await discard，但 AST 扫描确认本文件全部 23 处 `async with self._locked()` 代码块内部 Await 节点数均为 0（锁从不跨挂起点持有）；`_locked()`（1089-1095）又强制绑定单…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/agents-panel/agent-scope-bar.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1380] 原意见摘要：`agents` is not reset or associated with `sessionId` when the session changes, so the previous session's sub-… —— 误报原因：现行导航下 sessionId 只会从非空变为 null，AgentScopeBar 随之卸载重置，上一会话的 pills 不会残留。 反证：App.tsx:498-507 AgentScopeBar 位于 {sessionId && ...} 内；setSessionId 只有 App.tsx:328（handleSessionChange，调用点 418 行头部返回 null、579 行 SessionsExplorer，而 Exp…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/dual-view/dual-view.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1406] 原意见摘要：`input[0]` is cast to `Record<string, unknown>` and dereferenced without checking for null/undefined or objec… —— 误报原因：TurnBegin.user_input 经后端 Pydantic 校验，含 null/字符串元素的记录在校验阶段就被丢弃，不会进入前端，input[0] 不可能是 null。 反证：dual-view.tsx:58-63 的 p.user_input 来自 get_wire_events，该接口用 parse_wire_file_line 做 Pydantic 校验，失败的行被 continue 跳过（sessions.py:306-316）；TurnBegin.user_i…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/sessions-explorer/session-card.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1415] 原意见摘要：`LazyStats` never resets `summary` when `sessionId` changes or when `hasWire` toggles off and back on. As a r… —— 误报原因：所有 SessionCard 调用点都以 session_id+work_dir_hash 作为 React key，sessionId 变化必然触发重挂载，LazyStats 不会残留上一会话 summary。 反证：LazyStats 的 sessionId 为 `${work_dir_hash}/${session_id}`（session-card.tsx:82）。三处 SessionCard 均传 key=`${s.session_id}-${s.work_dir_hash}`（sessions-exp…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/sessions-explorer/sessions-explorer.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1418] 原意见摘要：Optimistic removal filters only by `session_id`, whereas item keys (`${s.session_id}-${s.work_dir_hash}`) and… —— 误报原因：核心前提不成立：导入会话在后端被重新分配随机 session_id，不可能与原本地会话同 session_id。 反证：vis/api/sessions.py:729-731 导入时 session_id = uuid4().hex[:16] 并新建 imported_root/<new id> 目录；761-769 行 DELETE 仅允许 work_dir_hash == \"__imported__\"；因此按 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/state-viewer/state-viewer.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C2139] 原意见摘要：Unchecked type assertions on server-supplied state can cause uncaught render crashes. `state` is typed as `Re… —— 误报原因：后端 SessionState 契约保证 additional_dirs 与 auto_approve_actions 为字符串集合/列表，且根本没有 dynamic_subagents 字段，所列举的非数组/对象元素崩溃场景无现实数据来源。 反证：session_state.py:16-33 定义 auto_approve_actions: set[str]、additional_dirs: list[str]，且模型无 dynamic_subagents 字段（全仓 grep 仅命中 state-viewer.tsx:150 自身，恒 u…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/wire-viewer/decision-path.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C2140] 原意见摘要：When `fn.arguments` is not a string (the codebase handles object-valued `arguments` elsewhere, e.g. `wire-eve… —— 误报原因：wire 的 ToolCall function.arguments 由 kosong Pydantic 模型严格限定为 str | None，组件又用 ?? \"\" 归一化空值，schema 合规数据下 args 必为字符串，不会进入 catch 赋值对象的分支。 反证：kosong/message.py:211 FunctionBody 强制 arguments: str | None（JSON 字符串），写 wire 的 ToolCall 经此校验；decision-path.tsx:101 `?? \"\"` 又兜底空值为字符串，args 必为 string。w…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/wire-viewer/turn-tree.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0246] 原意见摘要：`WireEvent.payload` is `Record<string, unknown>` from an external API, so `as string` casts do not guarantee … —— 误报原因：fn.name 与 parent_tool_call_id 均由后端 Pydantic 模型保证为 string（或 null），生产侧不会产生对象类型，所述 slice/渲染崩溃在 schema 合规数据下不可触发。 反证：turn-tree.tsx:86-87 的 fn 来自 kosong FunctionBody（message.py:209 name: str）；103 行 parent_tool_call_id 类型为 str | None（wire/types.py:352），且 runner.py:465…\n2. [C1448] 原意见摘要：`subagentMap` is cleared on every `StepBegin` and its entries are keyed by `parent_tool_call_id ?? \"\"` (line … —— 误报原因：后端唯一发送 SubagentEvent 的路径强制保证 parent_tool_call_id 非空且必带 subagent_type，每个子智能体对应独立 Agent 工具调用 ID，不会共用空键合并；按 step 分组还是代码注释明示的设计意图。 反证：src/ 仅 runner.py:476 构造 SubagentEvent，465 行遇 parent_tool_call_id 为 None 直接跳过，477-478 行必带 subagent_type，不会共用空键合并；并行子智能体父 tool_call.id 各异。子智能体在前台父工具调用期…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/wire-viewer/usage-chart.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1455] 原意见摘要：`as Record<string, number>` is only a compile-time assertion and does not validate runtime payload values (no… —— 误报原因：线协议在服务端读取时已用 Pydantic `TokenUsage` 强校验，非数字字符串和 NaN 无法到达前端累加逻辑。 反证：实测 `TokenUsage(input_other=\"unknown\")` 和 `float(\"nan\")` 均抛 `ValidationError`（`\"12\"` 被转为 int）。vis 接口 `sessions.py:311` 经 `parse_wire_file_line`（`wire/…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/features/wire-viewer/wire-event-card.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1465] 原意见摘要：Tool arguments that have already been parsed into an object (explicitly supported by `getSummary`, and possib… —— 误报原因：误报：wire 上的 ToolCall.arguments 恒为字符串或 null，不存在“已解析成对象”的生产者，JSON.parse 不会收到对象，falsy 0/false 也不可能出现。 反证：packages/kosong/src/kosong/message.py:206-212 FunctionBody.arguments: str | None；wire 直接转发 kosong 的 ToolCall（src/kimo_cli/soul/kimosoul.py:1978-1992 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "vis/src/lib/api.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1480] 原意见摘要：ConcurrencyLimiter allows barging and can push woken waiters to the back of the queue (starvation). When a ta… —— 误报原因：误报：resolve() 立即把被唤醒 waiter 的继续排入微任务队列，同一 FIFO 队列中更晚入队的新 run() 只能排在其后并进入 while 入队，barging/饥饿不成立；实测并发上限与 FIFO 均保持。 反证：vis/src/lib/api.ts:12-23 实现；微任务 FIFO 决定 finally 里 running-- 之后没有任何 job 能插到 waiter 继续之前去观察 running<max。node 实测同实现（max=2，一边微任务密集调用 run、一边 6 个 2ms 延时任务）…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ai-elements/code-block.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1500] 原意见摘要：`copyText` (and therefore `CodeBlockContext` consumed by Copy, Download, and HTML Preview, as well as the unh… —— 误报原因：复制/下载/回退渲染使用原始 `code` 而非 `sanitizedCode` 是项目测试明确断言的设计契约，不是遗漏。 反证：`code-block.f01.r2.test.tsx` 用例 `\"copies the original unmodified code even when line-number prefixes are stripped\"` 渲染 `<CodeBlock code={raw} />` 并断言…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ai-elements/message.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1521] 原意见摘要：`canPreview` marks every `text/*` URL as previewable, but this handler only populates `textContent` for `data… —— 误报原因：主路径不可达、其余断言也不成立：(a) 文本类附件永远以 data: URL 到达前端 —— 后端 process.py:1448-1455 对 ext∈_TEXT_EXTENSIONS 或 mime 以 text/ 开头一律产出 <document>，前端 useSessio… 反证：src/kimo_cli/web/runner/process.py:1448-1461；web/src/hooks/useSessionStream.ts:280-289、1183-1194、1278-1296、1354-1368；web/src/components/ai-elements/m…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ai-elements/prompt-input.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1531] 原意见摘要：Tracking in-flight conversions in a Set is not sufficient when the same blob URL is converted by overlapping … —— 误报原因：模块级 convertingBlobUrls 集合不会造成跨实例撤销仍被引用的 URL：每个附件 URL 均由组件内部 URL.createObjectURL 新生成且唯一，公开 API 无法让两个实例共享同一 blob URL，且延迟撤销是有意设计。 反证：prompt-input.tsx:108-110 注释明确说明该全局集合是为了保护进行中的 fetch() 不被中途 remove/clear 撤销，属于跨实例统一的在途转换保护（合理设计）。附件只能经 provider add（345 行 URL.createObjectURL(file)）或 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ai-elements/tool.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1561] 原意见摘要：`hasOutput` uses truthiness on `ToolUIPart[\"output\"]`, which drops valid falsy JSON outputs such as `0` and `… —— 误报原因：实际数据流中 output 只可能是 string 或 undefined，不存在 0/false/true 这类 falsy 值，truthiness 判断与类型契约一致；意见依据的是 AI SDK 的泛型 unknown 类型而非本项目真实来源。 反证：hooks/types.ts:109 output?: string；useSessionStream.ts:2319 与 2345 均写 output: outputStr || undefined 或原样字符串，outputStr 来自 2258-2263 的字符串拼接或后端 ToolRetu…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ui/diff/index.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1578] 原意见摘要：Deleted lines render `\"–\"` in the only visible line-number cell, so their old line number is never displayed … —— 误报原因：唯一生产调用方显式隐藏了行号列，用户根本看不到所述“整列破折号”，且行号隐藏是有意设计。 反证：Diff 在 src 仅被 display-content.tsx 使用，其外层容器带 `[&_td:nth-child(2)]:hidden` 并注释 `Hide line numbers column - our old/new data is just a snippet, not full…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/components/ui/diff/utils/parse.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0302] 原意见摘要：This nested ternary violates the project rule prohibiting nested ternary expressions, and duplicates the segm… —— 误报原因：嵌套三元确实存在，但仓库并不存在意见声称的禁止嵌套三元显式规则。 反证：web/src/components/ui/diff/utils/parse.ts:99 为 token 类型三向映射；web/biome.jsonc 明确 style:'off'，AGENTS.md 仅要求 biome check，src/components/ui 也被排除在 Biome 之外…\n2. [C0303] 原意见摘要：Nested ternary expression prohibited by project rules. Reuse the shared `toSegmentType` helper suggested abov… —— 误报原因：重复的两层三元类型映射不构成缺陷，项目没有所声称的禁嵌套三元规则。 反证：parse.ts:112 `token.added ? 'insert' : token.removed ? 'delete' : 'normal'` 与上行相邻、语义互斥清晰；biome.jsonc style 为 off，AGENTS.md 无禁嵌套三元条文，故‘prohibited by p…\n3. [C0304] 原意见摘要：The skip-block cursor math assumes a hunk covers `oldStart .. oldStart + oldLines - 1`, which is off by one f… —— 误报原因：意见设想的 hunk.oldLines===0 输入不会由上游 gitdiff-parser 产生，所给修复分支在当前链路不可达。 反证：上游 node_modules/gitdiff-parser/index.js:186 将 oldLines 设为 `match[3]-0 || 1`，`-U0` 的 `-5,0` 实测解析成 oldStart=5、oldLines=1；parse.ts:421 的 `hunk.oldLines=…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/admin/admin-page.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0318] 原意见摘要：Nested ternary expression (`... ? ... : models.length === 0 ? ... : ...`), which violates the project's expli… —— 误报原因：模型列表加载三态嵌套三元写法合法，项目并无禁止嵌套三元的显式规则。 反证：admin-page.tsx:659-668 是 `isLoadingModels && models.length===0 ? ... : models.length===0 ? ...` 的普通互斥分支；web/biome.jsonc style 为 off，AGENTS.md 无禁嵌套三元规…\n2. [C0319] 原意见摘要：Nested ternary expression (`isLoading && users.length === 0 ? ... : users.length === 0 ? ... : ...`), violati… —— 误报原因：用户列表三态渲染使用嵌套三元不违反任何现行项目规则。 反证：admin-page.tsx:803-817 的 `isLoading && users.length===0 ? ... : users.length===0 ? ...` 分支清晰；Biome style 规则关闭，biome check admin-page.tsx 无报错，意见所称显式禁令…\n3. [C0320] 原意见摘要：Nested ternary expression (`user.role === \"admin\" ? ... : user.role === \"user\" ? ... : ...`), violating the p… —— 误报原因：角色徽标三向文案三元没有功能缺陷，项目无禁嵌套三元契约。 反证：admin-page.tsx:845-850 admin/user/其他角色映射正确；web/biome.jsonc style:'off'，AGENTS.md 未禁止嵌套三元，提取 lookup map 只是个人风格偏好。\n4. [C0321] 原意见摘要：Nested ternary expression (`isToggling ? ... : user.is_active ? ... : ...`), violating the project's no-neste… —— 误报原因：切换状态图标的嵌套三元逻辑正确，不违反项目规则。 反证：admin-page.tsx:889-896 按 isToggling、user.is_active 选择加载/启用/禁用图标，分支互斥；Biome 检查通过且无禁嵌套三元规则，属于风格建议而非缺陷。\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/chat.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0337] 原意见摘要：If `requestId` is not found in this `messages` array, the wrapper returns normally without calling `onApprova… —— 误报原因：查找未命中在当前调用链上不可达：对话框的待审批项与回调闭包源自同一 messages 数组、同一渲染批次 反证：approval-dialog.tsx:203-219 pendingApproval 由 messages 中 variant===\"tool\" && toolCall.approval 的首项派生；chat.tsx:270-283 的 handleDialogApprovalResponse …\n2. [C1656] 原意见摘要：`pendingApprovalMap` only drives child `disabled` props; neither this handler nor `handleQuestionResponse` ch… —— 误报原因：重复请求在 hook 层有同步 submitted 守卫，且 ChatWorkspace.onApprovalResponse 实际就是 respondToApproval，不会发出两次请求 反证：web/src/hooks/useSessionStream.ts:3632-3678 respondToApproval：取到 pending 后立即 `if (pending.submitted) return;`，ws.send 同步成功后置 pending.submitted = true…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/components/activity-status-indicator.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1661] 原意见摘要：Extracting the tool name by splitting `title` on the first colon is brittle and mishandles real inputs: - In … —— 误报原因：实际流式 title 就是不含冒号的原始工具名，按首个冒号切分对其原样返回不造成破坏，主要危害论断不成立。 反证：useSessionStream.ts:2185（历史 :3721 同）的 title 赋自 toolCall.function.name，ToolHeader 也直接拿 title 当工具名查表（tool.tsx:172）。函数工具名不含冒号，真实输入 colonIndex 为 -1，:210 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/components/approval-dialog.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0343] 原意见摘要：This label uses a nested ternary expression, as do the `approve_for_session` and `reject` button labels immed… —— 误报原因：按钮三态标签嵌套三元写法正确，意见声称的项目显式禁令并不存在。 反证：approval-dialog.tsx:545-581 的 approve/session/reject 标签均为 approvalPending ? ... : wikiApproval ? ... : ...，分支互斥清晰；web/biome.jsonc style:'off' 且检查通过，A…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/components/collapse-scroll-anchor.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1682] 原意见摘要：`anchorToggle` captured `element` up front (and found `scroller` and `measurement` from it), but `tick` re-re… —— 误报原因：anchorRef 与 stop 绑定在同一 hook 实例上，虚拟列表回收时组件卸载会清 ref 并调用 stop，ref 不会在动画期间指向别的块。 反证：collapse-scroll-anchor.ts:100 的 anchorRef 每组件实例独立（assistant-message.tsx:122-123、456-457 分别为每个块创建）；104 行 `useEffect(() => () => stopRef.current?.(), […\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/components/question-dialog.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1695] 原意见摘要：`onQuestionDismiss` is typed `(requestId: string) => void`, so `await onQuestionDismiss!(...)` awaits `undefi… —— 误报原因：唯一接线的 dismiss 是同步操作并立即卸载对话框，不存在所称未捕获异步 rejection 逃逸 try/catch 或持续重复点击窗口。 反证：question-dialog.tsx:305-315 handleDismiss 用 try { await onQuestionDismiss!(...) } catch 包裹。chat-workspace-container.tsx:604-607 与 useSessionStream.ts…\n2. [C1696] 原意见摘要：Multi-select answers are serialized in `getCurrentAnswer` by joining option labels and free-text `otherText` … —— 误报原因：按 split(', ') 还原多选的 fallback 被 savedSelectionsRef 完全遮蔽，正常会话内不可达，且已有测试专门锁定含逗号选项的完整还原。 反证：question-dialog.tsx:154-160 restoreForQuestion 先查 savedSelectionsRef.current.get(index)，命中即 return，只有未命中才走 164-167 行 answers[...].split(', ')。全文件仅 3 …\n3. [C2185] 原意见摘要：`disableActions` and `canDismiss` only track external `pendingQuestionMap[questionId]`, ignoring local in-fli… —— 误报原因：唯一生产调用方 chat.tsx 在提交 await 前同步把 pendingQuestionMap 置 true，提交期间控件与键盘已被禁用；dismiss 同步完成并卸载对话框。 反证：chat.tsx:388 传给 QuestionDialog 的是 handleQuestionResponse（285-308 行）：在任何 await 前同步 setPendingQuestionMap(requestId: true)，React 离散事件提交后下一 render 即使 qu…\n4. [C2186] 原意见摘要：Two issues in this block: 1. State divergence from in-flight guard ordering: `if (submittingRef.current) retu… —— 误报原因：在途提交期间 disableActions/questionPending 已同步置位拦截后续操作，submittingRef 检查顺序无可触发的状态分叉；错误 toast 已由唯一调用方展示。 反证：chat.tsx:285-308 handleQuestionResponse 在 await 前同步 setPendingQuestionMap(true)，同一离散事件结束后 question-dialog.tsx 的 disableActions 立即为 true（213 行 advance…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/components/virtualized-message-list.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1701] 原意见摘要：The pending trailing diagnostic timer is only cleared on unmount (`[]` deps). Because this component's outer … —— 误报原因：生产唯一调用方中 sessionId 与 conversationKey 同源派生自 selectedSessionId，sessionId 变化必然导致外层 key 变化并重挂载子组件，计时器清理与 ref 重置都会随卸载执行，不会跨会话串数据。 反证：chat-conversation.tsx:110 conversationKey=selectedSessionId?`session:${selectedSessionId}`:'empty'，:351 conversationKey={conversationKey}、:353 sessio…\n2. [C1708] 原意见摘要：Passing `previousMessage` and `nextMessage` as whole message objects defeats `React.memo` on `MessageListItem… —— 误报原因：相邻行 MessageListItem 虽因邻居对象引用变化而重渲染，但论断中「re-parse markdown on every token」不成立：AssistantMessage 内部 useMemo 对邻居未变的 message 直接复用同一 JSX 子树，且 Mes… 反证：assistant-message.tsx:65-102 非 memo 但 :74-99 useMemo 依赖 message 等 props 并直接返回缓存 JSX（元素引用不变时 React 跳过子树协调）；message.tsx:516-546 MessageResponse memo 比较…\n3. [C2188] 原意见摘要：Persisting `window.location.href` in the diagnostic payload can leak the live auth bearer token into `ui-diag… —— 误报原因：App 启动在 useAuth 之前就执行 consumeAuthTokenFromUrl 剥离 URL 中的 ?token= 并写入 localStorage，异常诊断 POST 发生在挂载后很久；getAuthHeader 的 URL 兜底只是 fallback 而非唯一剥… 反证：App.tsx:88-92 启动阶段调用 consumeAuthTokenFromUrl 并 setAuthToken；auth.ts:45-52 consumeAuthTokenFromUrl 立即 history.replaceState 删除 token 参数；App.test.tsx:39…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/message-output-time.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1717] 原意见摘要：`date.toISOString()` throws an uncaught `RangeError: Invalid time value` if `completedAt` is `NaN`, `Infinity… —— 误报原因：completedAt 在真实数据链路中不可能为 NaN/Infinity/越界，所述可达路径不成立。 反证：useSessionStream.ts:3530-3533 的 message 来自 WS 帧的 JSON.parse（JSON 规范不允许 NaN/Infinity）；服务端 JSONRPCEventMessage.timestamp 为 time.time()（src/kimo_cli/wir…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/chat/message-search-dialog.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1727] 原意见摘要：`JSON.stringify` runs unguarded during render: it throws synchronously on circular references or `BigInt` val… —— 误报原因：所称循环引用/BigInt 崩溃或 `undefined` 文本路径在实际数据流中不可达：1）`toolCall.input` 由 `useSessionStream.ts:2211-2215,2239`（`JSON.parse(tc.arguments)`，解析失败则回退为字… 反证：所称循环引用/BigInt 崩溃或 `undefined` 文本路径在实际数据流中不可达：1）`toolCall.input` 由 `useSessionStream.ts:2211-2215,2239`（`JSON.parse(tc.arguments)`，解析失败则回退为字符串 `tc.arg…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/features/tool/components/display-content.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1772] 原意见摘要：`DisplayItemRenderer` only checks `Array.isArray(todoData.items)`, so `items: [null]` or an array containing … —— 误报原因：后端 Pydantic 契约已强制 todo 的 items 元素为非空 TodoDisplayItem（title/status 均为字符串），items:[null] 无法通过验证到达前端。 反证：kosong DisplayBlock 按 type 分发到 Pydantic 子类 model_validate（tooling/__init__.py:251）；TodoDisplayBlock（display.py:37-42）要求 `items: list[TodoDisplayItem]…\n2. [C1773] 原意见摘要：Truthy `shellData.command` is not necessarily a string: a truthy number or object passes this check and is fo… —— 误报原因：shell 类型 DisplayBlock 由 Pydantic ShellDisplayBlock 强制 command 为 str，truthy 非字符串 command 无法经后端到达该分支。 反证：kimo_cli/tools/display.py:44-49 ShellDisplayBlock 强制 `command: str`；DisplayBlock 校验器对注册 type \"shell\" 走 model_validate。实测 `command:123` 的 shell displa…\n3. [C2199] 原意见摘要：`image.original` comes from tool/search output and is assigned directly to `href` without scheme validation. … —— 误报原因：React 19 会在设置 <a href> 时内置 sanitizeURL 拦截 javascript: 协议，点击不会执行攻击者脚本，声称的同源脚本执行不成立。 反证：package.json 用 react ^19.2.0；react-dom-client 的 sanitizeURL（dev 3166-3169、prod 1410-1414 行）在 href 写入前（20002-20003 行）把匹配 isJavaScriptProtocol 正则的 URL …\n4. [C2200] 原意见摘要：`item.link` is untrusted tool output and is used directly as `href` here and again in the title anchor below.… —— 误报原因：item.link 作为 <a href> 已被 React 19 的 sanitizeURL 中和 javascript: 协议，点击执行任意同源脚本的高危结论不成立。 反证：display-content.tsx:223/243 两处 `<a href={item.link}>` 经 React DOM 设置 href；react-dom-client（dev 19976-20003 行）对 href 调 sanitizeURL，正则覆盖大小写/制表符/换行混淆的 j…\n5. [C2201] 原意见摘要：`chunk.url` comes from search tool output and is passed straight to `href`. `rel=\"noopener noreferrer\"` preve… —— 误报原因：chunk.url 直接放入 <a href> 时 javascript: 协议会被 React 19 sanitizeURL 重写为抛错占位，不构成所声称的点击执行脚本漏洞。 反证：display-content.tsx:275 `<a href={chunk.url}>` 走 React href 属性写入；react-dom-client（dev 3166-3169、20002-20003 行；prod 1413 行）统一用 sanitizeURL 将 javascrip…\n6. [C2202] 原意见摘要：`chunk.page.url` is untrusted search-result data assigned directly to `href`, allowing dangerous schemes such… —— 误报原因：chunk.page.url 绑定到 <a href> 同样受 React 19 href sanitizeURL 保护，javascript: 点击执行脚本的说法被库行为否定。 反证：display-content.tsx:348 `<a href={chunk.page.url}>` 的 href 同样经 React sanitizeURL 处理；isJavaScriptProtocol 正则（react-dom-client:25135）覆盖控制字符与换行变体并替换为固定 …\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/hooks/useImBridge.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1803] 原意见摘要：`approvePending` and `dismissPending` mutate the pending list and whitelist, neither of which is part of `ImC… —— 误报原因：核心论断（GET /channels 失败会导致 approvePending/dismissPending 抛错、调用方误报并跳过 loadPending）不成立：refresh() 内部自带 try/catch，永不抛出。 反证：web/src/hooks/useImBridge.ts:117-133 refresh() 在 catch 内 setError(message) 后结束，无 rethrow；approvePending:L200-210、dismissPending:L211-221 只 await imFe…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/hooks/useSessionStream.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [R011] 原意见摘要：`innerPayload` is `unknown` cast to a structural type without runtime checks, and `tr.return_value.output` (p… —— 误报原因：setMessages updater 确实包裹了这些访问、代码也确实用了类型断言而非运行时校验，但报告设想的缺 return_value、output 含 null 等畸形 ToolResult 无法通过服务端 Wire pydantic 反序列化校验到达前端；且部分被点名的… 反证：web/src/hooks/useSessionStream.ts:1644 的 setMessages((prev) => {...}) 确实包到 :1770-1775（React render 阶段执行，不在 :3541 的 try/catch 内），这一点属实。但触发输入来自服务端 Wire…\n2. [R012] 原意见摘要：When an approval request is delivered twice (e.g. first as a JSON-RPC `\"request\"` carrying `message.id` as `r… —— 误报原因：R012 假设重复 ApprovalRequest 会以 undefined rpcId 覆盖原值并导致后续响应无法被服务端关联；实际 JSON-RPC request 分支永远传入非空 rpcId，且即使 rpcId 为 undefined，回退的 requestId 也正好… 反证：web/src/hooks/useSessionStream.ts:3505-3509 的 method==='request' ApprovalRequest 分支传的是 `message.id ?? (approvalEvent.payload.id as string | number)`，…\n3. [R013] 原意见摘要：Same `rpcId` clobbering risk as `ApprovalRequest`: a duplicate delivery via wire `\"event\"` calls `processEven… —— 误报原因：R013 关于重复 QuestionRequest 把 rpcId 覆盖为 undefined 从而使响应 id 不再匹配服务端 JSON-RPC id 的担忧不成立：request 分支传入的 rpcId 不会为 undefined，且兜底 requestId 与服务端 JS… 反证：web/src/hooks/useSessionStream.ts:3518-3522 对 method==='request' 的 QuestionRequest 调用 processEvent 时传 `message.id ?? (questionEvent.payload.id as str…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/api/apis/AdminApi.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1823] 原意见摘要：FastAPI 422 validation errors return `detail` as an array of `{ loc, msg, type }` objects (see `HTTPValidatio… —— 误报原因：所指触发路径不成立：createUser/updateUser 的所有校验失败都由后端 HTTPException(400, detail=str) 返回字符串，前端在发请求前也校验了字段，422 数组形态从该客户端不可达。 反证：src/kimo_cli/web/api/admin.py:144-188（role/password 为空/密码强度/用户名空 → 400 字符串 detail，重复用户名 409；PasswordTooLong/ValueError → 400 str）、:198-253 同理；CreateU…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/api/apis/AdminEvolutionApi.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0440] 原意见摘要：`limit` is passed straight into `JSON.stringify` without validation. If a caller passes `NaN` or `Infinity` (… —— 误报原因：误报：runVerify 唯一调用方用固定 Select 选项（[1,3,5]）传入 limit，不会出现 NaN/Infinity/小数/非正数，「未解析的数字输入框」触发条件不存在。 反证：admin-evolution-panel.tsx:77 `const VERIFY_LIMITS = [1, 3, 5];`，873-885 行用 <Select> 仅能从 VERIFY_LIMITS 选择，686 行 `runVerify(verifyTarget.id, Number(ver…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/api/apis/SessionsApi.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C0451] 原意见摘要：Because `UploadSessionFileApiSessionsSessionIdFilesPostRequest.file` is typed as `Blob` (not `File`), callers… —— 误报原因：纯 Blob 调用的场景在本仓库不存在：唯一调用链把参数声明并构造成具名 File，FormData.append 会使用 File.name。 反证：useSessions.ts:98-100 与 1005-1008 把参数声明为 `file: File`；真实调用点 chat-workspace-container.tsx:381-385 用 `new File([blob], filePart.filename ?? \"unnamed_fi…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/api/apis/index.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1840] 原意见摘要：This barrel is re-exported by `web/src/lib/api/index.ts`, but it omits 8 sibling API modules that exist in th… —— 误报原因：apis/index.ts 是生成器桶文件，被遗漏的 8 个模块全是手写 API（无生成头、自带 fetch 实现），本就不属于生成产物，不存在“漏导出”。 反证：AdminApi/AdminEvolutionApi/AdminMcpApi/AdminSkillsApi/AdminWikiApi/AuthApi/BrandingApi/SystemApi 首行即为 `import { getAuthHeader } from \"../../auth\"` 等手…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/apiClient.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C2211] 原意见摘要：TypeScript narrowing makes this a compile error (`tsc -b`, i.e. `typecheck` and `build`). Even though `err` c… —— 误报原因：核心论断（TS2339 导致 tsc -b 编译失败）经实测不成立；err 来自 Array.isArray 推断的 any[]，回调参数为 any，访问 err.loc 合法。 反证：在 OpenKimo/web 执行 `node_modules/.bin/tsc -b --noEmit --force`（TS 5.9.3）退出码 0、零错误输出，证明 build/typecheck 不被 apiClient.ts 阻断。将第16-27行函数原样复制为独立片段用 `tsc --…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/lib/translate-backend.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1865] 原意见摘要：Exact-match lookups silently fail whenever `raw` contains a `.` (e.g. a sentence ending in a period like `\"In… —— 误报原因：误报：i18next 默认 ignoreJSONStructure=true，扁平键即使含点号也能命中，实测带点的 exact 键可正确取到值。 反证：web/src/i18n/index.ts:96-119 未设 keySeparator/ignoreJSONStructure；web/node_modules/i18next/dist/cjs/i18next.js:313-315 默认 ignoreJSONStructure=true，:35…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/plugins/PluginSystemProvider.tsx",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1869] 原意见摘要：Neither `unregister` nor the cleanup returned by `register` retires an already-active overlay or clears its p… —— 误报原因：当前调用链中 unregister 无任何调用方，register 清理函数触发卸载时已由 setActiveSessionId(null) 同步清空全部 slot 与定时器。 反证：Grep unregister( 在 web/src 无调用点。register 唯一使用处 chat-workspace-container.tsx:132-143 的 effect 在 setActiveSessionId effect（:115-118）之后声明；卸载按序先跑 setActi…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/plugins/builtins/once-per-turn.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1877] 原意见摘要：`played()` marks the turn as done unconditionally, even when no animation is currently active in this turn (`… —— 误报原因：played() 的唯一调用方依赖 blockFor 先成功，且 turn:begin 会立刻替换插件槽卸载 ThinkingScene，'旧回合迟到的 played() 压过新回合' 的路径不可达。 反证：once-per-turn.ts:24-30 中 played() 由 ThinkingAnimationPlugin.tsx:378 的 dismiss 回调调用，该回调只赋给由 blockFor(...) 返回非 null 后才渲染的 ThinkingScene（:372-381），此时 fi…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    },
+    {
+      "path": "web/src/plugins/registry-store.ts",
+      "rule": "以下问题已人工核验为误报（2026-12-25 全量扫描核验），审查本文件时禁止再次报告：\n1. [C1880] 原意见摘要：URL validation errors here are inconsistent and unlocalized compared to the rest of `importPluginFromUrl`: 1.… —— 误报原因：唯一调用方在调用前已用同一 new URL 与协议规则预校验拦截，且外层 try/catch 专门把协议错误前缀翻译为本地化文案，两条用户可见问题均被阻断。 反证：唯一调用点 admin-plugins-panel.tsx:102-105 先用 isAllowedPluginUrl（61-74 行 try/catch 同一 new URL 及相同协议规则）预拦截并给本地化报错；108-119 行 catch 又把 startsWith('Plugin URL…\n（说明：本规则只豁免上述已核验的误报模式；同一文件里出现的新问题仍须正常报告。）",
+      "merge_system_rule": true
+    }
+  ]
+}
