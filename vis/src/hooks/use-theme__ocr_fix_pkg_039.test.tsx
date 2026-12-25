@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // @ts-ignore -- vitest is supplied by the external test runner (web/node_modules); vis has no vitest dep
 import { act, createElement } from "react";
 // @ts-ignore -- vitest is supplied by the external test runner (web/node_modules); vis has no vitest dep
