@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import os
 import shlex
+import signal
 import textwrap
 from argparse import ArgumentParser
 from typing import Literal
@@ -25,30 +27,100 @@ class BashTool(CallableTool2[BashToolParams]):
     description: str = "Execute a bash command."
     params: type[BashToolParams] = BashToolParams
     timeout: float = 60.0
+    max_output_bytes: int = 64 * 1024
+    """Upper bound on how many bytes of stdout and stderr are kept per stream."""
+
+    @staticmethod
+    async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> tuple[bytes, bool]:
+        """Drain a pipe without buffering more than `limit` bytes in memory."""
+        kept = bytearray()
+        truncated = False
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                break
+            room = limit - len(kept)
+            if room > 0:
+                kept.extend(chunk[:room])
+            if len(chunk) > max(room, 0):
+                truncated = True
+        return bytes(kept), truncated
+
+    @classmethod
+    async def _collect(
+        cls, proc: asyncio.subprocess.Process, limit: int
+    ) -> tuple[bytes, bool, bytes, bool]:
+        stdout_task = asyncio.create_task(cls._read_bounded(proc.stdout, limit))  # type: ignore[arg-type]
+        stderr_task = asyncio.create_task(cls._read_bounded(proc.stderr, limit))  # type: ignore[arg-type]
+        try:
+            (stdout, stdout_truncated), (stderr, stderr_truncated) = await asyncio.gather(
+                stdout_task, stderr_task
+            )
+            await proc.wait()
+        finally:
+            for task in (stdout_task, stderr_task):
+                if not task.done():
+                    task.cancel()
+            for task in (stdout_task, stderr_task):
+                with contextlib.suppress(BaseException):
+                    await task
+        return stdout, stdout_truncated, stderr, stderr_truncated
+
+    @staticmethod
+    async def _kill(proc: asyncio.subprocess.Process, timeout: float = 2.0) -> None:
+        """Kill the whole process group/session and reap it with a bounded wait."""
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        # Never wait unboundedly for EOF: descendants may still hold the pipes.
+        with contextlib.suppress(TimeoutError, Exception):
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
 
     async def __call__(self, params: BashToolParams) -> ToolReturnValue:
         # Execute directly without a shell to avoid shell-operator injection.
         # Never inherit the REPL's stdin, and bound runtime so blocking commands
         # cannot hang the agent loop.
+        try:
+            args = shlex.split(params.command)
+        except ValueError as e:
+            return ToolError(
+                output="",
+                message=f"Invalid command: {e}",
+                brief="Invalid command.",
+            )
+        extra: dict[str, bool] = {"start_new_session": True} if os.name == "posix" else {}
         proc = await asyncio.create_subprocess_exec(
-            *shlex.split(params.command),
+            *args,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **extra,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
+            stdout, stdout_truncated, stderr, stderr_truncated = await asyncio.wait_for(
+                self._collect(proc, self.max_output_bytes), timeout=self.timeout
+            )
         except TimeoutError:
-            proc.kill()
-            await proc.communicate()
+            await self._kill(proc)
             return ToolError(
                 output="",
                 message=f"Command timed out after {self.timeout} seconds",
                 brief="Bash command timed out.",
             )
-        stdout_text = stdout.decode().strip()
-        stderr_text = stderr.decode().strip()
+        except asyncio.CancelledError:
+            # The tool task was cancelled (Ctrl+C, a sibling failure...): the
+            # child must not keep running detached from the cancelled turn.
+            await self._kill(proc)
+            raise
+        stdout_text = stdout.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr.decode("utf-8", errors="replace").strip()
         output_text = "\n".join(filter(None, [stdout_text, stderr_text]))
+        if stdout_truncated or stderr_truncated:
+            note = f"[output truncated to {self.max_output_bytes} bytes per stream]"
+            output_text = f"{output_text}\n{note}" if output_text else note
         if proc.returncode == 0:
             return ToolOk(output=output_text)
         else:
@@ -102,10 +174,24 @@ async def agent_loop(chat_provider: ChatProvider, toolset: Toolset):
 
 
 def tool_result_to_message(result: ToolResult) -> Message:
+    return_value = result.return_value
+    content = return_value.output
+    message = return_value.message
+    if isinstance(content, str):
+        if return_value.is_error:
+            # Providers only serialize `content`, so without an explicit marker a
+            # failure that carries its explanation in `message` (timeouts, missing
+            # files, malformed arguments...) looks like an empty success.
+            if message and message not in content:
+                content = f"[error] {message}" + (f"\n{content}" if content else "")
+            elif not content:
+                content = "[error]"
+        elif not content and message:
+            content = message
     return Message(
         role="tool",
         tool_call_id=result.tool_call_id,
-        content=result.return_value.output,
+        content=content,
     )
 
 
@@ -172,4 +258,5 @@ async def main():
     await agent_loop(chat_provider, toolset)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

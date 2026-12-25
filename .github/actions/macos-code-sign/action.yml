@@ -41,6 +41,23 @@ inputs:
 runs:
   using: composite
   steps:
+    # Composite action inputs cannot be an enum, and every real step below is
+    # gated on an exact `inputs.mode` match — so an unknown value (a typo such
+    # as `notarise`) used to skip everything and still report success. Reject
+    # it up front instead of silently doing nothing.
+    - name: Validate mode input
+      shell: bash
+      env:
+        SIGNING_MODE: ${{ inputs.mode }}
+      run: |
+        case "$SIGNING_MODE" in
+          import|sign|notarize|cleanup) ;;
+          *)
+            echo "::error::Invalid 'mode' input: '${SIGNING_MODE}' (expected import | sign | notarize | cleanup)"
+            exit 1
+            ;;
+        esac
+
     - name: Import signing certificate
       if: inputs.mode == 'import'
       shell: bash
@@ -50,8 +67,11 @@ runs:
         KEYCHAIN_PASSWORD: actions
       run: |
         set -euo pipefail
+        umask 077
         cert_path="${RUNNER_TEMP}/certificate.p12"
         echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
+        # Remove the exported private key even when the import fails midway.
+        trap 'rm -f "$cert_path"' EXIT
 
         # A throwaway keychain, so the runner's default keychain is untouched and
         # cleanup can delete everything the job created.
@@ -68,9 +88,12 @@ runs:
         security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" \
           "$keychain_path" > /dev/null
 
+        # `|| true`: with `pipefail`, a certificate without a Developer ID
+        # identity makes grep exit 1 and `set -e` would abort the step right
+        # here, making the explicit check below (and its diagnostics) dead code.
         IDENTITY=$(security find-identity -v -p codesigning "$keychain_path" \
           | grep "Developer ID Application" | head -1 \
-          | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p')
+          | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p' || true)
         if [[ -z "$IDENTITY" ]]; then
           echo "::error::No 'Developer ID Application' identity in the imported certificate"
           security find-identity -v -p codesigning "$keychain_path"
@@ -114,6 +137,8 @@ runs:
         set -euo pipefail
         key_path="${RUNNER_TEMP}/AuthKey.p8"
         echo "$APPLE_NOTARIZATION_KEY_P8" | base64 --decode > "$key_path"
+        # A failed notarization must not leave the private key behind.
+        trap 'rm -f "$key_path"' EXIT
 
         # notarytool accepts a .zip or .dmg; anything else is zipped first.
         case "$TARGET" in
@@ -125,29 +150,55 @@ runs:
         esac
 
         echo "Submitting $(basename "$submit_path") for notarization..."
+        # Capture stdout (the JSON result) and stderr (diagnostics/warnings)
+        # separately: `2>&1` mixed stderr into what is parsed as JSON.
+        err_path="${RUNNER_TEMP}/notarytool.err"
+        set +e
         result=$(xcrun notarytool submit "$submit_path" \
           --key "$key_path" \
           --key-id "$APPLE_NOTARIZATION_KEY_ID" \
           --issuer "$APPLE_NOTARIZATION_ISSUER_ID" \
-          --wait --timeout 30m --output-format json 2>&1) || true
+          --wait --timeout 30m --output-format json 2>"$err_path")
+        submit_rc=$?
+        set -e
         echo "$result"
+        if [[ -s "$err_path" ]]; then
+          echo "notarytool stderr:" >&2
+          cat "$err_path" >&2
+        fi
+        rm -f "$err_path"
 
-        status=$(echo "$result" | grep -o '"status":"[^"]*"' | cut -d'"' -f4 || echo unknown)
+        # `notarytool --output-format json` is Foundation pretty-printed JSON
+        # (`"status" : "Accepted"` with spaces around the colon), so fixed
+        # grep patterns like '"status":"' never match. Parse the JSON for
+        # real and print `<status>\n<id>`.
+        parsed=$(printf '%s' "$result" | python3 -c 'import json, sys; data = json.load(sys.stdin); data = data if isinstance(data, dict) else {}; print(data.get("status") or "unknown"); print(data.get("id") or "")' 2>/dev/null || printf 'unknown\n\n')
+        status=$(printf '%s\n' "$parsed" | sed -n '1p')
+        submission_id=$(printf '%s\n' "$parsed" | sed -n '2p')
         if [[ "$status" != "Accepted" ]]; then
-          submission_id=$(echo "$result" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 || true)
           if [[ -n "$submission_id" ]]; then
             xcrun notarytool log "$submission_id" --key "$key_path" \
               --key-id "$APPLE_NOTARIZATION_KEY_ID" \
               --issuer "$APPLE_NOTARIZATION_ISSUER_ID" || true
           fi
-          echo "::error::Notarization status: $status"
+          echo "::error::Notarization status: $status (notarytool exit code: $submit_rc)"
           exit 1
         fi
 
-        # Stapling attaches the ticket so Gatekeeper works offline.
-        xcrun stapler staple "$TARGET"
+        # Stapling attaches the ticket so Gatekeeper works offline. `stapler`
+        # only understands bundle/package formats (.app/.dmg/.pkg): a .zip or a
+        # bare Mach-O binary cannot carry a ticket, and stapling those failed
+        # the whole step after a long successful notarization.
+        staple() {
+          local target="$1"
+          case "$target" in
+            *.app|*.dmg|*.pkg) xcrun stapler staple "$target" ;;
+            *) echo "Skipping stapling for $(basename "$target"): not a stapleable bundle/package format." ;;
+          esac
+        }
+        staple "$TARGET"
         if [[ -n "$STAPLE_PATH" ]]; then
-          xcrun stapler staple "$STAPLE_PATH"
+          staple "$STAPLE_PATH"
         fi
         rm -f "$key_path"
 
@@ -169,6 +220,11 @@ runs:
       if: always() && inputs.mode == 'cleanup'
       shell: bash
       run: |
-        if [[ -n "${APPLE_KEYCHAIN_PATH:-}" && -f "${APPLE_KEYCHAIN_PATH}" ]]; then
-          security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
+        # APPLE_KEYCHAIN_PATH is only exported at the end of a *successful*
+        # import, so an import that fails halfway left the unlocked keychain
+        # behind. Fall back to the path the import step always uses.
+        keychain_path="${APPLE_KEYCHAIN_PATH:-${RUNNER_TEMP}/signing.keychain-db}"
+        if [[ -f "$keychain_path" ]]; then
+          security delete-keychain "$keychain_path" || true
         fi
+        rm -f "${RUNNER_TEMP}/certificate.p12" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/notarytool.err"

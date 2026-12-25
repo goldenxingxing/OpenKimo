@@ -29,9 +29,17 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from kimo_cli.utils.logging import logger
+
+try:  # POSIX advisory lock for cross-process snapshot-map updates
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 _GIT_IDENTITY = [
     "-c",
@@ -43,6 +51,10 @@ _GIT_IDENTITY = [
 ]
 
 _SNAPSHOT_TAG = "kimo-checkpoint"
+
+# Written inside .git only when this class itself initialised the repository, so
+# a restarted/forked instance can tell its own repo from a user's.
+_OWNERSHIP_MARKER = "kimo-checkpoints.owner"
 
 
 class FsCheckpointer:
@@ -60,26 +72,100 @@ class FsCheckpointer:
         self._usable: bool | None = None
         """Lazy tri-state: None = not probed yet; False = disabled."""
         self._managed_repo = False
+        # Serialises the one-time probe so a concurrent caller awaits the real
+        # outcome instead of observing a transient value.
+        self._probe_lock = asyncio.Lock()
 
-    def _load_snapshots(self) -> None:
+    @property
+    def _ownership_marker(self) -> Path:
+        return self._workspace / ".git" / _OWNERSHIP_MARKER
+
+    def _read_snapshot_file(self) -> dict[int, str]:
+        """Read the persisted map, skipping malformed entries one by one."""
         try:
             raw = json.loads(self._snapshot_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._snapshots.update({int(k): v for k, v in raw.items() if isinstance(v, str)})
-        except (OSError, ValueError, TypeError):
-            # No file yet, or a corrupted one: an empty map is the same
-            # fail-open behaviour as a missing snapshot.
-            pass
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError) as e:
+            # A file we cannot read is the same fail-open behaviour as a missing
+            # snapshot, but it must not be silent: the mappings are lost.
+            logger.warning(
+                "Ignoring unreadable filesystem snapshot map {path}: {error}",
+                path=self._snapshot_file,
+                error=e,
+            )
+            return {}
+        if not isinstance(raw, dict):
+            logger.warning(
+                "Ignoring malformed filesystem snapshot map {path}",
+                path=self._snapshot_file,
+            )
+            return {}
+        snapshots: dict[int, str] = {}
+        for key, value in raw.items():
+            if not isinstance(value, str):
+                continue
+            try:
+                snapshot_id = int(key)
+            except (TypeError, ValueError):
+                logger.warning("Ignoring malformed filesystem snapshot key {key!r}", key=key)
+                continue
+            snapshots[snapshot_id] = value
+        return snapshots
 
-    def _save_snapshots(self) -> None:
+    def _load_snapshots(self) -> None:
+        self._snapshots = self._read_snapshot_file()
+
+    def _save_snapshots(self, snapshots: dict[int, str] | None = None) -> None:
+        snapshots = self._snapshots if snapshots is None else snapshots
         try:
             self._snapshot_file.parent.mkdir(parents=True, exist_ok=True)
-            self._snapshot_file.write_text(
-                json.dumps({str(k): v for k, v in self._snapshots.items()}),
-                encoding="utf-8",
+            payload = json.dumps({str(k): v for k, v in snapshots.items()})
+            # Write to a sibling temp file and atomically replace: truncating the
+            # real file in place leaves torn JSON on a crash, and the next load
+            # silently drops every mapping.
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self._snapshot_file.parent),
+                prefix=".kimo-checkpoints.",
+                suffix=".tmp",
             )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, self._snapshot_file)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
         except OSError as e:
             logger.warning("Could not persist filesystem snapshots: {error}", error=e)
+
+    def _update_snapshots(self, mutate: Callable[[dict[int, str]], dict[int, str]]) -> None:
+        """Read-modify-write the persisted map under a best-effort file lock.
+
+        Overlapping instances on the same workspace would otherwise overwrite
+        each other's updates with their stale in-memory copy.
+        """
+        try:
+            if fcntl is None:
+                self._apply_snapshot_update(mutate)
+                return
+            self._snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self._snapshot_file.with_name("kimo-checkpoints.lock")
+            with open(lock_path, "a+") as lock_file:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                self._apply_snapshot_update(mutate)
+        except OSError as e:
+            logger.warning("Could not update filesystem snapshots: {error}", error=e)
+
+    def _apply_snapshot_update(self, mutate: Callable[[dict[int, str]], dict[int, str]]) -> None:
+        fresh = self._read_snapshot_file()
+        updated = mutate(fresh)
+        self._snapshots = updated
+        self._save_snapshots(updated)
 
     # ── public API ───────────────────────────────────────────────────────────
 
@@ -106,8 +192,7 @@ class FsCheckpointer:
                 error=e,
             )
             return
-        self._snapshots[checkpoint_id] = head
-        self._save_snapshots()
+        self._update_snapshots(lambda snapshots: {**snapshots, checkpoint_id: head})
         logger.debug(
             "Filesystem snapshot for checkpoint {id}: {head}",
             id=checkpoint_id,
@@ -132,8 +217,6 @@ class FsCheckpointer:
             return False
         try:
             await self._git("reset", "--hard", head)
-            if self._managed_repo:
-                await self._git("clean", "-fd")
         except Exception as e:
             logger.warning(
                 "Filesystem restore to checkpoint {id} failed: {error}",
@@ -141,13 +224,26 @@ class FsCheckpointer:
                 error=e,
             )
             return False
+        if self._managed_repo:
+            try:
+                await self._git("clean", "-fd")
+            except Exception as e:
+                # `reset --hard` already moved HEAD and the tracked files back to
+                # the snapshot: the restore happened. Only untracked files may
+                # remain. Reporting False here would contradict the contract
+                # below and skip pruning the now-unreachable snapshots.
+                logger.warning(
+                    "Filesystem restore to checkpoint {id} restored tracked files, but "
+                    "'git clean -fd' failed: {error}; untracked files may remain",
+                    id=checkpoint_id,
+                    error=e,
+                )
         # Checkpoint ids continue after a revert; anything past the target is
-        # gone from the conversation and its snapshots are unreachable.
-        for stale in [cid for cid in self._snapshots if cid > checkpoint_id]:
-            del self._snapshots[stale]
-        # Persist the pruning too — a restart must not bring unreachable
-        # checkpoints back from the file.
-        self._save_snapshots()
+        # gone from the conversation and its snapshots are unreachable. Re-read
+        # the map first so entries persisted by another instance are respected.
+        self._update_snapshots(
+            lambda snapshots: {cid: v for cid, v in snapshots.items() if cid <= checkpoint_id}
+        )
         logger.info(
             "Workspace restored to snapshot of checkpoint {id} ({head})",
             id=checkpoint_id,
@@ -158,10 +254,28 @@ class FsCheckpointer:
     # ── internals ────────────────────────────────────────────────────────────
 
     async def _ensure_usable(self) -> bool:
-        """One-time probe: git present, and the workspace is ours to manage."""
+        """One-time probe: git present, and the workspace is ours to manage.
+
+        ``_usable`` stays ``None`` until the probe reaches a terminal result, and
+        the probe is serialised by a lock: a concurrent caller (or a caller
+        entering after a cancelled probe) awaits the real outcome instead of
+        observing a transient "disabled" value.
+        """
         if self._usable is not None:
             return self._usable
-        self._usable = False
+        async with self._probe_lock:
+            if self._usable is not None:
+                return self._usable
+            try:
+                result = await self._probe_usable()
+            except asyncio.CancelledError:
+                # Leave _usable as None so the next caller probes again.
+                raise
+            self._usable = result
+            return result
+
+    async def _probe_usable(self) -> bool:
+        """Probe git availability and workspace ownership; True if usable."""
         try:
             rc, _, _ = await self._run_git("version")
             if rc != 0:
@@ -177,6 +291,17 @@ class FsCheckpointer:
             # detection is the promise in the module docstring.
             git_marker = self._workspace / ".git"
             if git_marker.exists():
+                # A repo we auto-created carries our ownership marker; keep
+                # managing it across restarts/forks so the persisted snapshot
+                # map stays usable. Any other .git is the user's and is left
+                # alone.
+                if self._ownership_marker.is_file():
+                    self._managed_repo = True
+                    logger.info(
+                        "Filesystem checkpointing enabled in managed repo {path}",
+                        path=self._workspace,
+                    )
+                    return True
                 logger.info(
                     "Workspace {path} already has a .git; filesystem "
                     "checkpoints disabled (never touching user history)",
@@ -193,6 +318,9 @@ class FsCheckpointer:
                 )
                 return False
             await self._git("init")
+            # Record ownership before anything can be snapshotted, so a later
+            # probe recognises this repo as ours.
+            self._ownership_marker.write_text("openkimo-fs-checkpointer\n", encoding="utf-8")
             self._managed_repo = True
         except Exception as e:
             logger.warning(
@@ -201,7 +329,6 @@ class FsCheckpointer:
                 error=e,
             )
             return False
-        self._usable = True
         logger.info(
             "Filesystem checkpointing enabled in managed repo {path}",
             path=self._workspace,
@@ -223,6 +350,7 @@ class FsCheckpointer:
     _GIT_TIMEOUT = 8.0
 
     async def _run_git(self, *args: str) -> tuple[int, bytes, bytes]:
+        extra: dict[str, bool] = {"start_new_session": True} if os.name == "posix" else {}
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
@@ -230,6 +358,7 @@ class FsCheckpointer:
                 cwd=self._workspace,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **extra,
             )
         except FileNotFoundError:
             return 127, b"", b"git not found"
@@ -239,24 +368,8 @@ class FsCheckpointer:
             # ``git.exe`` on Windows is a shim whose child keeps the stdout/stderr
             # pipes open; killing only the shim leaves the real git orphaned and
             # ``communicate()`` then waits for EOF forever, re-hanging the loop.
-            # Kill the whole process tree and bound the reap, then fail open.
-            if os.name == "nt":
-                with contextlib.suppress(Exception):
-                    tk = await asyncio.create_subprocess_exec(
-                        "taskkill",
-                        "/F",
-                        "/T",
-                        "/PID",
-                        str(proc.pid),
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    with contextlib.suppress(asyncio.TimeoutError, Exception):
-                        await asyncio.wait_for(tk.communicate(), timeout=3.0)
-            else:
-                proc.kill()
-            with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            # Kill the whole process tree/group and bound the reap, then fail open.
+            await self._terminate(proc)
             # args usually carries the _GIT_IDENTITY prefix (see _git()); strip
             # it so the message names the real subcommand, not the -c flags.
             cmd = (
@@ -267,7 +380,34 @@ class FsCheckpointer:
             raise RuntimeError(
                 f"git {' '.join(cmd[:2])} timed out after {self._GIT_TIMEOUT}s in {self._workspace}"
             ) from None
+        except asyncio.CancelledError:
+            # A cancelled turn must not leave `git reset --hard`/`git clean`/
+            # `git add` running in the workspace (or holding .git/index.lock)
+            # while the next turn starts.
+            await self._terminate(proc)
+            raise
         return proc.returncode if proc.returncode is not None else -1, out, err
+
+    async def _terminate(self, proc: asyncio.subprocess.Process) -> None:
+        """Kill the git process group/tree and reap it with a bounded wait."""
+        if os.name == "nt":
+            with contextlib.suppress(Exception):
+                tk = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(tk.communicate(), timeout=3.0)
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        with contextlib.suppress(asyncio.TimeoutError, Exception):
+            await asyncio.wait_for(proc.communicate(), timeout=2.0)
 
 
 def workspace_from_env(fallback: Path | None = None) -> Path:

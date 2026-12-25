@@ -1,3 +1,4 @@
+import asyncio
 import os
 import stat
 from collections.abc import Callable
@@ -38,14 +39,87 @@ def _inode_identity(path: KaosPath) -> tuple[int, int] | None:
     return st.st_dev, st.st_ino
 
 
+def _parent_identity(path: KaosPath) -> tuple[int, int] | None:
+    """`(dev, ino)` of ``path``'s parent directory, when it can be stat'ed."""
+    if not isinstance(get_current_kaos(), LocalKaos):
+        return None
+    try:
+        st = path.unsafe_to_local_path().parent.stat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _realpath(path: KaosPath) -> str | None:
+    if not isinstance(get_current_kaos(), LocalKaos):
+        return None
+    return os.path.realpath(path.unsafe_to_local_path())
+
+
+class _TargetChangedError(RuntimeError):
+    """The target was replaced/deleted between approval and the final write."""
+
+
+def _write_local_verified(
+    path: KaosPath,
+    content: str,
+    *,
+    append: bool,
+    expected_inode: tuple[int, int] | None,
+    expect_new: bool,
+) -> None:
+    """Write a local file through a no-follow fd on the approved inode.
+
+    Used when no managed Wiki is configured, where ``write_verified_text``
+    falls back to a plain ``write_text`` that would follow a symlink swapped in
+    during approval. The opened descriptor must still be the file that was
+    approved (same inode, or newly created when the snapshot saw no file).
+    """
+    local = path.unsafe_to_local_path()
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | (os.O_APPEND if append else 0)
+    try:
+        if expect_new:
+            fd = os.open(local, flags | os.O_CREAT | os.O_EXCL, 0o666)
+        else:
+            before = os.lstat(local)
+            if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode):
+                raise _TargetChangedError(f"{local} is no longer a regular file")
+            if expected_inode is not None and (before.st_dev, before.st_ino) != expected_inode:
+                raise _TargetChangedError(f"{local} was replaced after approval")
+            fd = os.open(local, flags)
+    except FileExistsError as e:
+        raise _TargetChangedError(f"{local} appeared after approval") from e
+    except OSError as e:
+        raise _TargetChangedError(f"cannot safely open {local}: {e}") from e
+    try:
+        after = os.fstat(fd)
+        if not stat.S_ISREG(after.st_mode):
+            raise _TargetChangedError(f"{local} is no longer a regular file")
+        if (
+            not expect_new
+            and expected_inode is not None
+            and (after.st_dev, after.st_ino) != expected_inode
+        ):
+            raise _TargetChangedError(f"{local} was replaced after approval")
+        data = content.encode("utf-8")
+        if not append:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _is_plain_single_link(path: KaosPath, *, expected_inode: tuple[int, int] | None = None) -> bool:
     """Whether ``path`` is a regular local file (not a symlink) on the expected inode.
 
-    Used to tell a concurrent *edit* (same inode, new bytes — including through a
-    second hard link, so ``st_nlink`` is deliberately not restricted to 1) apart
-    from an inode/link swap. A swap goes to ``write_verified_text`` so the caller
-    gets the specific boundary error; on remote filesystems the question is moot
-    and the caller keeps the generic message.
+    Note: the post-approval clobber guard no longer short-circuits on this —
+    existence, inode and content changes are all refused. Kept for callers that
+    need the plain-file predicate.
     """
     if not isinstance(get_current_kaos(), LocalKaos):
         return True
@@ -56,6 +130,48 @@ def _is_plain_single_link(path: KaosPath, *, expected_inode: tuple[int, int] | N
     if not stat.S_ISREG(st.st_mode):
         return False
     return expected_inode is None or (st.st_dev, st.st_ino) == expected_inode
+
+
+def _is_managed_wiki_target(path: KaosPath, runtime: Runtime) -> bool:
+    """Whether ``path`` is (or aliases) a file of the configured managed Wiki.
+
+    A symlink alias resolves inside the root; a hard link to a Wiki file keeps
+    the inode while living outside, so it is recognised by inode as well.
+    """
+    manager = getattr(runtime, "wiki", None)
+    if manager is None:
+        return False
+    try:
+        root = Path(manager.layout.root).resolve(strict=False)
+        target = Path(str(path)).expanduser().resolve(strict=False)
+    except (OSError, AttributeError):
+        return False
+    if target.is_relative_to(root):
+        return True
+    if not isinstance(get_current_kaos(), LocalKaos):
+        return False
+    try:
+        target_stat = Path(target).lstat()
+        if not stat.S_ISREG(target_stat.st_mode):
+            return False
+        ident = (target_stat.st_dev, target_stat.st_ino)
+        for candidate in root.rglob("*"):
+            try:
+                candidate_stat = candidate.lstat()
+            except OSError:
+                continue
+            if (
+                stat.S_ISREG(candidate_stat.st_mode)
+                and (
+                    candidate_stat.st_dev,
+                    candidate_stat.st_ino,
+                )
+                == ident
+            ):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 class Params(BaseModel):
@@ -125,6 +241,7 @@ class WriteFile(CallableTool2[Params]):
                 brief="Empty file path",
             )
 
+        p: KaosPath | None = None
         try:
             p = kaos_path_from_user_input(params.path)
 
@@ -165,10 +282,30 @@ class WriteFile(CallableTool2[Params]):
                 )
 
             file_existed = await p.exists()
+            if file_existed and not await p.is_file():
+                # exists() is also true for directories, FIFOs and devices; read
+                # below would block forever on a FIFO or exhaust memory on
+                # /dev/zero, before the approval dialog is even shown.
+                return ToolError(
+                    message=f"`{params.path}` exists but is not a regular file.",
+                    brief="Not a regular file",
+                )
             old_inode = _inode_identity(p) if file_existed else None
+            old_bytes: bytes | None = None
             old_text = None
             if file_existed:
+                try:
+                    old_bytes = await p.read_bytes()
+                except OSError as e:
+                    return ToolError(
+                        message=f"Failed to read `{params.path}`. Error: {e}",
+                        brief="Failed to read file",
+                    )
+                # Lossy decode is for display/diff only; change detection below
+                # compares the raw bytes.
                 old_text = await p.read_text(errors="replace")
+            approved_real = _realpath(p)
+            approved_parent = _parent_identity(p)
 
             new_text = (
                 params.content if params.mode == "overwrite" else (old_text or "") + params.content
@@ -205,29 +342,61 @@ class WriteFile(CallableTool2[Params]):
             if err := reject_managed_wiki_target(p, self._runtime):
                 return err
 
-            # Approval can pause arbitrarily; a parent directory may have been
-            # swapped for a symlink meanwhile. Re-resolve local symlinks and
-            # re-check workspace containment.
-            if (
-                not is_plan_file_write
-                and isinstance(get_current_kaos(), LocalKaos)
-                and is_within_workspace(p, self._work_dir, self._additional_dirs)
-            ):
-                real_target = KaosPath(str(Path(os.path.realpath(p.unsafe_to_local_path()))))
-                real_work = KaosPath(os.path.realpath(str(self._work_dir)))
-                real_dirs = [KaosPath(os.path.realpath(str(d))) for d in self._additional_dirs]
-                if not is_within_workspace(real_target, real_work, real_dirs):
+            # Approval can pause arbitrarily; the target or its parent may have
+            # been swapped for a symlink or a different directory meanwhile.
+            # Re-resolve local symlinks and re-check the approved location for
+            # every local target — an absolute EDIT_OUTSIDE path approved by the
+            # user is just as exposed as an in-workspace one.
+            if not is_plan_file_write and isinstance(get_current_kaos(), LocalKaos):
+                if approved_real is not None and _realpath(p) != approved_real:
                     return ToolError(
                         message=(
-                            "Target resolves outside the workspace after approval; please retry."
+                            "Target resolves to a different location after approval; please retry."
                         ),
                         brief="Path changed",
                     )
+                if approved_parent is not None and _parent_identity(p) != approved_parent:
+                    return ToolError(
+                        message="Target's directory changed after approval; please retry.",
+                        brief="Path changed",
+                    )
+                if is_within_workspace(p, self._work_dir, self._additional_dirs):
+                    real_target = KaosPath(str(Path(os.path.realpath(p.unsafe_to_local_path()))))
+                    real_work = KaosPath(os.path.realpath(str(self._work_dir)))
+                    real_dirs = [KaosPath(os.path.realpath(str(d))) for d in self._additional_dirs]
+                    if not is_within_workspace(real_target, real_work, real_dirs):
+                        return ToolError(
+                            message=(
+                                "Target resolves outside the workspace after approval; "
+                                "please retry."
+                            ),
+                            brief="Path changed",
+                        )
 
-            # Re-check the snapshot taken before approval: refuse to clobber
-            # edits made while the approval dialog was open.
-            current_text = await p.read_text(errors="replace") if await p.exists() else None
-            if current_text != old_text and _is_plain_single_link(p, expected_inode=old_inode):
+            # Re-check the snapshot taken before approval: refuse to clobber any
+            # change made while the approval dialog was open. Compare raw bytes
+            # and inode (not the lossy decoded text, where CRLF-only edits and
+            # invalid-byte swaps compared equal) and treat existence/inode
+            # changes as changes too, so an atomic replace by an editor during
+            # approval cannot slip past the guard.
+            now_exists = await p.exists()
+            changed = now_exists != file_existed
+            if not changed and now_exists:
+                try:
+                    current_bytes: bytes | None = await p.read_bytes()
+                except OSError:
+                    current_bytes = None
+                changed = current_bytes != old_bytes
+                if not changed and old_inode is not None:
+                    changed = _inode_identity(p) != old_inode
+            if changed:
+                if _is_managed_wiki_target(p, self._runtime):
+                    # Containment wins over the clobber check: a swap to a Wiki
+                    # file gets the actionable Wiki error, not the generic one.
+                    return ToolError(
+                        message="Managed Wiki files can only be changed through the Wiki tool.",
+                        brief="Use Wiki tool",
+                    )
                 return ToolError(
                     message="File changed after approval; please retry the write.",
                     brief="File changed",
@@ -235,12 +404,29 @@ class WriteFile(CallableTool2[Params]):
 
             # Final mutation revalidates the post-approval target through a
             # no-follow file descriptor; the earlier path check is not enough.
-            await write_verified_text(
-                p,
-                self._runtime,
-                params.content,
-                append=params.mode == "append",
-            )
+            if is_plan_file_write or getattr(self._runtime, "wiki", None) is not None:
+                await write_verified_text(
+                    p,
+                    self._runtime,
+                    params.content,
+                    append=params.mode == "append",
+                )
+            else:
+                try:
+                    await asyncio.to_thread(
+                        _write_local_verified,
+                        p,
+                        params.content,
+                        append=params.mode == "append",
+                        expected_inode=old_inode,
+                        expect_new=not file_existed,
+                    )
+                except _TargetChangedError as e:
+                    logger.warning("WriteFile target changed after approval: {error}", error=e)
+                    return ToolError(
+                        message="File changed after approval; please retry the write.",
+                        brief="File changed",
+                    )
 
             # Get file info for success message
             file_size = (await p.stat()).st_size
@@ -252,10 +438,19 @@ class WriteFile(CallableTool2[Params]):
                 display=diff_blocks,
             )
 
-        except ManagedWikiMutationBlocked:
+        except ManagedWikiMutationBlocked as e:
+            # Not every blocked write is a Wiki-containment refusal: the
+            # verified-write helper also raises this for symlinks, multiply-linked
+            # inodes, non-regular targets and plain open failures. Only report
+            # the Wiki policy when the target really is inside the managed Wiki.
+            if p is not None and _is_managed_wiki_target(p, self._runtime):
+                return ToolError(
+                    message="Managed Wiki files can only be changed through the Wiki tool.",
+                    brief="Use Wiki tool",
+                )
             return ToolError(
-                message="Managed Wiki files can only be changed through the Wiki tool.",
-                brief="Use Wiki tool",
+                message=f"Failed to write to {params.path}. Error: {e}",
+                brief="Failed to write file",
             )
         except Exception as e:
             logger.warning("WriteFile failed: {path}: {error}", path=params.path, error=e)
