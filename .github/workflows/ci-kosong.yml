@@ -17,6 +17,11 @@ on:
       - "pyproject.toml"
       - "uv.lock"
 
+# The jobs only check out the repository and run local commands; they need
+# nothing beyond read access.
+permissions:
+  contents: read
+
 concurrency:
   group: kosong-${{ github.ref }}
   cancel-in-progress: true

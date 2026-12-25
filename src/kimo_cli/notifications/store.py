@@ -4,6 +4,7 @@ import contextlib
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -49,7 +50,15 @@ class NotificationStore:
                         lock_file.write(b"\0")
                         lock_file.flush()
                     lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    # msvcrt.LK_LOCK gives up after ~10 seconds with OSError,
+                    # unlike fcntl.flock which waits indefinitely. Retry
+                    # non-blocking so a slow critical section still waits.
+                    while True:
+                        try:
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.05)
                     try:
                         yield
                     finally:

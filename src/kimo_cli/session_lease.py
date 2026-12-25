@@ -97,6 +97,7 @@ def claim_session_lease(session_dir: Path) -> SessionLease:
     older epoch fails its next ``verify`` and stops writing.
     """
     path = session_dir / LEASE_FILE_NAME
+    session_dir.mkdir(parents=True, exist_ok=True)
     with _claim_lock(session_dir):
         disk_epoch = _read_epoch(path)
         new_epoch = disk_epoch + 1
@@ -115,10 +116,20 @@ def claim_session_lease(session_dir: Path) -> SessionLease:
 
 @contextlib.contextmanager
 def _claim_lock(session_dir: Path) -> Iterator[None]:
-    """Serialize the epoch read-modify-write across threads and processes."""
-    session_dir.mkdir(parents=True, exist_ok=True)
+    """Serialize the epoch read-modify-write across threads and processes.
+
+    The directory is created by :func:`claim_session_lease` only: a writer
+    that finds it gone is a stale holder of a deleted session, and must not
+    resurrect the directory or its lock file.
+    """
     lock_path = session_dir / f"{LEASE_FILE_NAME}.lock"
-    with lock_path.open("a+b") as lock_file:
+    try:
+        lock_file = lock_path.open("a+b")
+    except FileNotFoundError as e:
+        raise LeaseLostError(
+            f"Session directory {session_dir} no longer exists; refusing to write"
+        ) from e
+    with lock_file:
         if os.name == "nt":
             import msvcrt
 

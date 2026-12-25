@@ -83,6 +83,17 @@ class FeishuAPI:
                     body,
                 )
                 return None
+            # Feishu reports business failures as HTTP 200 with a JSON error
+            # body; that must not be handed back as the resource bytes.
+            if (resp.content_type or "").lower().startswith("application/json"):
+                body = (await resp.text())[:200]
+                logger.warning(
+                    "[feishu] 资源下载失败 %s %s: HTTP 200 返回 JSON %s",
+                    resource_type,
+                    file_key,
+                    body,
+                )
+                return None
             return await resp.read()
 
     async def reply_text(self, message_id: str, text: str) -> None:

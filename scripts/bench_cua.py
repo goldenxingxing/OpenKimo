@@ -149,9 +149,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     args = parser.parse_args(argv)
 
+    # Clamp to the ranges the numbers are meaningful in: a zero-size frame is
+    # not decodable (so it skips dedup), and negative counts report all-zero or
+    # self-contradictory results.
+    frame_bytes = max(1, args.frame_bytes)
     result = {
-        "frames": bench_frames(args.frames, max(1, args.change_every), args.frame_bytes),
-        "overhead": bench_overhead(args.frame_bytes, args.tree_bytes, args.rounds),
+        "frames": bench_frames(max(0, args.frames), max(1, args.change_every), frame_bytes),
+        "overhead": bench_overhead(frame_bytes, max(0, args.tree_bytes), max(0, args.rounds)),
     }
 
     if args.json:

@@ -25,6 +25,11 @@ on:
       - main
       - "openkimo-**"
 
+# This job only reads the checkout; the default token scope is wider than it
+# needs.
+permissions:
+  contents: read
+
 concurrency:
   group: cross-platform-${{ github.ref }}
   cancel-in-progress: true

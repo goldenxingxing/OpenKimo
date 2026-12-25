@@ -14,15 +14,22 @@ function apiUrl(path: string): string {
 }
 
 export async function login(username: string, password: string): Promise<UserInfo> {
-  const resp = await fetch(apiUrl("/api/auth/login"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getAuthHeader(),
-    },
-    credentials: "include",
-    body: JSON.stringify({ username, password }),
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(apiUrl("/api/auth/login"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getAuthHeader(),
+      },
+      credentials: "include",
+      body: JSON.stringify({ username, password }),
+    });
+  } catch {
+    // fetch rejects with a raw browser TypeError ("Failed to fetch"); show a
+    // message that tells the user what to do instead.
+    throw new Error("Cannot reach the server. Check your connection and try again.");
+  }
 
   if (!resp.ok) {
     let message = "Login failed";
@@ -39,7 +46,13 @@ export async function login(username: string, password: string): Promise<UserInf
     throw new Error(message);
   }
 
-  return resp.json() as Promise<UserInfo>;
+  try {
+    return (await resp.json()) as UserInfo;
+  } catch {
+    // A 2xx with an empty or non-JSON body (a proxy or captive portal): the
+    // parser message says nothing useful, so name the real problem.
+    throw new Error("The server sent an unexpected response. Try again.");
+  }
 }
 
 export async function logout(): Promise<void> {
@@ -68,8 +81,10 @@ export async function getMe(): Promise<UserInfo | null> {
   // tell", which has to be an error: useAuth treats null as a definitive
   // answer and clears the session, so a 502 from a restarting backend logged
   // the user out and wiped their cached user, which its own catch block was
-  // written to prevent.
-  if (resp.status === 401 || resp.status === 404) {
+  // written to prevent. The backend answers unauthenticated callers with 401;
+  // a 404 means the route is missing (version skew, proxy misrouting), which
+  // is "cannot tell", not "signed out".
+  if (resp.status === 401) {
     return null;
   }
 

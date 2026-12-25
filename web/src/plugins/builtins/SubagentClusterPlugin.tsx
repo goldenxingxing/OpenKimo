@@ -328,6 +328,12 @@ function ClusterScene({
       style={{
         ...OVERLAY_STYLE,
         padding: "24px 32px",
+        // The card has a fixed-size stage; on a phone-sized viewport it would
+        // be clipped off-screen, so bound it and let it scroll instead.
+        maxWidth: "92vw",
+        maxHeight: "92vh",
+        boxSizing: "border-box",
+        overflow: "auto",
       }}
       onClick={dismiss}
     >

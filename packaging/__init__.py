@@ -21,6 +21,7 @@ interpreter was started with. Without that, anything importing
 where a developer naturally runs things.
 """
 
+
 def _pypi_packaging_dirs():
     """Directories holding the real PyPI ``packaging``, most specific first."""
     # Imported inside the function, not at module scope. These names must not
@@ -39,6 +40,7 @@ def _pypi_packaging_dirs():
     sibling = os.path.join(os.path.dirname(here), "site-packages", "packaging")
     if os.path.isfile(os.path.join(sibling, "version.py")):
         yield sibling
+        return
 
     # Dev: wherever this interpreter would have found it had we not shadowed it.
     for entry in sys.path:
@@ -49,6 +51,9 @@ def _pypi_packaging_dirs():
             continue
         if os.path.isfile(os.path.join(candidate, "version.py")):
             yield candidate
+            # One directory only: a regular package resolves its submodules
+            # from the first match on sys.path, never by merging layers.
+            return
 
 
 # Bound before the loop: the generator legitimately yields nothing on an
@@ -59,5 +64,6 @@ _found = None
 for _found in _pypi_packaging_dirs():
     if _found not in __path__:
         __path__.append(_found)
+    break
 
 del _found, _pypi_packaging_dirs

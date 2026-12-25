@@ -21,8 +21,8 @@ const SEPARATOR_REGEX = /[\\/]/;
 /** `C:\...` or `C:/...` — a Windows absolute path. */
 const WINDOWS_DRIVE_REGEX = /^[A-Za-z]:[\\/]/;
 
-/** `uploads/...` or `uploads\...` — the legacy relative form. */
-const RELATIVE_UPLOADS_REGEX = /^uploads[\\/]/;
+/** `uploads/<name>` or `uploads\<name>` — the legacy relative form. */
+const RELATIVE_UPLOADS_REGEX = /^uploads[\\/][^\\/]+$/;
 
 /** An absolute path only counts as an upload if it lands in an uploads dir. */
 const ABSOLUTE_UPLOADS_REGEX = /[\\/]uploads[\\/][^\\/]+$/;
@@ -32,9 +32,12 @@ const ABSOLUTE_UPLOADS_REGEX = /[\\/]uploads[\\/][^\\/]+$/;
  * id and filename, with either separator around the `uploads` segment.
  *
  * Groups: 1 = full path, 2 = session id, 3 = filename.
+ * A single `\s` (the rest is absorbed by `[^<>]*`) and an attribute scan
+ * that stops at `<` keep each start position inside one tag; `\s+` beside
+ * `[^>]*` backtracked quadratically on a long run of whitespace.
  */
 export const MEDIA_TAG_PATH_REGEX =
-  /<(?:image|video)\s+[^>]*path="([^"]*[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]uploads[\\/]([^"]+))"/g;
+  /<(?:image|video)\s[^<>]*path="([^"]*[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]uploads[\\/]([^"]+))"/g;
 
 /** Match a legacy `` `uploads/file.name` `` mention, either separator. */
 export const LEGACY_UPLOADS_REGEX = /`uploads[\\/]([^`]+)`/;

@@ -14,7 +14,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import type { UIPlugin, PluginRenderProps } from "../types";
 import { OVERLAY_STYLE } from "./overlay";
-import { oncePerTurn } from "./once-per-turn";
+import { oncePerTurn, type OncePerTurn } from "./once-per-turn";
 
 // ---------------------------------------------------------------------------
 // Palette & Sprites
@@ -158,7 +158,15 @@ function PixelText({
 // Scene
 // ---------------------------------------------------------------------------
 
-function ThinkingScene({ dismiss }: { dismiss: () => void }) {
+function ThinkingScene({
+  dismiss,
+  onMount,
+  onUnmount,
+}: {
+  dismiss: () => void;
+  onMount?: () => void;
+  onUnmount?: () => void;
+}) {
   const { t } = useTranslation("chat");
   const [phase, setPhase] = useState(0);
   const [dots, setDots] = useState("");
@@ -166,6 +174,15 @@ function ThinkingScene({ dismiss }: { dismiss: () => void }) {
   // restart each time it does.
   const dismissRef = useRef(dismiss);
   dismissRef.current = dismiss;
+  const onMountRef = useRef(onMount);
+  onMountRef.current = onMount;
+  const onUnmountRef = useRef(onUnmount);
+  onUnmountRef.current = onUnmount;
+
+  useEffect(() => {
+    onMountRef.current?.();
+    return () => onUnmountRef.current?.();
+  }, []);
 
   useEffect(() => {
     const dotInterval = setInterval(() => {
@@ -342,7 +359,64 @@ function ThinkingScene({ dismiss }: { dismiss: () => void }) {
 // Plugin export
 // ---------------------------------------------------------------------------
 
-const thisTurn = oncePerTurn();
+type TurnGate = {
+  /** Identity of the turn this gate belongs to; "" before any turn:begin. */
+  turnKey: string;
+  once: OncePerTurn;
+  /** The block that owns this turn's animation; null until one is shown. */
+  shownBlock: string | null;
+  /** The block on screen right now; cleared when its scene unmounts. */
+  liveBlock: string | null;
+  onMount: () => void;
+  onUnmount: () => void;
+};
+
+function createGate(turnKey: string): TurnGate {
+  const gate: TurnGate = {
+    turnKey,
+    once: oncePerTurn(),
+    shownBlock: null,
+    liveBlock: null,
+    // The scene restores its own liveness on mount, so a StrictMode
+    // unmount/remount pair leaves the gate live, while a real host-driven
+    // unmount leaves it dead.
+    onMount: () => {
+      gate.liveBlock = gate.shownBlock;
+    },
+    onUnmount: () => {
+      gate.liveBlock = null;
+    },
+  };
+  return gate;
+}
+
+// One gate per session: this module is shared by every session, and a flag
+// left behind by session A must not silence session B's first thinking block.
+const gates = new Map<string, TurnGate>();
+
+function gateFor(sessionId: string): TurnGate {
+  let gate = gates.get(sessionId);
+  if (!gate) {
+    gate = createGate("");
+    gates.set(sessionId, gate);
+  }
+  return gate;
+}
+
+function startTurn(sessionId: string, turnIndex: number): void {
+  const turnKey = `turn:${turnIndex}`;
+  const gate = gates.get(sessionId);
+  // Re-rendering the same turn:begin event must not reset a turn in progress.
+  if (gate && gate.turnKey === turnKey) return;
+  gates.set(sessionId, createGate(turnKey));
+}
+
+function endTurn(sessionId: string, turnIndex: number): void {
+  const gate = gates.get(sessionId);
+  if (gate && gate.turnKey === `turn:${turnIndex}`) {
+    gates.delete(sessionId);
+  }
+}
 
 const ThinkingAnimationPlugin: UIPlugin = {
   id: "builtin:thinking-animation",
@@ -355,7 +429,7 @@ const ThinkingAnimationPlugin: UIPlugin = {
   },
   version: "2.0.0",
   author: "Pixel Studio",
-  events: ["turn:begin", "thinking:start"],
+  events: ["turn:begin", "turn:end", "thinking:start", "subagent:cluster"],
 
   overlayConfig: {
     position: "center",
@@ -365,21 +439,41 @@ const ThinkingAnimationPlugin: UIPlugin = {
 
   render({ event, dismiss }: PluginRenderProps) {
     if (event.type === "turn:begin") {
-      thisTurn.beginTurn();
+      startTurn(event.sessionId, event.turnIndex);
       return null;
     }
+    if (event.type === "turn:end") {
+      endTurn(event.sessionId, event.turnIndex);
+      return null;
+    }
+    // Listing subagent:cluster yields the centre stage: the host replaces this
+    // slot with the cluster event, this returns null, and the scene unmounts
+    // instead of painting underneath the cluster overlay.
     if (event.type !== "thinking:start") return null;
-    const block = thisTurn.blockFor(event.messageId);
-    if (block === null) return null;
-    return (
+
+    const gate = gateFor(event.sessionId);
+    const scene = (block: string) => (
       <ThinkingScene
         key={block}
-        dismiss={() => {
-          thisTurn.played();
-          dismiss();
-        }}
+        dismiss={dismiss}
+        onMount={gate.onMount}
+        onUnmount={gate.onUnmount}
       />
     );
+    if (gate.shownBlock !== null) {
+      // Still on screen: a later thinking block of the same turn carries the
+      // same animation on. Unmounted: the turn's animation is spent.
+      return gate.liveBlock === null ? null : scene(gate.shownBlock);
+    }
+    const block = gate.once.blockFor(event.messageId);
+    if (block === null) return null;
+    gate.shownBlock = block;
+    gate.liveBlock = block;
+    // Playing is recorded as soon as the scene is handed out: a host-driven
+    // unmount (session switch, the 10s hard limit) never calls dismiss, and
+    // relying on that callback replayed the animation on return.
+    gate.once.played();
+    return scene(block);
   },
 };
 

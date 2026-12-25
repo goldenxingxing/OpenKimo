@@ -72,8 +72,41 @@ MAX_RETRY_AFTER_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 30
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """Scheme, host and port of a URL, for same-origin comparisons."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port or {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects without carrying credentials to another origin.
+
+    The stdlib handler copies every header except Content-Length/Content-Type
+    onto the followed request. A GitHub asset download answers with a
+    cross-origin 302 to object storage, so the bearer token would be disclosed
+    to that host (and a signed storage URL can refuse a second auth mechanism).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        if _origin(req.full_url)[0] == "https" and _origin(new.full_url)[0] == "http":
+            raise urllib.error.HTTPError(
+                new.full_url, code, "refusing redirect from HTTPS to HTTP", headers, fp
+            )
+        if _origin(req.full_url) != _origin(new.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+
+
 def _urlopen(request: urllib.request.Request) -> Any:
-    return urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS)
+    return _SAFE_OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS)
 
 
 def _is_rate_limited(headers) -> bool:

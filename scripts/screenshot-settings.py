@@ -50,7 +50,9 @@ sys.path.insert(0, str(RESOURCES))
 
 # Frameworks layer site-packages, in case `app_main.*` pulls in anything
 # that lives there (e.g. pydantic via dotenv_io's neighbours).
-_framework_site = RESOURCES / "runtimes" / "framework-framework-kimo" / "lib" / "python3.12" / "site-packages"
+_framework_site = (
+    RESOURCES / "runtimes" / "framework-framework-kimo" / "lib" / "python3.12" / "site-packages"
+)
 if _framework_site.is_dir():
     sys.path.insert(0, str(_framework_site))
 
@@ -60,7 +62,7 @@ from AppKit import NSApplication  # noqa: E402
 from Foundation import NSDate, NSRunLoop  # noqa: E402
 
 
-def _make_paths() -> AppPaths:
+def _make_paths() -> tuple[AppPaths, Path]:
     """Build a self-contained AppPaths under a temporary Application Support."""
     tmp_root = Path(tempfile.mkdtemp(prefix="openkimo-screenshot-"))
     app_support = tmp_root / "AppSupport"
@@ -77,7 +79,7 @@ def _make_paths() -> AppPaths:
         py_root,
     )
 
-    return AppPaths(
+    paths = AppPaths(
         bundle=BUNDLE,
         contents=BUNDLE / "Contents",
         resources=RESOURCES,
@@ -111,6 +113,7 @@ def _make_paths() -> AppPaths:
         app_name="OpenKimo",
         slug="openkimo",
     )
+    return paths, tmp_root
 
 
 def _spin(duration: float) -> None:
@@ -126,7 +129,7 @@ def main() -> int:
         type=str,
         default=None,
         help="Path to a .env fixture to copy into AppPaths.env_file before"
-             " building the Settings controller.",
+        " building the Settings controller.",
     )
     ap.add_argument(
         "--out",
@@ -135,12 +138,20 @@ def main() -> int:
         help="Destination PNG path (default: /tmp/settings-screenshot.png).",
     )
     args = ap.parse_args()
-    out_path = args.out
 
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(0)  # NSApplicationActivationPolicyRegular
 
-    paths = _make_paths()
+    paths, tmp_root = _make_paths()
+    try:
+        return _capture(args, paths)
+    finally:
+        # Every exit path (and an exception) drops the temporary tree.
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _capture(args: argparse.Namespace, paths: AppPaths) -> int:
+    out_path = args.out
     if args.env_fixture:
         src = Path(args.env_fixture)
         if not src.is_file():
@@ -172,10 +183,12 @@ def main() -> int:
     # up after the layout pass — for tall content that's the bottom.
     try:
         from AppKit import NSScrollView
+
         def _walk(view):
             yield view
             for sub in view.subviews():
                 yield from _walk(sub)
+
         for v in _walk(win.contentView()):
             if isinstance(v, NSScrollView):
                 doc = v.documentView()
@@ -184,6 +197,7 @@ def main() -> int:
                     # y == frame.height. Scroll so that point is visible.
                     h = float(doc.frame().size.height)
                     from Foundation import NSMakeRect
+
                     doc.scrollRectToVisible_(NSMakeRect(0.0, h - 1.0, 1.0, 1.0))
                 break
         _spin(0.2)

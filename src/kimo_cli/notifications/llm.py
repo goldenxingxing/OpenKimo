@@ -71,7 +71,10 @@ def extract_notification_ids(history: Sequence[Message]) -> set[str]:
             continue
         part = message.content[0]
         if isinstance(part, TextPart):
-            match = _NOTIFICATION_ID_RE.search(part.text)
+            # Anchored at the opening envelope tag: a body (or pasted user
+            # text) that happens to contain a notification tag must not have
+            # its id extracted and marked as delivered.
+            match = _NOTIFICATION_ID_RE.match(part.text.lstrip())
             if match is not None:
                 ids.add(match.group(1))
     return ids

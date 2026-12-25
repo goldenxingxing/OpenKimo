@@ -43,7 +43,9 @@ class Flow:
     end_id: str
 
 
-_CHOICE_RE = re.compile(r"<choice>(.*?)</choice>", re.DOTALL)
+# `[^<]*` rather than `.*?` with DOTALL (KLIP-10 "选择解析"): an unclosed
+# `<choice>` must not swallow the next, valid tag into its capture.
+_CHOICE_RE = re.compile(r"<choice>([^<]*)</choice>")
 
 
 def parse_choice(text: str) -> str | None:

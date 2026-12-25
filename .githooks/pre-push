@@ -81,8 +81,10 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         -e UV_PYTHON=3.12 \
         -e PYTHONDONTWRITEBYTECODE=1 \
         ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
-        sh -c 'apt-get update -qq && apt-get install -y -qq libxkbcommon0 libxi6 libmagic1 git >/dev/null 2>&1; \
-               git config --global --add safe.directory /src; \
+        sh -c 'set -e; \
+               apt-get update -qq && \
+               apt-get install -y -qq libxkbcommon0 libxi6 libmagic1 git && \
+               git config --global --add safe.directory /src && \
                uv sync --frozen && \
                uv run pytest tests/utils/test_pyinstaller_utils.py tests/utils/test_file_filter.py \
                  tests/web/test_session_git_diff.py tests/utils/test_list_directory.py \

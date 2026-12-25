@@ -64,6 +64,33 @@ export const DEFAULT_IM_CHANNEL_CONFIG: ImChannelConfig = {
   timeout_seconds: 300,
 };
 
+/** Pull one readable message out of a FastAPI error body.
+ *
+ * 422 responses carry `detail` as an array of `{ loc, msg, type }`, so the
+ * string-only branch dropped exactly the field errors the user needs to see.
+ */
+export function errorDetailMessage(body: unknown): string {
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail)) return "";
+  return detail
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      const msg =
+        typeof (entry as { msg?: unknown })?.msg === "string"
+          ? (entry as { msg: string }).msg
+          : "";
+      const loc = Array.isArray((entry as { loc?: unknown })?.loc)
+        ? ((entry as { loc: unknown[] }).loc as unknown[])
+            .filter((part) => part !== "body")
+            .join(".")
+        : "";
+      return loc && msg ? `${loc}: ${msg}` : msg;
+    })
+    .filter(Boolean)
+    .join("; ");
+}
+
 async function imFetch(path: string, init?: RequestInit): Promise<Response> {
   const basePath = getApiBaseUrl();
   const response = await fetch(`${basePath}/api/im${path}`, {
@@ -78,7 +105,7 @@ async function imFetch(path: string, init?: RequestInit): Promise<Response> {
     let detail = "";
     try {
       const data = await response.json();
-      detail = typeof data?.detail === "string" ? data.detail : "";
+      detail = errorDetailMessage(data);
     } catch {
       // Non-JSON error body; fall through to the status-based message.
     }
@@ -180,9 +207,11 @@ export function useImChannels(): UseImChannelsReturn {
         method: "PUT",
         body: JSON.stringify({ open_ids: openIds }),
       });
-      await refresh();
+      // No refresh() here: /channels carries no whitelist, and a failed reload
+      // after a successful save would surface as "save failed". Whitelist data
+      // is re-fetched by getWhitelist when it is needed.
     },
-    [refresh],
+    [],
   );
 
   const getBindings = useCallback(async (id: number): Promise<ImChannelBinding[]> => {

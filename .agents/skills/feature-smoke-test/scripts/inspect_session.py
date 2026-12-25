@@ -73,16 +73,22 @@ def iter_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if not path.exists():
         return records
-    with path.open() as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                obj = {"_raw": line}
-            records.append(obj)
+    try:
+        # A torn tail can end mid UTF-8 sequence; replace beats aborting the report.
+        with path.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    obj = {"_raw": line}
+                if not isinstance(obj, dict):
+                    obj = {"_raw": line}
+                records.append(obj)
+    except OSError as exc:
+        print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
     return records
 
 

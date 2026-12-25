@@ -42,7 +42,10 @@ export default defineConfig({
       ? [
           visualizer({
             brotliSize: true,
-            filename: "dist/bundle-report.html",
+            // Outside dist/ on purpose: packaging copies dist/ into the
+            // shipped static tree, where the SPA fallback would serve the
+            // report unauthenticated.
+            filename: path.resolve(import.meta.dirname, ".vite/bundle-report.html"),
             gzipSize: true,
             open: false,
             template: "treemap",
@@ -65,6 +68,8 @@ export default defineConfig({
     // explicit opt-in for LAN demos.
     allowedHosts: process.env.VITE_ALLOWED_HOSTS
       ? process.env.VITE_ALLOWED_HOSTS.split(",")
+          .map((host) => host.trim())
+          .filter(Boolean)
       : ["localhost", "127.0.0.1"],
     proxy: {
       "/api": {

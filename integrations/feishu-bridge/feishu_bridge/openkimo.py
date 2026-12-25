@@ -11,6 +11,7 @@
 前置条件：创建会话时显式传 `yolo=true`（本桥已自动传）——IM 客户端
 没有交互审批面，否则 LLM 调用工具时会永久等待审批。
 """
+
 from __future__ import annotations
 
 import json
@@ -38,13 +39,14 @@ class OpenKimoClient:
 
     async def create_session(self) -> str | None:
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=30)
-            ) as sess, sess.post(
-                f"{self.base_url}/api/sessions/",
-                json={"yolo": True},
-                headers=self._headers(),
-            ) as resp:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as sess,
+                sess.post(
+                    f"{self.base_url}/api/sessions/",
+                    json={"yolo": True},
+                    headers=self._headers(),
+                ) as resp,
+            ):
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -70,11 +72,12 @@ class OpenKimoClient:
         turn_finished = False
         turn_error: str | None = None
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self.timeout)
-            ) as sess, sess.ws_connect(
-                self._ws_url(session_id), headers=self._headers(), heartbeat=30
-            ) as ws:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as sess,
+                sess.ws_connect(
+                    self._ws_url(session_id), headers=self._headers(), heartbeat=30
+                ) as ws,
+            ):
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         parsed = self._parse_event(msg.data)
@@ -87,11 +90,13 @@ class OpenKimoClient:
                         etype, payload = parsed
                         if not sent:
                             if etype == HISTORY_COMPLETE:
-                                await ws.send_json({
-                                    "method": "prompt",
-                                    "id": prompt_id,
-                                    "params": {"user_input": user_input},
-                                })
+                                await ws.send_json(
+                                    {
+                                        "method": "prompt",
+                                        "id": prompt_id,
+                                        "params": {"user_input": user_input},
+                                    }
+                                )
                                 sent = True
                             continue
                         if etype == "ContentPart":
@@ -145,8 +150,11 @@ class OpenKimoClient:
             data = json.loads(raw)
         except json.JSONDecodeError:
             return None
-        if isinstance(data, dict) and data.get("method") == "event":
-            params = data.get("params") or {}
+        if not isinstance(data, dict):
+            return None
+        if data.get("method") == "event":
+            raw_params = data.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
             etype = params.get("type")
             payload = params.get("payload")
             if etype and isinstance(payload, dict):
