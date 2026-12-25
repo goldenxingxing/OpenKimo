@@ -33,8 +33,9 @@ def test_save_config_keeps_previous_file_when_the_write_fails(
         save_config(modified, target)
 
     assert target.read_text(encoding="utf-8") == before
-    # No temp file may be left behind next to the config.
-    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+    # No temp file may be left behind next to the config; the advisory lock
+    # sidecar is the only other entry (kept so all writers share one inode).
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml", "config.toml.lock"]
 
 
 def test_save_config_replaces_atomically(tmp_path: Path) -> None:
@@ -99,4 +100,4 @@ def test_save_config_is_readable_after_partial_temp_cleanup(tmp_path: Path) -> N
     for _ in range(3):
         save_config(get_default_config(), target)
 
-    assert os.listdir(tmp_path) == ["config.toml"]
+    assert sorted(os.listdir(tmp_path)) == ["config.toml", "config.toml.lock"]
