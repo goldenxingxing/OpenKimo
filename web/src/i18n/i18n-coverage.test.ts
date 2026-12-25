@@ -58,7 +58,7 @@ const TEXT_PROPERTIES = new Set([
   "error",
 ]);
 const SOURCE_FILE = /\.(ts|tsx)$/;
-const TEST_OR_DECLARATION = /\.(test|d)\.ts$/;
+const TEST_OR_DECLARATION = /\.(test|d)\.tsx?$/;
 const LETTERS = /[A-Za-z]{2,}/;
 /** ids, paths and single class names */
 const IDENTIFIER_LIKE = /^[a-z0-9_\-./:#@]+$/;
