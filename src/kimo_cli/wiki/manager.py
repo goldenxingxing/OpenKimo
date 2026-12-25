@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
+from uuid import UUID
 
 from kimo_cli.wiki.initialize import CATEGORY_DIRS, WikiLayout, ensure_wiki
 from kimo_cli.wiki.lint import LintReport, lint_snapshot
@@ -337,19 +338,32 @@ class WikiManager:
         source: CurrentSource,
         instructions: WikiCandidate,
         context: WikiContext,
+        *,
+        expected_source: SourceRef | None = None,
     ) -> PreparedWikiChange | DiscardedCandidate:
         """Validate a current-session source, then prepare its structured candidate.
 
         The caller/model supplies the structured candidate as ``instructions``;
         this manager never performs a hidden model call or stores raw source text.
+
+        ``expected_source`` is the SourceRef the caller already authorized (and
+        reserved a grant for). The source is re-derived from the request and
+        must equal it, so what the grant covered is exactly what gets written.
         """
-        expected_source = self._source_ref_for_ingest(source, context)
-        if isinstance(expected_source, DiscardedCandidate):
-            return expected_source
+        source_ref = self.ingest_source_ref(source, session_id=context.session_id)
+        if isinstance(source_ref, DiscardedCandidate):
+            return source_ref
+        if expected_source is not None and source_ref != expected_source:
+            return DiscardedCandidate(
+                reason="ungrounded",
+                summary="Ingest source rejected",
+                detail="Ingest source no longer matches the source that was authorized",
+                retryable=True,
+            )
         # The ingest source is provenance the manager derived, so it attaches it
         # rather than demanding the candidate repeat a hash back. Asking for the
         # hash only ever produced a mismatch the model could not correct.
-        instructions = _with_source(instructions, expected_source)
+        instructions = _with_source(instructions, source_ref)
         ingest_context = context.model_copy(update={"operation": "ingest"})
         return self.prepare(instructions, ingest_context)
 
@@ -560,18 +574,24 @@ class WikiManager:
             hand_written=hand_written_pages(parse_log(snapshot.log_text)),
         )
 
-    def _source_ref_for_ingest(
+    def ingest_source_ref(
         self,
         source: CurrentSource,
-        context: WikiContext,
+        *,
+        session_id: UUID,
     ) -> SourceRef | DiscardedCandidate:
+        """Derive the portable provenance of an ingest source, or discard it.
+
+        Public so the tool can authorize the exact SourceRef before a grant is
+        reserved, and then require the manager to write that same one.
+        """
         if source.kind == "inline":
             assert source.content is not None
             if contains_sensitive_text(source.content):
                 return DiscardedCandidate(reason="sensitive", summary="Ingest source rejected")
             return SourceRef(
                 kind="conversation",
-                session_id=context.session_id,
+                session_id=session_id,
                 content_hash=content_hash(source.content.encode("utf-8")),
             )
         assert source.workspace_id is not None and source.relative_path is not None

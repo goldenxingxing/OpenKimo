@@ -61,6 +61,27 @@ class UserTrustedPaths:
                 return trusted
         return None
 
+    def covers_workspace(self, workspace_id: UUID) -> bool:
+        """Whether any trust entry was registered against *workspace_id*."""
+        return any(trusted.workspace_id == workspace_id for trusted in self.roots)
+
+    def workspace_allows(self, workspace_id: UUID, relative_path: str) -> bool:
+        """Whether a workspace-relative path is covered by the trust on that workspace.
+
+        A folder the user named is trusted whole. A single file they named is
+        trusted only as that exact path: its siblings, which share the parent
+        directory's registered workspace, are not.
+        """
+        allowed = False
+        for trusted in self.roots:
+            if trusted.workspace_id != workspace_id:
+                continue
+            if trusted.only_file is None:
+                return True
+            if trusted.only_file.relative_to(trusted.root).as_posix() == relative_path:
+                allowed = True
+        return allowed
+
 
 def mentioned_paths(text: str) -> list[Path]:
     """Existing absolute or ``~`` paths in *text*, resolved, in order of appearance.
@@ -135,4 +156,9 @@ def trust_user_mentioned_paths(runtime: Runtime, text: str) -> None:
             continue
         trusted.roots.append(TrustedRoot(workspace_id=workspace_id, root=root, only_file=only_file))
         if runtime.wiki_coordinator is not None:
-            runtime.wiki_coordinator.trust_workspace(workspace_id)
+            runtime.wiki_coordinator.trust_workspace(
+                workspace_id,
+                only_file=(
+                    only_file.relative_to(root).as_posix() if only_file is not None else None
+                ),
+            )

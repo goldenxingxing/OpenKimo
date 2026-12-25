@@ -249,6 +249,7 @@ class WikiTurnCoordinator:
         self.provenance_session_id = provenance_session_id
         self.workspace_id = workspace_id
         self._user_trusted_workspace_ids: set[UUID] = set()
+        self._user_trusted_restricted_paths: dict[UUID, set[str]] = {}
         self._track = telemetry_track
         self._lock = asyncio.Lock()
         self._owning_loop: asyncio.AbstractEventLoop | None = None
@@ -679,15 +680,33 @@ class WikiTurnCoordinator:
             self._safe_track("wiki_trigger_durable_intent", family=intent.family)
             return checkpoint
 
-    def trust_workspace(self, workspace_id: UUID) -> None:
-        """Accept workspace-file evidence from a folder the user named this session.
+    def trust_workspace(self, workspace_id: UUID, *, only_file: str | None = None) -> None:
+        """Accept workspace-file evidence from a folder or file the user named this session.
 
         The work directory is this runtime's own workspace; a folder the user
-        pointed at elsewhere is registered separately and admitted here. A set
-        add is atomic, so this is safe to call from the worker thread that
-        registered it.
+        pointed at elsewhere is registered separately and admitted here. A file
+        they named shares that folder's workspace, so ``only_file`` (its
+        workspace-relative path) limits the trust to that one file: a sibling
+        must not inherit it. Naming the folder itself lifts the restriction.
         """
-        self._user_trusted_workspace_ids.add(workspace_id)
+        if only_file is None:
+            self._user_trusted_workspace_ids.add(workspace_id)
+            self._user_trusted_restricted_paths.pop(workspace_id, None)
+            return
+        if workspace_id in self._user_trusted_workspace_ids:
+            return
+        self._user_trusted_restricted_paths.setdefault(workspace_id, set()).add(only_file)
+
+    def _workspace_source_admitted(self, source: SourceRef) -> bool:
+        """Whether a workspace-file source is inside a workspace trusted for it."""
+        if source.workspace_id == self.workspace_id:
+            return True
+        if source.workspace_id is None:
+            return False
+        if source.workspace_id in self._user_trusted_workspace_ids:
+            return True
+        allowed_paths = self._user_trusted_restricted_paths.get(source.workspace_id)
+        return allowed_paths is not None and source.path in allowed_paths
 
     async def checkpoint_sources(
         self, checkpoint_id: str, *, evidence_only: bool = False
@@ -1180,11 +1199,7 @@ class WikiTurnCoordinator:
         for source in source_refs:
             if source.kind != expected_kind:
                 raise WikiTriggerRejected("source kind does not match evidence class")
-            if (
-                source.kind == "workspace-file"
-                and source.workspace_id != self.workspace_id
-                and source.workspace_id not in self._user_trusted_workspace_ids
-            ):
+            if source.kind == "workspace-file" and not self._workspace_source_admitted(source):
                 raise WikiTriggerRejected("source workspace does not match this runtime")
             if source.kind == "conversation" and source.session_id != self.provenance_session_id:
                 raise WikiTriggerRejected("conversation source does not match this runtime session")

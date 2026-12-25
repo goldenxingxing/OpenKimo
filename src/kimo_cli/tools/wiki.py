@@ -35,6 +35,7 @@ from kimo_cli.wiki.triggers import (
     WikiAdmissionGrant,
     WikiCheckpoint,
 )
+from kimo_cli.wiki.trusted_paths import UserTrustedPaths
 from kimo_cli.wiki.value_gate import DiscardedCandidate, WikiContext
 
 _ARCHIVE_SUFFIXES = frozenset({".7z", ".bz2", ".gz", ".rar", ".tar", ".tgz", ".xz", ".zip"})
@@ -558,25 +559,99 @@ class Wiki(CallableTool2[Params]):
             }
         )
 
+    async def _verified_ingest_source(
+        self,
+        manager: WikiManager,
+        source: CurrentSource,
+        checkpoint: WikiCheckpoint | None,
+    ) -> SourceRef | ToolError:
+        """Derive an ingest source's SourceRef and admit it by kind before any grant.
+
+        The grant hashes only the candidate, so a source that was never verified
+        could ride along after it. Inline content must be text this session's
+        trusted turn produced (or a conversation source the checkpoint observed);
+        a workspace file must resolve inside a workspace this session is allowed
+        to read, or a folder or single file the user named.
+        """
+        trusted = self.current_context(self._runtime)
+        if trusted is None:
+            return ToolError(
+                message=(
+                    "Wiki write proposal is unavailable until trusted session context is ready."
+                ),
+                brief="Wiki context unavailable",
+            )
+        derived = await asyncio.to_thread(
+            manager.ingest_source_ref, source, session_id=trusted.provenance_session_id
+        )
+        if isinstance(derived, DiscardedCandidate):
+            detail = f" ({derived.detail})" if derived.detail else ""
+            return ToolError(
+                message=f"Wiki candidate discarded: {derived.reason}{detail}.",
+                brief="Wiki candidate discarded",
+            )
+        if derived.kind == "conversation":
+            observed_keys: frozenset[str] = frozenset()
+            coordinator = getattr(self._runtime, "wiki_coordinator", None)
+            if checkpoint is not None and coordinator is not None:
+                observed = await coordinator.checkpoint_sources(
+                    checkpoint.checkpoint_id, evidence_only=True
+                )
+                observed_keys = frozenset(
+                    _canonical_source_key(item) for item in observed if item.kind == "conversation"
+                )
+            if (
+                derived.content_hash not in trusted.conversation_hashes
+                and _canonical_source_key(derived) not in observed_keys
+            ):
+                return ToolError(
+                    message=(
+                        "Wiki ingest inline content is not a trusted message or an observed "
+                        "source in this session. The checkpoint is still open: send content "
+                        "the user wrote this turn, or use a workspace-file source."
+                    ),
+                    brief="Wiki ingest source not verified",
+                )
+        elif derived.kind == "workspace-file" and not _workspace_file_is_allowed(
+            self._runtime,
+            derived.workspace_id,
+            derived.path,
+            trusted.allowed_workspace_ids | _user_trusted_workspace_ids(self._runtime),
+        ):
+            return ToolError(
+                message="Wiki ingest source is outside the trusted allowed workspace.",
+                brief="Wiki candidate discarded",
+            )
+        return derived
+
     async def _reserve_grant(
         self,
         manager: WikiManager,
         checkpoint: WikiCheckpoint,
         params: Params,
         candidate_hash: str,
+        *,
+        ingest_source: SourceRef | None = None,
     ) -> GrantReservation:
         coordinator = getattr(self._runtime, "wiki_coordinator", None)
         assert params.candidate is not None
         if coordinator is None:
             return GrantReservation(reason="not_open")
+        trusted = self.current_context(self._runtime)
+        allowed_workspaces = (
+            trusted.allowed_workspace_ids if trusted is not None else frozenset()
+        ) | _user_trusted_workspace_ids(self._runtime)
         if (
             params.source is not None
             and params.source.kind == "workspace-file"
-            and params.source.workspace_id != self._runtime.workspace_id
-            and params.source.workspace_id not in _user_trusted_workspace_ids(self._runtime)
+            and not _workspace_file_is_allowed(
+                self._runtime,
+                params.source.workspace_id,
+                params.source.relative_path,
+                allowed_workspaces,
+            )
         ):
             return GrantReservation(reason="unobserved_source")
-        trusted = self.current_context(self._runtime)
         conversation_hashes: frozenset[str] = (
             trusted.conversation_hashes if trusted is not None else frozenset[str]()
         )
@@ -588,22 +663,39 @@ class Wiki(CallableTool2[Params]):
         observed = await coordinator.checkpoint_sources(
             checkpoint.checkpoint_id, evidence_only=True
         )
+        observed_keys = frozenset(
+            _canonical_source_key(source) for source in observed if source.kind == "conversation"
+        )
+        trusted_paths = _runtime_trusted_paths(self._runtime)
         verified = await asyncio.to_thread(
             _verified_source_keys,
             manager,
             params.candidate,
             conversation_hashes,
             session_id,
-            observed_conversation_keys=frozenset(
-                _canonical_source_key(source)
-                for source in observed
-                if source.kind == "conversation"
-            ),
+            observed_conversation_keys=observed_keys,
+            trusted_paths=trusted_paths,
         )
+        source_keys = _candidate_source_keys(params.candidate)
+        if ingest_source is not None:
+            # The source the manager will attach is part of what this grant
+            # authorizes: it must be verified and observed, like any candidate
+            # source, or the write it backs would not be grounded in evidence.
+            key = _canonical_source_key(ingest_source)
+            source_keys = source_keys | {key}
+            if _source_is_verified(
+                manager,
+                ingest_source,
+                conversation_hashes,
+                session_id,
+                observed_keys,
+                trusted_paths,
+            ):
+                verified = verified | {key}
         return await coordinator.reserve_grant_detailed(
             checkpoint.checkpoint_id,
             candidate_hash=candidate_hash,
-            source_keys=_candidate_source_keys(params.candidate),
+            source_keys=source_keys,
             verified_source_keys=verified,
         )
 
@@ -638,7 +730,17 @@ class Wiki(CallableTool2[Params]):
             return source_error
         operation = cast(Literal["remember", "ingest"], params.operation)
         grant: WikiAdmissionGrant | None = None
+        ingest_source_ref: SourceRef | None = None
         if isinstance(resolvable, WikiCheckpoint):
+            if params.operation == "ingest":
+                assert params.source is not None
+                # Authorize the source the same way the candidate is: resolved
+                # and verified before a grant exists, so the grant covers what
+                # the manager will actually attach to the pages.
+                checked = await self._verified_ingest_source(manager, params.source, resolvable)
+                if isinstance(checked, ToolError):
+                    return checked
+                ingest_source_ref = checked
             params = params.model_copy(
                 update={
                     "candidate": await self._fill_sources_from_checkpoint(
@@ -648,7 +750,11 @@ class Wiki(CallableTool2[Params]):
             )
             assert params.candidate is not None
             reservation = await self._reserve_grant(
-                manager, resolvable, params, _candidate_hash(params.candidate)
+                manager,
+                resolvable,
+                params,
+                _candidate_hash(params.candidate),
+                ingest_source=ingest_source_ref,
             )
             grant = reservation.grant
             if grant is None:
@@ -658,13 +764,24 @@ class Wiki(CallableTool2[Params]):
                 )
             context = WikiContext.from_grant(grant, operation)
         else:
+            if params.operation == "ingest":
+                assert params.source is not None
+                checked = await self._verified_ingest_source(manager, params.source, None)
+                if isinstance(checked, ToolError):
+                    return checked
+                ingest_source_ref = checked
             legacy = self._context(operation, params.candidate, params.source)
             if isinstance(legacy, ToolError):
                 return legacy
             context = legacy
         try:
             return await self._prepare_and_commit(
-                manager, params, context, resolvable=resolvable, grant=grant
+                manager,
+                params,
+                context,
+                resolvable=resolvable,
+                grant=grant,
+                ingest_source=ingest_source_ref,
             )
         except (WikiBusyError, WikiConflictError, WikiRecoveryRequired):
             # The Wiki moved under us. Hand the checkpoint back so the identical
@@ -718,6 +835,7 @@ class Wiki(CallableTool2[Params]):
         *,
         resolvable: object,
         grant: WikiAdmissionGrant | None,
+        ingest_source: SourceRef | None = None,
     ) -> ToolReturnValue:
         assert params.candidate is not None
         prepared: PreparedWikiChange | DiscardedCandidate
@@ -730,6 +848,7 @@ class Wiki(CallableTool2[Params]):
                 params.source,
                 params.candidate,
                 context,
+                expected_source=ingest_source,
             )
         if isinstance(prepared, DiscardedCandidate):
             track_wiki_event(
@@ -869,18 +988,23 @@ class Wiki(CallableTool2[Params]):
         if (
             source is not None
             and source.kind == "workspace-file"
-            and source.workspace_id not in trusted.allowed_workspace_ids
+            and not _workspace_file_is_allowed(
+                self._runtime,
+                source.workspace_id,
+                source.relative_path,
+                trusted.allowed_workspace_ids,
+            )
         ):
             return ToolError(
                 message="Wiki ingest source is outside the trusted allowed workspace.",
                 brief="Wiki candidate discarded",
             )
-        if not _sources_are_trusted(candidate, source, trusted):
+        if not _sources_are_trusted(candidate, source, trusted, self._runtime):
             return ToolError(
                 message="Wiki candidate is not grounded in this session's trusted sources.",
                 brief="Wiki candidate discarded",
             )
-        source_evidence = _has_independent_source_evidence(candidate, trusted)
+        source_evidence = _has_independent_source_evidence(candidate, trusted, self._runtime)
         cross_turn_utility = (
             trusted.candidate_high_value or trusted.explicit_remember_intent or source_evidence
         )
@@ -976,6 +1100,7 @@ def _verified_source_keys(
     session_id: UUID,
     *,
     observed_conversation_keys: frozenset[str] = frozenset(),
+    trusted_paths: UserTrustedPaths | None = None,
 ) -> frozenset[str]:
     """Re-derive each claimed source and keep only those still resolvable.
 
@@ -998,31 +1123,61 @@ def _verified_source_keys(
     one the runtime's own evidence observed, hash included, so a fabricated
     ref cannot get through. Drift is a property of the stored page, and
     `wiki.lint` already reports it as `stale_provenance`.
+
+    When ``trusted_paths`` is given, a source in a workspace the user trusted
+    only as a single file must name that exact path: resolving a sibling would
+    otherwise lend it the named file's trust.
     """
     verified: set[str] = set()
     for source in (
         *candidate.sources,
         *(source for change in candidate.pages for source in change.page.sources),
     ):
-        key = _canonical_source_key(source)
-        if source.kind == "workspace-file":
-            try:
-                resolved = manager.registry.resolve(source)
-            except (OSError, ValueError):
-                continue
-            # `resolve` returns a path only when it is still contained in a
-            # registered workspace and still a readable file.
-            if resolved is not None:
-                verified.add(key)
-        elif source.kind == "web":
-            if source.url is not None and not has_url_credentials(str(source.url)):
-                verified.add(key)
-        elif source.kind == "conversation":
-            if source.session_id == session_id and (
-                source.content_hash in conversation_hashes or key in observed_conversation_keys
-            ):
-                verified.add(key)
+        if _source_is_verified(
+            manager,
+            source,
+            conversation_hashes,
+            session_id,
+            observed_conversation_keys,
+            trusted_paths,
+        ):
+            verified.add(_canonical_source_key(source))
     return frozenset(verified)
+
+
+def _source_is_verified(
+    manager: WikiManager,
+    source: SourceRef,
+    conversation_hashes: frozenset[str],
+    session_id: UUID,
+    observed_conversation_keys: frozenset[str],
+    trusted_paths: UserTrustedPaths | None,
+) -> bool:
+    """Whether one source still resolves and is covered by this session's trust."""
+    if source.kind == "workspace-file":
+        if (
+            trusted_paths is not None
+            and source.workspace_id is not None
+            and source.path is not None
+            and trusted_paths.covers_workspace(source.workspace_id)
+            and not trusted_paths.workspace_allows(source.workspace_id, source.path)
+        ):
+            return False
+        try:
+            resolved = manager.registry.resolve(source)
+        except (OSError, ValueError):
+            return False
+        # `resolve` returns a path only when it is still contained in a
+        # registered workspace and still a readable file.
+        return resolved is not None
+    if source.kind == "web":
+        return source.url is not None and not has_url_credentials(str(source.url))
+    if source.kind == "conversation":
+        return source.session_id == session_id and (
+            source.content_hash in conversation_hashes
+            or _canonical_source_key(source) in observed_conversation_keys
+        )
+    return False
 
 
 def _ok(payload: object, *, brief: str) -> ToolReturnValue:
@@ -1091,24 +1246,60 @@ def _is_remember_revocation(user_text: str) -> bool:
     return False
 
 
-def _user_trusted_workspace_ids(runtime: Runtime) -> frozenset[UUID]:
-    """Workspaces registered for folders and files the user named this session."""
+def _runtime_trusted_paths(runtime: Runtime) -> UserTrustedPaths | None:
     trusted = getattr(runtime, "wiki_trusted_paths", None)
+    return trusted if isinstance(trusted, UserTrustedPaths) else None
+
+
+def _user_trusted_workspace_ids(runtime: Runtime) -> frozenset[UUID]:
+    """Workspaces the user named as folders this session, trusted as a whole.
+
+    A single file the user named shares its parent folder's registered workspace
+    id; it is admitted only by exact path (`_workspace_file_is_allowed`), never
+    by workspace id alone.
+    """
+    trusted = _runtime_trusted_paths(runtime)
     if trusted is None:
         return frozenset()
-    return frozenset(root.workspace_id for root in trusted.roots)
+    return frozenset(root.workspace_id for root in trusted.roots if root.only_file is None)
+
+
+def _workspace_file_is_allowed(
+    runtime: Runtime,
+    workspace_id: UUID | None,
+    relative_path: str | None,
+    allowed_workspace_ids: frozenset[UUID],
+) -> bool:
+    """Whether a workspace-file source is covered by this session's trust.
+
+    A workspace the session is allowed or the user trusted as a folder admits
+    every file in it. A single file the user named admits only that exact path,
+    so a sibling in the same parent folder is refused.
+    """
+    if workspace_id is None or relative_path is None:
+        return False
+    if workspace_id in allowed_workspace_ids:
+        return True
+    trusted = _runtime_trusted_paths(runtime)
+    return trusted is not None and trusted.workspace_allows(workspace_id, relative_path)
 
 
 def _sources_are_trusted(
     candidate: WikiCandidate,
     current_source: CurrentSource | None,
     context: WikiToolContext,
+    runtime: Runtime,
 ) -> bool:
     """Verify all supplied provenance against the trusted current-turn context."""
     if (
         current_source is not None
         and current_source.kind == "workspace-file"
-        and current_source.workspace_id not in context.allowed_workspace_ids
+        and not _workspace_file_is_allowed(
+            runtime,
+            current_source.workspace_id,
+            current_source.relative_path,
+            context.allowed_workspace_ids,
+        )
     ):
         return False
     sources = (
@@ -1123,7 +1314,9 @@ def _sources_are_trusted(
             ):
                 return False
         elif source.kind == "workspace-file":
-            if source.workspace_id not in context.allowed_workspace_ids:
+            if not _workspace_file_is_allowed(
+                runtime, source.workspace_id, source.path, context.allowed_workspace_ids
+            ):
                 return False
         elif not context.reliable_source:
             return False
@@ -1133,6 +1326,7 @@ def _sources_are_trusted(
 def _has_independent_source_evidence(
     candidate: WikiCandidate,
     context: WikiToolContext,
+    runtime: Runtime,
 ) -> bool:
     """Derive durable-source evidence without trusting candidate value labels."""
     sources = (
@@ -1140,7 +1334,12 @@ def _has_independent_source_evidence(
         *(source for page in candidate.pages for source in page.page.sources),
     )
     return bool(sources) and all(
-        (source.kind == "workspace-file" and source.workspace_id in context.allowed_workspace_ids)
+        (
+            source.kind == "workspace-file"
+            and _workspace_file_is_allowed(
+                runtime, source.workspace_id, source.path, context.allowed_workspace_ids
+            )
+        )
         or (source.kind == "web" and context.reliable_source)
         for source in sources
     )
