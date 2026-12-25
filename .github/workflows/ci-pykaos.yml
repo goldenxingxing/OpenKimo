@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/ci-pykaos.yml"
+      - "Makefile"
+      - "src/kimo_cli/deps/Makefile"
       - "packages/kaos/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -13,6 +15,8 @@ on:
       - main
     paths:
       - ".github/workflows/ci-pykaos.yml"
+      - "Makefile"
+      - "src/kimo_cli/deps/Makefile"
       - "packages/kaos/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -76,6 +80,9 @@ jobs:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: uv sync --frozen --all-extras --project packages/kaos
 
+      # SSH integration tests (packages/kaos/tests/test_ssh_kaos.py) are
+      # provisioned and enforced only on ubuntu-22.04. The macOS and Windows
+      # legs have no local sshd, so those tests are expected to skip there.
       - name: Configure local SSH server
         if: matrix.runner == 'ubuntu-22.04'
         run: |
@@ -103,6 +110,45 @@ jobs:
         if: matrix.runner == 'ubuntu-22.04'
         run: ssh -i "$HOME/.ssh/id_ci" -o BatchMode=yes -o StrictHostKeyChecking=yes "$USER@127.0.0.1" true
 
+      # The OpenSSH binary check above does not exercise asyncssh, which is the
+      # client library SSHKaos actually uses. Connect through SSHKaos.create so
+      # a regression in the asyncssh/SFTP path fails the job instead of being
+      # masked as a test skip.
+      - name: Verify asyncssh SSHKaos connectivity
+        if: matrix.runner == 'ubuntu-22.04'
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv run --project packages/kaos python - <<'PY'
+          import asyncio
+          import os
+
+          from kaos.ssh import SSHKaos
+
+
+          async def main() -> None:
+              key_paths = [
+                  p for p in os.environ.get("KAOS_SSH_KEY_PATHS", "").split(",") if p
+              ]
+              kaos = await SSHKaos.create(
+                  os.environ.get("KAOS_SSH_HOST", "127.0.0.1"),
+                  port=int(os.environ.get("KAOS_SSH_PORT", "22")),
+                  username=os.environ.get("KAOS_SSH_USERNAME"),
+                  key_paths=key_paths or None,
+              )
+              try:
+                  proc = await kaos.exec("true")
+                  code = await proc.wait()
+                  if code != 0:
+                      raise SystemExit(f"remote `true` exited with {code}")
+              finally:
+                  await kaos.unsafe_close()
+
+
+          asyncio.run(main())
+          PY
+
       - name: Run checks
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -112,3 +158,20 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: make test-pykaos
+
+      # `make test-pykaos` turns SSH connection failures into pytest skips, so a
+      # broken SSH backend could still report green. Re-run the SSH suite where
+      # sshd is provisioned and fail if any test was skipped.
+      - name: Assert SSH integration tests are not skipped
+        if: matrix.runner == 'ubuntu-22.04'
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          uv run --project packages/kaos --directory packages/kaos \
+            pytest tests/test_ssh_kaos.py -q -rs 2>&1 | tee "$log"
+          if grep -Eq '[0-9]+ skipped' "$log"; then
+            echo "::error::SSH integration tests were skipped on a runner that provisions sshd" >&2
+            exit 1
+          fi

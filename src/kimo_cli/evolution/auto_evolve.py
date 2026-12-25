@@ -115,6 +115,18 @@ def _iter_all_records(work_dir: Path | None = None) -> list:
     TurnEvidence — ``library.iter_session_records`` returns one row per
     line, and we forward them as-is.
     """
+    roots = _iter_record_roots(work_dir)
+
+    out = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        out.extend(library.iter_session_records(root))
+    return out
+
+
+def _iter_record_roots(work_dir: Path | None) -> list[Path]:
+    """The roots ``_iter_all_records`` reads: this work dir plus share."""
     roots: list[Path] = []
     if work_dir is not None:
         # work_dir may be a KaosPath (``session.work_dir`` is a KaosPath);
@@ -127,13 +139,47 @@ def _iter_all_records(work_dir: Path | None = None) -> list:
         roots.append(wd / "session-data")
         roots.append(wd / ".kimo" / "sessions")
     roots.append(get_share_dir() / "sessions")
+    return roots
 
-    out = []
-    for root in roots:
-        if not root.is_dir():
+
+def _preflight_records(work_dir: Path | None) -> list:
+    """Evidence the preflight counts: the work-dir roots plus the whole library.
+
+    ``library.iter_all_session_records`` (what ``editor.propose`` and
+    ``verify.select_tasks`` read) covers share + every work dir registered in
+    kimo.json; ``_iter_all_records`` covers the work dir in hand even when it
+    is not registered yet. Roots are deduped by resolved path so the same
+    records file is never parsed twice.
+    """
+    records = list(_iter_all_records(work_dir))
+    local_roots = {root.resolve() for root in _iter_record_roots(work_dir)}
+    for root in library.session_record_roots():
+        try:
+            resolved = root.resolve()
+        except OSError:
             continue
-        out.extend(library.iter_session_records(root))
-    return out
+        if resolved in local_roots or not root.is_dir():
+            continue
+        records.extend(library.iter_session_records(root))
+    return records
+
+
+def _replayable_tasks(records) -> list[str]:
+    """Distinct tasks ``verify.select_tasks`` is willing to replay.
+
+    Same admission filter: the task needs a completed turn and must pass
+    ``verify.is_verify_safe_task`` (no side-effect, notification or
+    context-dependent prompts). Counting raw completed turns let the preflight
+    pass on a library of unsafe tasks, spend an editor call, and then fail
+    inside verify with "No completed replayable tasks found".
+    """
+    return sorted(
+        {
+            r.task
+            for r in records
+            if r.outcome == "completed" and r.task and verify.is_verify_safe_task(r.task)
+        }
+    )
 
 
 def _min_evidence(config) -> int:
@@ -192,11 +238,21 @@ async def _run_cycle(config, work_dir: Path | None = None) -> AutoEvolveResult:
     result = AutoEvolveResult(attempted=True)
 
     # Preflight evidence depth — refuse to burn tokens on thin libraries.
-    records = _iter_all_records(work_dir)
+    #
+    # Two checks, both against the pool propose/verify actually consume:
+    # * enough completed turns overall (union of every root we know of, so a
+    #   library living in another registered work dir is not missed);
+    # * at least one task select_tasks would replay, judged with the same
+    #   side-effect gate — verify raises when every task is filtered out.
+    records = _preflight_records(work_dir)
     completed = sum(1 for r in records if r.outcome == "completed" and r.task)
+    replayable = len(_replayable_tasks(records))
     threshold = _min_evidence(config)
-    if completed < threshold:
-        result.error = f"insufficient_evidence: {completed} completed turns < {threshold} required"
+    if completed < threshold or replayable < 1:
+        result.error = (
+            f"insufficient_evidence: {completed} completed turns "
+            f"({replayable} replayable tasks) < {threshold} required"
+        )
         result.attempted = False
         result.skip_reason = result.error
         return result
@@ -216,12 +272,12 @@ async def _run_cycle(config, work_dir: Path | None = None) -> AutoEvolveResult:
         result.verdict = None
 
     # Step 3: annotate meta.json so the Admin panel can flag this as
-    # auto-produced.
-    entry = prop.entry
-    meta = dict(entry.meta)
-    meta["auto_verified_at"] = time.time()
-    meta["auto_verdict"] = result.verdict
-    library.save_meta(entry.path, meta)
+    # auto-produced. Resolve the entry again instead of reusing the snapshot:
+    # verify takes many minutes of sub-agent runs, and a human may have adopted
+    # this proposal meanwhile (the directory moves to adopted/<id>, so writing
+    # the old path raised FileNotFoundError and lost the annotation) or
+    # rewritten its meta.json.
+    _annotate_proposal(result.proposal_id, result.verdict)
 
     # Step 4: audit.
     duration_ms = int((time.time() - started) * 1000)
@@ -237,6 +293,48 @@ async def _run_cycle(config, work_dir: Path | None = None) -> AutoEvolveResult:
         },
     )
     return result
+
+
+# --- Meta annotation --------------------------------------------------------
+
+
+def _find_entry(proposal_id: str) -> library.Entry | None:
+    """Locate a proposal by id wherever it currently lives (proposals/ or adopted/)."""
+    for entries in (library.list_proposals(), library.list_adopted()):
+        for entry in entries:
+            if entry.id == proposal_id or entry.path.name == proposal_id:
+                return entry
+    return None
+
+
+def _annotate_proposal(proposal_id: str | None, verdict: str | None) -> bool:
+    """Merge ``auto_verified_at`` / ``auto_verdict`` into the entry's latest meta.
+
+    Re-reads the on-disk meta before writing so a status written by a
+    concurrent adopt (``status='adopted'``) is kept, and returns False without
+    raising when the entry is gone: the verify run itself succeeded, so a
+    missing directory must not turn the cycle into a failure.
+    """
+    if not proposal_id:
+        return False
+    entry = _find_entry(proposal_id)
+    if entry is None:
+        logger.warning(
+            "Auto-evolve proposal {id} no longer exists; skipping meta annotation",
+            id=proposal_id,
+        )
+        return False
+    meta = dict(entry.meta)
+    meta["auto_verified_at"] = time.time()
+    meta["auto_verdict"] = verdict
+    try:
+        library.save_meta(entry.path, meta)
+    except OSError:
+        logger.warning(
+            "Failed to annotate meta.json for proposal {id}", id=proposal_id, exc_info=True
+        )
+        return False
+    return True
 
 
 # --- Public entry points ----------------------------------------------------

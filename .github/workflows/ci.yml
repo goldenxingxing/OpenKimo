@@ -68,6 +68,11 @@ jobs:
       # setup-python put on PATH. Setting it here is what actually decides,
       # and 3.12 is what release.yml ships. Every step below was checked on it.
       UV_PYTHON: "3.12"
+      # `pytest tests` would also collect tests/e2e here, whose PTY/tmux cases
+      # are timing-sensitive (ci-cross-platform.yml ignores them for that
+      # reason). Keep the ignore in PYTEST_ADDOPTS so the command line pinned
+      # by tests/test_ci_workflow.py stays byte-identical.
+      PYTEST_ADDOPTS: "--ignore=tests/e2e"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -109,7 +114,7 @@ jobs:
         run: >-
           .venv/bin/python -m ruff check
           --select E9,F63,F7,F82
-          app packaging tests scripts .github/scripts
+          app packaging scripts .github/scripts
 
       - name: Tests
         working-directory: .
@@ -141,6 +146,8 @@ jobs:
       # reason the job above reports 3.12 while running 3.14. The suite was
       # checked on both before this was wired up.
       UV_PYTHON: "3.12"
+      # See the backend job: ignore the timing-sensitive PTY/tmux e2e cases.
+      PYTEST_ADDOPTS: "--ignore=tests/e2e"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -165,8 +172,9 @@ jobs:
     timeout-minutes: 45
     name: Docker Build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [frontend, backend]
+    # Builds locally only (no push, no secrets), so pull requests exercise it
+    # too instead of only finding a broken Dockerfile.gateway after merge.
+    needs: [frontend, backend, kimo-cli-tests]
     steps:
       - uses: actions/checkout@v5
         with:

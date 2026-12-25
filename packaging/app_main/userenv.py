@@ -96,9 +96,7 @@ def _ensure_wrappers(p: AppPaths) -> None:
 
     _write_wrapper(
         python_shim,
-        '#!/bin/sh\n'
-        + common
-        + f'exec {bundled_python} "$@"\n',
+        "#!/bin/sh\n" + common + f'exec {bundled_python} "$@"\n',
     )
     # python3 alias
     python3_shim = p.userbase_bin / "python3"
@@ -118,9 +116,7 @@ def _ensure_wrappers(p: AppPaths) -> None:
 
     _write_wrapper(
         pip_shim,
-        '#!/bin/sh\n'
-        + common
-        + f'exec {bundled_python} -m pip "$@"\n',
+        "#!/bin/sh\n" + common + f'exec {bundled_python} -m pip "$@"\n',
     )
     pip3_shim = p.userbase_bin / "pip3"
     try:
@@ -144,13 +140,28 @@ def _maybe_install_cli_symlink(p: AppPaths) -> None:
     src = p.cli_wrapper
     if not target.parent.exists() or not src.exists():
         return
+    tmp_link = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        if target.is_symlink() or target.exists():
-            if target.is_symlink() and target.resolve() == src.resolve():
+        if target.is_symlink():
+            current = os.readlink(target)
+            if (target.parent / current).resolve() == src.resolve():
                 return
-            target.unlink()
-        target.symlink_to(src)
+            if Path(current).name != src.name:
+                # Someone else's link (another tool or the user's own file
+                # shortcut): replacing it would destroy it.
+                log.warning("leaving unrelated symlink %s -> %s untouched", target, current)
+                return
+        elif target.exists():
+            # A regular file or directory the user owns; never delete it.
+            log.warning("leaving existing file %s untouched (not a CLI symlink)", target)
+            return
+        # Link beside the target, then rename over it: os.replace is atomic,
+        # so the command is never missing and a half-named link is never seen.
+        tmp_link.unlink(missing_ok=True)
+        tmp_link.symlink_to(src)
+        os.replace(tmp_link, target)
     except OSError:
+        tmp_link.unlink(missing_ok=True)
         # Not fatal — the app runs fine without the `<slug>` shortcut — but
         # silence left "the command is missing from my shell" with nothing to
         # look at. A permission-denied on ~/.local/bin says it in one line.
@@ -161,6 +172,17 @@ def setup(p: AppPaths) -> None:
     """One-shot bootstrap: pip.conf + bin/ wrappers + ~/.local/bin symlink."""
     p.userbase.mkdir(parents=True, exist_ok=True)
     p.userbase_bin.mkdir(parents=True, exist_ok=True)
+    # Create the overlay site-packages up front. `user_site_packages` only
+    # reports directories that exist, and a fresh userbase has none until the
+    # first `pip install` — which happens after the server has already frozen
+    # its environment, so the freshly installed package would stay invisible
+    # until a restart. Creating it here means every server launch already
+    # carries the directory on PYTHONPATH.
+    version = _bundled_python_version(p)
+    if version is not None:
+        (p.userbase / "lib" / f"python{version}" / "site-packages").mkdir(
+            parents=True, exist_ok=True
+        )
     _write_pip_conf(p)
     _ensure_wrappers(p)
     _maybe_install_cli_symlink(p)
@@ -182,6 +204,9 @@ def user_site_packages(p: AppPaths) -> list[str]:
     another version's site-packages on this interpreter's path is worse than
     leaving the overlay off: a C extension built for 3.14 does not load in
     3.12, it raises where the import used to simply fail.
+
+    `setup()` pre-creates the version-matched directory so the overlay is on
+    the path from the first server launch, before any `pip install` has run.
     """
     version = _bundled_python_version(p)
     if version is not None:

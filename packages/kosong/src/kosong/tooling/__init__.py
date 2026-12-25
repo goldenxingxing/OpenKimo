@@ -233,14 +233,17 @@ class DisplayBlock(BaseModel, ABC):
                     if not isinstance(type_value, str):
                         raise ValueError(f"Cannot validate {value} as DisplayBlock")
                     target_class = cls.__display_block_registry.get(type_value)
-                    if target_class is None:
+                    # `UnknownDisplayBlock` registers itself under "unknown" via its
+                    # default `type`, but payloads of that type must still go through
+                    # the fallback wrapping below unless they are already in
+                    # serialized `{"type", "data"}` form.
+                    if target_class is None or target_class is UnknownDisplayBlock:
                         raw = cast(dict[str, Any], value)
-                        if set(raw.keys()) == {"type", "data"} and isinstance(
-                            raw.get("data"), dict
-                        ):
+                        if set(raw.keys()) == {"type", "data"}:
                             # Already serialized as UnknownDisplayBlock: unwrap
                             # instead of nesting another {"data": ...} layer.
-                            data = cast(dict[str, Any], raw["data"])
+                            # `data` is `JsonType`, so it need not be a dict.
+                            data = raw["data"]
                         else:
                             data = {k: v for k, v in raw.items() if k != "type"}
                         return UnknownDisplayBlock.model_validate(
@@ -307,12 +310,20 @@ class ToolOk(ToolReturnValue):
         output: str | ContentPart | list[ContentPart],
         message: str = "",
         brief: str = "",
+        **data: Any,
     ) -> None:
+        # Pydantic validates all model fields and calls `cls(**fields)`, so
+        # `display`/`extras`/`is_error` must also be accepted here.
+        display = data.pop("display", None)
+        if display is None:
+            display = [BriefDisplayBlock(text=brief)] if brief else []
+        data.pop("is_error", None)
         super().__init__(
             is_error=False,
             output=([output] if isinstance(output, ContentPart) else output),
             message=message,
-            display=[BriefDisplayBlock(text=brief)] if brief else [],
+            display=display,
+            **data,
         )
 
 
@@ -320,13 +331,25 @@ class ToolError(ToolReturnValue):
     """Subclass of `ToolReturnValue` representing a failed tool call."""
 
     def __init__(
-        self, *, message: str, brief: str, output: str | ContentPart | list[ContentPart] = ""
+        self,
+        *,
+        message: str,
+        brief: str = "",
+        output: str | ContentPart | list[ContentPart] = "",
+        **data: Any,
     ):
+        # See `ToolOk.__init__`: accept the remaining model fields so that
+        # `model_validate` round-trips work.
+        display = data.pop("display", None)
+        if display is None:
+            display = [BriefDisplayBlock(text=brief)] if brief else []
+        data.pop("is_error", None)
         super().__init__(
             is_error=True,
             output=([output] if isinstance(output, ContentPart) else output),
             message=message,
-            display=[BriefDisplayBlock(text=brief)] if brief else [],
+            display=display,
+            **data,
         )
 
 

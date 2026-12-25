@@ -59,6 +59,7 @@ jobs:
     concurrency:
       group: gitee-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
       cancel-in-progress: false
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,14 +74,32 @@ jobs:
         # default branch to anchor target_commitish), so seed a README once.
         run: |
           repo="qunwei/OpenKimo-releases"
-          branches=$(curl -sf "https://gitee.com/api/v5/repos/$repo/branches?access_token=$GITEE_ACCESS_TOKEN")
+          api="https://gitee.com/api/v5/repos/$repo"
+          # Bound every call and retry transient 429/5xx/connection errors the
+          # same way sync_gitee_release.py does; -sS keeps error messages and
+          # the response body on failure is no longer discarded.
+          curl_opts=(--connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors -sS -f)
+          branches=$(curl "${curl_opts[@]}" "$api/branches?access_token=$GITEE_ACCESS_TOKEN")
           if [ "$branches" = "[]" ]; then
             echo "Empty repo detected; creating README.md"
             readme=$(printf '# OpenKimo Releases\n\nOpenKimo 安装包发布仓库，请在发行版页面下载。\n' | base64 -w0)
-            curl -sf -X POST "https://gitee.com/api/v5/repos/$repo/contents/README.md" \
+            if ! curl "${curl_opts[@]}" -X POST "$api/contents/README.md" \
               --data-urlencode "access_token=$GITEE_ACCESS_TOKEN" \
               --data-urlencode "content=$readme" \
-              --data-urlencode "message=docs: initialize releases repo" > /dev/null
+              --data-urlencode "message=docs: initialize releases repo"; then
+              # The concurrency group is per tag, so another run for a
+              # different tag may have seeded the repo first and our POST was
+              # rejected because the path already exists. Only fail when the
+              # repository is still empty.
+              branches=$(curl "${curl_opts[@]}" "$api/branches?access_token=$GITEE_ACCESS_TOKEN")
+              if [ "$branches" = "[]" ]; then
+                echo "::error::Failed to seed $repo and the repository is still empty" >&2
+                exit 1
+              fi
+              echo "Repository was already seeded by another run; continuing"
+            else
+              echo
+            fi
           fi
 
       - name: Synchronize Gitee Release

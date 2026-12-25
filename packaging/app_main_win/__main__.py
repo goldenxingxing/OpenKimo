@@ -97,6 +97,7 @@ class TrayIcon(pystray.Icon):
 _WM_LBUTTONUP = 0x0202
 _WM_RBUTTONUP = 0x0205
 
+
 class OpenKimoApp:
     """System-tray supervisor.
 
@@ -112,6 +113,12 @@ class OpenKimoApp:
         self._opened_once = False
         self._last_reason: str | None = None
         self._settings_proc: subprocess.Popen | None = None
+        # Guards the check-then-spawn of ``_settings_proc``: first-run startup
+        # (worker thread) and a menu click (UI thread) can race into it.
+        self._settings_lock = threading.Lock()
+        # Set on the first quit request: nothing may start a server after it.
+        self._closing = threading.Event()
+        self._quit_started = threading.Event()
 
         # Tray icon image. Fall back to a generated solid square if the
         # packaged .ico is missing — pystray requires a PIL Image.
@@ -133,9 +140,7 @@ class OpenKimoApp:
         )
 
         # Run blocking startup work off the pystray UI thread.
-        self._worker = threading.Thread(
-            target=self._startup, name="kimo-startup", daemon=True
-        )
+        self._worker = threading.Thread(target=self._startup, name="kimo-startup", daemon=True)
 
     # ---- menu construction --------------------------------------------
 
@@ -206,20 +211,26 @@ class OpenKimoApp:
         except Exception:
             log.exception("seed_branding failed")
 
-        if self._needs_setup():
+        try:
+            needs_setup = self._needs_setup()
+        except Exception:
+            # A locked or unreadable .env (an editor or antivirus holding a
+            # handle) must not kill the startup thread: treat it as not yet
+            # configured and open Settings, matching the macOS app.
+            log.exception("failed to check .env setup state; continuing startup")
+            needs_setup = False
+        if needs_setup:
             # Open Settings first; user will click Save which writes .env,
             # then we start the supervisor below.
             self._on_settings(None)
             return
-        self.supervisor.start()
+        self._run_supervisor("start")
 
     def _needs_setup(self) -> bool:
         env = dotenv_io.read_env(self.paths.env_file)
         if (env.get("LLM_PROVIDERS") or "").strip():
             return False
-        return not any(
-            env.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")
-        )
+        return not any(env.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"))
 
     # ---- supervisor callback ------------------------------------------
 
@@ -229,7 +240,8 @@ class OpenKimoApp:
         if self._last_reason == "port_in_use":
             log.error(
                 "port %s is held by pid %s; refusing to start a second server",
-                port, info.get("port_owner_pid"),
+                port,
+                info.get("port_owner_pid"),
             )
         log.info("server state -> %s (port %s)", state.value, port)
         try:
@@ -264,12 +276,41 @@ class OpenKimoApp:
 
     def _on_toggle(self, _icon, _item) -> None:
         if self.supervisor.state in (ServerState.RUNNING, ServerState.STARTING):
-            threading.Thread(target=self.supervisor.stop, daemon=True).start()
+            self._submit_supervisor("stop")
         else:
-            threading.Thread(target=self.supervisor.start, daemon=True).start()
+            self._submit_supervisor("start")
 
     def _on_restart(self, _icon, _item) -> None:
-        threading.Thread(target=self.supervisor.restart, daemon=True).start()
+        self._submit_supervisor("restart")
+
+    def _submit_supervisor(self, action: str) -> None:
+        """Run a supervisor lifecycle call on a worker thread.
+
+        Refuses once quitting, and logs whatever the thread raises: a bare
+        ``threading.Thread(target=...)`` swallowed it into the thread's exit,
+        and under ``pythonw.exe`` there is no console to print a traceback to.
+        """
+        if self._closing.is_set():
+            return
+        threading.Thread(
+            target=self._run_supervisor,
+            args=(action,),
+            daemon=True,
+            name=f"kimo-{action}",
+        ).start()
+
+    def _run_supervisor(self, action: str) -> None:
+        if self._closing.is_set() and action != "stop":
+            return
+        try:
+            if action == "stop":
+                self.supervisor.stop()
+            elif action == "restart":
+                self.supervisor.restart()
+            else:
+                self.supervisor.start()
+        except Exception:
+            log.exception("supervisor.%s failed", action)
 
     def _on_open_config(self, _icon, _item) -> None:
         self.paths.app_support.mkdir(parents=True, exist_ok=True)
@@ -323,12 +364,10 @@ class OpenKimoApp:
         We reuse the bundled interpreter so we don't depend on a system
         Python being on PATH.
         """
-        # Reuse an existing window if it's still alive.
-        if self._settings_proc and self._settings_proc.poll() is None:
-            return
-
-        # pythonw.exe keeps the subprocess windowless; python.exe would flash
-        # a console window behind the Settings UI.
+        # Reuse an existing window if it's still alive. The whole check-spawn-
+        # assign sequence is under a lock: the first-run startup thread and a
+        # menu click can both reach it, and two windows would also share (and
+        # then both await) the same ``_settings_proc``.
         python = self.paths.bundled_python.with_name("pythonw.exe")
         if not python.exists():
             python = self.paths.bundled_python
@@ -342,31 +381,38 @@ class OpenKimoApp:
         env = os.environ.copy()
         repo_root = self.paths.install_root
         existing = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = (
-            f"{repo_root}{os.pathsep}{existing}" if existing else str(repo_root)
-        )
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing}" if existing else str(repo_root)
 
-        try:
-            self._settings_proc = subprocess.Popen(
-                [str(python), "-m", "packaging.app_main_win.settings_window"],
-                env=env,
-                cwd=str(self.paths.app_support),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            log.exception("failed to launch Settings window")
-            return
+        with self._settings_lock:
+            if self._settings_proc and self._settings_proc.poll() is None:
+                return
+            try:
+                proc = subprocess.Popen(
+                    [str(python), "-m", "packaging.app_main_win.settings_window"],
+                    env=env,
+                    cwd=str(self.paths.app_support),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                log.exception("failed to launch Settings window")
+                return
+            self._settings_proc = proc
 
         # Watch the subprocess so we can restart the supervisor if the user
         # asked Save & Restart. The subprocess writes ``.env`` directly and
         # exits with code 3 to request a restart, mirroring the macOS
-        # in-process flow.
+        # in-process flow. Pass the handle itself: re-reading the shared
+        # attribute later can observe a newer window instead.
         threading.Thread(
-            target=self._watch_settings, daemon=True, name="settings-watcher"
+            target=self._watch_settings,
+            args=(proc,),
+            daemon=True,
+            name="settings-watcher",
         ).start()
 
-    def _watch_settings(self) -> None:
-        proc = self._settings_proc
+    def _watch_settings(self, proc: subprocess.Popen | None = None) -> None:
+        if proc is None:
+            proc = self._settings_proc
         if proc is None:
             return
         try:
@@ -376,14 +422,14 @@ class OpenKimoApp:
             return
         if rc == 3:
             log.info("Settings requested restart; respawning uvicorn")
-            threading.Thread(target=self.supervisor.restart, daemon=True).start()
+            self._submit_supervisor("restart")
         elif rc == 4:
             # Saved. A running server applies it without being restarted --
             # idle sessions at once, busy ones when their prompt finishes -- so
             # nothing here has to end a session to deliver a setting. A stopped
             # server (first-run flow) reads everything fresh when it starts.
             if self.supervisor.state in (ServerState.STOPPED, ServerState.CRASHED):
-                threading.Thread(target=self.supervisor.start, daemon=True).start()
+                self._submit_supervisor("start")
             else:
                 request_config_reload(self.paths)
 
@@ -398,16 +444,36 @@ class OpenKimoApp:
         )
 
     def _on_quit(self, _icon, _item) -> None:
+        # Close the door first: a settings watcher or a menu action already in
+        # flight could otherwise call start()/restart() after shutdown() and
+        # leave an unsupervised uvicorn holding the port (daemon threads are
+        # not joined at interpreter exit).
+        self._closing.set()
+        if self._quit_started.is_set():
+            return
+        self._quit_started.set()
         try:
-            self.supervisor.shutdown()
-        except Exception:
-            log.exception("supervisor.shutdown raised")
-        try:
-            if self._settings_proc and self._settings_proc.poll() is None:
-                self._settings_proc.terminate()
+            with self._settings_lock:
+                proc = self._settings_proc
+            if proc and proc.poll() is None:
+                proc.terminate()
         except Exception:
             log.exception("failed to terminate settings_proc")
-        self.icon.stop()
+
+        # shutdown() can block for several seconds; keep it off pystray's UI
+        # thread and stop the icon only once teardown is done, as macOS does.
+        def _shutdown_then_quit() -> None:
+            try:
+                self.supervisor.shutdown()
+            except Exception:
+                log.exception("supervisor.shutdown raised")
+            finally:
+                try:
+                    self.icon.stop()
+                except Exception:
+                    log.exception("icon.stop raised")
+
+        threading.Thread(target=_shutdown_then_quit, name="kimo-quit", daemon=True).start()
 
 
 def _install_shutdown_backstops(supervisor: UvicornSupervisor) -> None:
