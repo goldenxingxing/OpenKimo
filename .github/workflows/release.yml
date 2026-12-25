@@ -12,6 +12,14 @@ on:
         required: true
         type: string
 
+# Manual dispatches must not run concurrently: two runs for the same tag would
+# interleave uploads to the same GitHub Release and race to overwrite the same
+# :<tag> / :latest image tags. Serialize instead of cancelling — cancelling an
+# in-flight release mid-upload/mid-push would leave a partial release behind.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   GATEWAY_IMAGE: ghcr.io/goldenxingxing/kimo-agent-gateway
   SANDBOX_IMAGE: ghcr.io/goldenxingxing/kimo-agent-sandbox
@@ -86,10 +94,12 @@ jobs:
           ref: ${{ inputs.tag }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        # Pinned to the commit of tag v3: this job holds packages: write.
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Login to ghcr.io
-        uses: docker/login-action@v3
+        # Pinned to the commit of tag v3: it receives GITHUB_TOKEN.
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -97,7 +107,8 @@ jobs:
 
       # ---- Gateway ----
       - name: Build and push gateway
-        uses: docker/build-push-action@v6
+        # Pinned to the commit of tag v6: runs after ghcr credentials are written.
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.gateway
@@ -117,7 +128,8 @@ jobs:
 
       # ---- Sandbox ----
       - name: Build and push sandbox
-        uses: docker/build-push-action@v6
+        # Pinned to the commit of tag v6: runs after ghcr credentials are written.
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.sandbox
@@ -373,6 +385,10 @@ jobs:
         with:
           submodules: recursive
           ref: ${{ inputs.tag }}
+          # No step in this job pushes over git; keep the write-capable token
+          # out of the runner's git config so later third-party installers
+          # cannot read it.
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v6
@@ -394,7 +410,8 @@ jobs:
 
       - name: Set up MSYS2 (MinGW gcc for the native launcher)
         id: msys
-        uses: msys2/setup-msys2@v2
+        # Pinned to the commit of tag v2: this job holds contents: write.
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           update: false
@@ -414,9 +431,13 @@ jobs:
       - name: Cache packaging artifacts
         uses: actions/cache@v5
         with:
+          # build/runtime-staging is deliberately NOT cached: build_windows.py
+          # deletes and rebuilds it from scratch on every run, so a restored
+          # tree is never reused while the cache download/upload still costs
+          # runner time and Actions cache quota. Only packaging/.cache holds
+          # data that is actually reused.
           path: |
             packaging/.cache
-            build/runtime-staging
           key: ${{ runner.os }}-${{ runner.arch }}-winpkg-${{ hashFiles('packaging/requirements-windows.txt', 'packaging/build_windows.py') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-winpkg-

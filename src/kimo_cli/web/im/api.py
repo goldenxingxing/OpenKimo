@@ -10,13 +10,18 @@ import asyncio
 from collections.abc import Callable
 from typing import Any, ParamSpec, TypeVar
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 
+from kimo_cli.web.db.database import db_session
 from kimo_cli.web.im import db
 from kimo_cli.web.im.manager import SUPPORTED_CHANNEL_TYPES, ImBridgeManager
+from kimo_cli.web.user_auth import require_admin
 
-router = APIRouter(prefix="/api/im", tags=["im"])
+# Every route here creates/edits bot channels (app id + secret), reads the
+# whitelist and can authorize arbitrary senders: admin-only, like the MCP and
+# admin-evolution routers.
+router = APIRouter(prefix="/api/im", tags=["im"], dependencies=[Depends(require_admin)])
 
 
 def get_bridge_manager(req: Request) -> ImBridgeManager:
@@ -110,6 +115,28 @@ async def _run_db(fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs) 
     return await asyncio.to_thread(fn, *args, **kwargs)
 
 
+def _approve_pending_tx(channel_id: int, external_id: str) -> None:
+    """Whitelist the sender and clear the pending row in ONE transaction.
+
+    Two separate statements used to commit independently: a failure between
+    them left the sender whitelisted but still pending (or, in the reverse
+    order, neither applied). Both writes share one connection/transaction so
+    they land together or not at all.
+    """
+    external_id = external_id.strip()
+    with db_session() as conn:
+        db._ensure_tables(conn)  # noqa: SLF001 - same package, same DDL bootstrap
+        if external_id:
+            conn.execute(
+                "INSERT OR IGNORE INTO im_whitelist (channel_id, external_id) VALUES (?, ?)",
+                (channel_id, external_id),
+            )
+        conn.execute(
+            "DELETE FROM im_pending WHERE channel_id = ? AND external_id = ?",
+            (channel_id, external_id),
+        )
+
+
 @router.get("/channels")
 async def list_channels(request: Request) -> list[ChannelOut]:
     manager = get_bridge_manager(request)
@@ -200,8 +227,7 @@ async def approve_pending(channel_id: int, external_id: str) -> None:
     """Authorize a pending sender: adds them to the whitelist."""
     if await _run_db(db.get_channel, channel_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
-    await _run_db(db.add_whitelist, channel_id, external_id)
-    await _run_db(db.delete_pending, channel_id, external_id)
+    await _run_db(_approve_pending_tx, channel_id, external_id)
 
 
 @router.delete(

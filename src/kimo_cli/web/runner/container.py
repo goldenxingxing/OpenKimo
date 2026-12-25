@@ -25,9 +25,14 @@ from uuid import UUID, uuid4
 
 from kimo_cli import logger
 from kimo_cli.memory import resolve_owner_id
+from kimo_cli.share import get_share_dir
 from kimo_cli.utils.subprocess_env import get_clean_env
 from kimo_cli.web.runner.activity import SessionActivity
 from kimo_cli.web.runner.process import KimoCLIRunner, SessionProcess
+
+# Path the share directory is mounted at inside the sandbox when the gateway
+# does not set KIMO_SHARE_DIR explicitly.
+_DEFAULT_CONTAINER_SHARE_DIR = "/data/sessions"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,15 +41,47 @@ class _SessionSecurityContext:
     owner_id: str | None
 
 
+def _work_dir_session_roots(share_path: Path) -> list[Path]:
+    """Local ``<work_dir>/session-data`` roots recorded in kimo.json.
+
+    Sessions created via ``KimoCLISession.create`` live in the work-dir's
+    ``session-data`` directory, not in the legacy ``<share>/sessions/<md5>``
+    layout, so the security context lookup has to consider both.
+    """
+    roots: list[Path] = []
+    metadata_file = share_path / "kimo.json"
+    try:
+        raw: Any = json.loads(metadata_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return roots
+    if not isinstance(raw, dict):
+        return roots
+    work_dirs = raw.get("work_dirs")
+    if not isinstance(work_dirs, list):
+        return roots
+    for wd in work_dirs:
+        if not isinstance(wd, dict):
+            continue
+        path = wd.get("path")
+        kaos = wd.get("kaos", "local")
+        if not isinstance(path, str) or not path or kaos != "local":
+            continue
+        roots.append(Path(path) / "session-data")
+    return roots
+
+
 def _read_session_security_context(session_id: UUID) -> _SessionSecurityContext:
     """Read owner and storage location without turning errors into anonymous access."""
     share = os.environ.get("KIMO_SHARE_DIR")
-    if not share:
-        return _SessionSecurityContext(session_dir=None, owner_id=None)
+    share_path = Path(share) if share else get_share_dir()
 
-    sessions_root = Path(share) / "sessions"
+    sessions_root = share_path / "sessions"
     try:
         matches = list(sessions_root.glob(f"*/{session_id}"))
+        for root in _work_dir_session_roots(share_path):
+            candidate = root / str(session_id)
+            if candidate.is_dir():
+                matches.append(candidate)
     except OSError as exc:
         raise RuntimeError(f"Cannot locate session storage safely: {session_id}") from exc
     if not matches:
@@ -153,6 +190,11 @@ class ContainerSessionProcess(SessionProcess):
         self._resource_limits = resource_limits or {}
         self._extra_env = extra_env or {}
         self._container_name = f"kimo-session-{session_id}"
+        # Container names whose generation is being stopped on purpose; the
+        # matching read loop must not run its unexpected-exit cleanup. Keyed by
+        # generation so a newer generation's stop cannot suppress an older
+        # read loop's cleanup.
+        self._expected_exit_containers: set[str] = set()
 
     @property
     def container_name(self) -> str:
@@ -194,6 +236,9 @@ class ContainerSessionProcess(SessionProcess):
                     session_id=self.session_id,
                     cmd=" ".join(cmd),
                 )
+                # A fresh start must not leave the previous generation's read loop
+                # running: it would otherwise read from this generation's pipes.
+                await self._cancel_read_task()
                 self._process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
@@ -245,8 +290,14 @@ class ContainerSessionProcess(SessionProcess):
         if self._network:
             cmd.extend(["--network", self._network])
 
-        share_dir = Path(os.environ.get("KIMO_SHARE_DIR", "/data/sessions"))
-        host_share_dir = Path(os.environ.get("KIMO_SESSION_DATA_DIR", str(share_dir)))
+        share_env = os.environ.get("KIMO_SHARE_DIR")
+        # Container-side root: matches the mount destinations below and is always
+        # passed to the sandbox explicitly, so the worker resolves the same root
+        # instead of falling back to ~/.kimo inside the container.
+        share_dir = Path(share_env) if share_env else Path(_DEFAULT_CONTAINER_SHARE_DIR)
+        host_share_dir = Path(
+            os.environ.get("KIMO_SESSION_DATA_DIR") or share_env or str(get_share_dir())
+        )
         context = _read_session_security_context(self.session_id)
 
         for name in _READ_ONLY_SHARED_PATHS:
@@ -255,8 +306,11 @@ class ContainerSessionProcess(SessionProcess):
                 cmd.extend(["-v", f"{host_path}:{share_dir / name}:ro"])
 
         if context.session_dir is not None:
-            relative_session_dir = context.session_dir.relative_to(share_dir)
-            host_session_dir = host_share_dir / relative_session_dir
+            try:
+                host_session_dir = host_share_dir / context.session_dir.relative_to(share_dir)
+            except ValueError:
+                # Workspace outside the share root: mount it at its own path.
+                host_session_dir = context.session_dir
             cmd.extend(["-v", f"{host_session_dir}:{context.session_dir}"])
 
             # The worker needs a writable logs/ directory. Scope it to this
@@ -283,6 +337,7 @@ class ContainerSessionProcess(SessionProcess):
         forwarded_env.update(self._extra_env)
         forwarded_env["KIMO_SESSION_ID"] = str(self.session_id)
         forwarded_env["KIMO_USER_ID"] = owner_id
+        forwarded_env["KIMO_SHARE_DIR"] = str(share_dir)
         if hf_cache:
             forwarded_env["HF_HOME"] = "/root/.cache/huggingface"
         for name in forwarded_env:
@@ -346,6 +401,7 @@ class ContainerSessionProcess(SessionProcess):
 
     async def _cleanup_failed_start(self) -> None:
         self._expecting_exit = True
+        self._expected_exit_containers.add(self._container_name)
         process = self._process
         try:
             if process is not None:
@@ -382,6 +438,7 @@ class ContainerSessionProcess(SessionProcess):
         # releases the session lock, and a start() landing in that window swaps
         # in the replacement's name before the shielded cleanup below runs.
         container_name = self._container_name
+        self._expected_exit_containers.add(container_name)
         try:
             await super().stop_worker(reason=reason, emit_status=emit_status)
         finally:
@@ -399,7 +456,9 @@ class ContainerSessionProcess(SessionProcess):
         try:
             await super()._read_loop()
         finally:
-            if not self._expecting_exit:
+            # Per-generation, not the shared ``_expecting_exit`` flag: a newer
+            # generation's stop must never suppress this generation's cleanup.
+            if container_name not in self._expected_exit_containers:
                 # The attached docker CLI can exit while the container survives.
                 # Clean up this read loop's own generation: start() does not
                 # cancel a dying read task, so it can outlive the replacement.

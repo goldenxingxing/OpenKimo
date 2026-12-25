@@ -27,10 +27,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-_SECTION_RE = re.compile(r"^\s*\[(?P<inner>[^\]]+)\]\s*(?:#.*)?$")
+# Matches both `[table]` and array-of-tables `[[table]]` headers; without the
+# latter a `[[hooks]]` block following a pruned section was swallowed whole.
+_SECTION_RE = re.compile(r"^\s*\[\[?(?P<inner>[^\]]+)\]\]?\s*(?:#.*)?$")
 _DEFAULT_MODEL_RE = re.compile(
     r'^\s*default_model\s*=\s*(["\'])(?P<val>.*?)\1(?P<comment>\s*(?:#.*)?)$'
 )
+_PROVIDER_RE = re.compile(r'^\s*provider\s*=\s*(["\'])(?P<val>.*?)\1')
 
 
 def _section_first_subkey(top: str, inner: str) -> str | None:
@@ -42,7 +45,7 @@ def _section_first_subkey(top: str, inner: str) -> str | None:
     prefix = f"{top}."
     if not inner.startswith(prefix):
         return None
-    rest = inner[len(prefix):]
+    rest = inner[len(prefix) :]
     if not rest:
         return None
     if rest[0] in ('"', "'"):
@@ -52,6 +55,24 @@ def _section_first_subkey(top: str, inner: str) -> str | None:
             return None
         return rest[1:end]
     return rest.split(".", 1)[0]
+
+
+def _collect_referenced_providers(lines: list[str], keep_names: set[str]) -> set[str]:
+    """Providers referenced by `[models.X]` sections that survive pruning."""
+    referenced: set[str] = set()
+    current_model: str | None = None
+    for line in lines:
+        m = _SECTION_RE.match(line)
+        if m:
+            inner = m.group("inner").strip()
+            child = _section_first_subkey("models", inner)
+            current_model = child if child in keep_names else None
+            continue
+        if current_model is not None:
+            pm = _PROVIDER_RE.match(line)
+            if pm and pm.group("val"):
+                referenced.add(pm.group("val"))
+    return referenced
 
 
 def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> None:
@@ -73,6 +94,9 @@ def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> Non
 
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
+    # Providers referenced by surviving models must survive too: dropping one
+    # leaves `Config.validate_model` raising `Provider X not found` on load.
+    keep_providers = keep_names | _collect_referenced_providers(lines, keep_names)
     out: list[str] = []
     drop_section = False
     in_top_level = True
@@ -82,11 +106,12 @@ def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> Non
         if m:
             in_top_level = False
             inner = m.group("inner").strip()
-            child = (
-                _section_first_subkey("models", inner)
-                or _section_first_subkey("providers", inner)
-            )
-            if child is not None and child not in keep_names:
+            model_child = _section_first_subkey("models", inner)
+            provider_child = _section_first_subkey("providers", inner)
+            if model_child is not None and model_child not in keep_names:
+                drop_section = True
+                continue
+            if provider_child is not None and provider_child not in keep_providers:
                 drop_section = True
                 continue
             drop_section = False
@@ -110,9 +135,7 @@ def prune(path: Path, keep_names: set[str], *, allow_empty: bool = False) -> Non
     if new_text == text:
         return
 
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
@@ -168,25 +191,36 @@ def update_providers(path: Path, providers: list[dict[str, Any]]) -> None:
         if not name:
             continue
 
+        ptype = entry.get("type")
+        base_url = entry.get("base_url")
+        api_key = entry.get("api_key")
+
         sub = providers_tbl.get(name)
         if sub is None:
-            if not (entry.get("type") or entry.get("base_url") or entry.get("api_key")):
+            # LLMProvider requires type, base_url and api_key. Refuse to attach
+            # a partial table; write empty strings (schema-valid) for cleared
+            # optional credentials so the config stays loadable.
+            if not ptype:
                 continue
             sub = tomlkit.table()
+            sub["type"] = str(ptype)
+            sub["base_url"] = "" if base_url is None else str(base_url)
+            sub["api_key"] = "" if api_key is None else str(api_key)
             providers_tbl[name] = sub
+            changed = True
+            continue
 
-        ptype = entry.get("type")
         if ptype:
             sub["type"] = str(ptype)
             changed = True
 
-        base_url = entry.get("base_url")
-        if base_url:
+        # Presence, not truthiness: an explicitly cleared value must be written
+        # as "" so a stale toml value stops winning over the Settings UI.
+        if "base_url" in entry and base_url is not None:
             sub["base_url"] = str(base_url)
             changed = True
 
-        api_key = entry.get("api_key")
-        if api_key:
+        if "api_key" in entry and api_key is not None:
             sub["api_key"] = str(api_key)
             changed = True
 
@@ -197,9 +231,7 @@ def update_providers(path: Path, providers: list[dict[str, Any]]) -> None:
     if new_text == text:
         return
 
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
@@ -257,28 +289,48 @@ def update_models(path: Path, models: list[dict[str, Any]]) -> None:
         if not name:
             continue
 
+        provider = entry.get("provider") or entry.get("name")
+        model_id = entry.get("model")
+        max_ctx = entry.get("max_context_size")
+        max_ctx_int: int | None = None
+        if max_ctx not in (None, ""):
+            try:
+                max_ctx_int = int(max_ctx)
+            except (TypeError, ValueError):
+                max_ctx_int = None
+            if max_ctx_int is not None and max_ctx_int <= 0:
+                max_ctx_int = None
+            if max_ctx_int is None:
+                # Invalid context size: skip the whole entry rather than leaving
+                # a partially applied (and possibly unloadable) model table.
+                continue
+
         sub = models_tbl.get(name)
         if sub is None:
+            # LLMModel requires provider, model and max_context_size; only
+            # attach the table once all three are known to be valid.
+            if not model_id or max_ctx_int is None:
+                continue
             sub = tomlkit.table()
+            sub["provider"] = str(provider or name)
+            sub["model"] = str(model_id)
+            sub["max_context_size"] = max_ctx_int
             models_tbl[name] = sub
+            changed = True
+            continue
 
-        provider = entry.get("provider") or entry.get("name")
         if provider:
             sub["provider"] = str(provider)
             changed = True
 
-        model_id = entry.get("model")
-        if model_id:
+        # Presence, not truthiness, so an explicit `model = ""` clear is written.
+        if "model" in entry and model_id is not None:
             sub["model"] = str(model_id)
             changed = True
 
-        max_ctx = entry.get("max_context_size")
-        if max_ctx:
-            try:
-                sub["max_context_size"] = int(max_ctx)
-                changed = True
-            except (TypeError, ValueError):
-                pass
+        if max_ctx_int is not None:
+            sub["max_context_size"] = max_ctx_int
+            changed = True
 
         if "capabilities" in entry:
             caps_raw = entry.get("capabilities")
@@ -302,9 +354,7 @@ def update_models(path: Path, models: list[dict[str, Any]]) -> None:
     if new_text == text:
         return
 
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
@@ -344,15 +394,20 @@ def set_default_model(path: Path, default: str) -> None:
     if str(doc.get("default_model", "")) == default:
         return
 
+    # An unlisted default_model makes Config.validate_model raise on every load.
+    models_tbl = doc.get("models")
+    if models_tbl is None or default not in models_tbl:
+        raise ValueError(
+            f"default_model {default!r} is not defined in [models]; refusing to write it"
+        )
+
     doc["default_model"] = default
 
     new_text = tomlkit.dumps(doc)
     if new_text == text:
         return
 
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
@@ -509,9 +564,7 @@ def set_compaction_ratio(path: Path, ratio: float) -> None:
     if new_text == text:
         return
 
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
@@ -532,4 +585,7 @@ __all__ = [
     "set_compaction_ratio",
     "get_compaction_ratio",
     "DEFAULT_COMPACTION_RATIO",
+    "get_skipped_skill_dirs",
+    "set_skipped_skill_dirs",
+    "OTHER_AGENT_SKILL_DIRS",
 ]

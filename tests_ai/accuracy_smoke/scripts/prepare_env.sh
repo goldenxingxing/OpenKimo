@@ -14,6 +14,19 @@ HARBOR_VERSION="${HARBOR_VERSION:-0.5.0}"
 
 echo "Installing Harbor pinned version: ${HARBOR_VERSION}"
 uv tool install --force "harbor==${HARBOR_VERSION}"
+
+# uv installs console scripts into its tool bin dir and does not modify PATH.
+UV_TOOL_BIN_DIR="$(uv tool dir --bin 2>/dev/null || true)"
+if [ -n "${UV_TOOL_BIN_DIR}" ]; then
+  case ":${PATH}:" in
+    *":${UV_TOOL_BIN_DIR}:"*) ;;
+    *)
+      export PATH="${UV_TOOL_BIN_DIR}:${PATH}"
+      echo "Note: added ${UV_TOOL_BIN_DIR} to PATH for this script."
+      echo "Add it to your shell profile for later commands (e.g. run_smoke.sh)."
+      ;;
+  esac
+fi
 harbor --version
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -24,8 +37,24 @@ UPSTREAM_REPO="https://github.com/laude-institute/terminal-bench-2"
 CLONE_URL="${MIRROR_PREFIX}${UPSTREAM_REPO}"
 TERMINAL_BENCH_2_REF="${TERMINAL_BENCH_2_REF:-53ff2b87d621bdb97b455671f2bd9728b7d86c11}"
 
-if [ ! -d "${TARGET_DIR}" ]; then
+# Only reuse a standalone repository rooted at TARGET_DIR itself. An empty
+# pre-created directory is cloned into; a non-empty unexpected directory is
+# refused before any git state is modified.
+if [ -d "${TARGET_DIR}" ] && [ -n "$(ls -A "${TARGET_DIR}" 2>/dev/null || true)" ]; then
+  TOPLEVEL="$(git -C "${TARGET_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ "${TOPLEVEL}" != "$(cd "${TARGET_DIR}" && pwd -P)" ] && [ "${TOPLEVEL}" != "$(cd "${TARGET_DIR}" && pwd)" ]; then
+    echo "Terminal-Bench-2 cache is not a standalone git repository of its own: ${TARGET_DIR}" >&2
+    echo "Refusing to modify it. Remove it or point TERMINAL_BENCH_2_DIR at a dedicated cache path." >&2
+    exit 1
+  fi
+  EXISTING_ORIGIN="$(git -C "${TARGET_DIR}" remote get-url origin 2>/dev/null || true)"
+  if [ "${EXISTING_ORIGIN}" != "${CLONE_URL}" ] && [ "${EXISTING_ORIGIN}" != "${UPSTREAM_REPO}" ]; then
+    echo "Terminal-Bench-2 cache has an unexpected origin (${EXISTING_ORIGIN:-none}): ${TARGET_DIR}" >&2
+    exit 1
+  fi
+else
   echo "Cloning Terminal-Bench-2 to ${TARGET_DIR}"
+  rm -rf "${TARGET_DIR}"
   git clone --depth 1 "${CLONE_URL}" "${TARGET_DIR}"
 fi
 

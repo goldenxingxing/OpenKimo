@@ -175,9 +175,24 @@ def select_tasks(
     return tasks
 
 
-def _records_snapshot() -> dict[Path, float]:
+def _verify_record_roots(cwd: Path | None) -> list[Path]:
+    """Where this run's own records live.
+
+    The verify child runs with ``--work-dir <cwd>`` and
+    ``KIMO_EVOLUTION_SUBPROCESS=1``, which stores its session under
+    ``<cwd>/session-data/<uuid>/evolution/records.jsonl`` and never registers
+    the work dir in ``kimo.json``. The global ``session_record_roots()`` thus
+    misses it and can only find unrelated concurrent sessions, so scope the
+    lookup to the child's own disposable workspace.
+    """
+    if cwd is None:
+        return library.session_record_roots()
+    return [cwd / "session-data"]
+
+
+def _records_snapshot(cwd: Path | None = None) -> dict[Path, float]:
     snap: dict[Path, float] = {}
-    for root in library.session_record_roots():
+    for root in _verify_record_roots(cwd):
         if not root.is_dir():
             continue
         for p in root.rglob("records.jsonl"):
@@ -188,9 +203,11 @@ def _records_snapshot() -> dict[Path, float]:
     return snap
 
 
-def _read_newest_record(snap: dict[Path, float], t0: float) -> RunRecord | None:
+def _read_newest_record(
+    snap: dict[Path, float], t0: float, cwd: Path | None = None
+) -> RunRecord | None:
     candidates: list[tuple[float, Path]] = []
-    for root in library.session_record_roots():
+    for root in _verify_record_roots(cwd):
         if not root.is_dir():
             continue
         for p in root.rglob("records.jsonl"):
@@ -259,7 +276,7 @@ async def _subprocess_runner(
     env = dict(os.environ)
     env.update(env_extra)
     env["KIMO_EVOLUTION_SUBPROCESS"] = "1"
-    snap = _records_snapshot()
+    snap = await asyncio.to_thread(_records_snapshot, cwd)
     t0 = time.time()
     out_file.parent.mkdir(parents=True, exist_ok=True)
     # Run the child in its own process group so a timeout can kill the WHOLE
@@ -304,7 +321,16 @@ async def _subprocess_runner(
             with contextlib.suppress(Exception):
                 await proc.wait()
             return RunRecord(note=f"verify_timeout ({VERIFY_TIMEOUT_S}s)")
-    record = _read_newest_record(snap, t0)
+        except BaseException:
+            # CancelledError (or any other abort) after spawn: the child runs
+            # in its own process group, so it must be killed and reaped here
+            # or it keeps running unsupervised forever.
+            if proc.returncode is None:
+                _kill_process_group(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(proc.wait())
+            raise
+    record = await asyncio.to_thread(_read_newest_record, snap, t0, cwd)
     if record is None:
         logger.warning("No evolution record found for verify run: {task}", task=task[:60])
         return RunRecord(note=f"record_missing (exit code {proc.returncode})")
@@ -329,9 +355,17 @@ def compare(task: str, baseline: RunRecord, candidate: RunRecord) -> TaskEvidenc
     ev.steps_delta = candidate.steps - baseline.steps
     if not completed_b:
         ev.verdict_suggestion = "inconclusive"  # both failed: nothing to conclude
-    elif ev.token_delta_pct <= -5 or ev.steps_delta < 0:
+        return ev
+    # Symmetric decision rules for both directions: a side wins only when one
+    # metric improves by a meaningful margin and the other does not get worse;
+    # conflicting movements are inconclusive rather than a candidate win.
+    token_better = ev.token_delta_pct <= -5
+    token_worse = ev.token_delta_pct >= 5
+    steps_better = ev.steps_delta < 0
+    steps_worse = ev.steps_delta > 0
+    if (token_better and not steps_worse) or (steps_better and not token_worse):
         ev.verdict_suggestion = "candidate_looks_better"
-    elif ev.token_delta_pct >= 5 and ev.steps_delta > 0:
+    elif (token_worse and not steps_better) or (steps_worse and not token_better):
         ev.verdict_suggestion = "baseline_looks_better"
     else:
         ev.verdict_suggestion = "inconclusive"
@@ -392,6 +426,57 @@ def _prepare_runs_root(runs_root: Path) -> None:
                 logger.warning("Could not clear old verify artifact: {path}", path=child)
 
 
+def _open_verify_lock(proposal_id: str):
+    """Take an exclusive cross-process lock for one proposal's verification.
+
+    CLI runs and the server's admin job / auto-evolve cycle are separate
+    processes; without this they share the same run directory, delete each
+    other's trees and clear each other's lease.
+    """
+    lock_path = library.verify_runs_dir() / f".{proposal_id}.verify.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Kept open past this helper on purpose: the lock lives until release.
+    handle = open(lock_path, "a+b")  # noqa: SIM115
+    try:
+        if sys.platform.startswith("win"):
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _release_verify_lock(handle) -> None:
+    try:
+        if sys.platform.startswith("win"):
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+@contextlib.asynccontextmanager
+async def _verify_lock(proposal_id: str):
+    handle = await asyncio.to_thread(_open_verify_lock, proposal_id)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(_release_verify_lock, handle)
+
+
 async def verify(
     config,
     proposal_id: str,
@@ -401,11 +486,27 @@ async def verify(
     runner: Runner | None = None,
 ) -> Path:
     """Dual-run a proposal against real tasks; write evidence.json."""
+    _resolve_entry_dir(proposal_id)
+    async with _verify_lock(proposal_id):
+        return await _verify_locked(
+            config, proposal_id, task_pattern=task_pattern, limit=limit, runner=runner
+        )
+
+
+async def _verify_locked(
+    config,
+    proposal_id: str,
+    *,
+    task_pattern: str | None = None,
+    limit: int = 3,
+    runner: Runner | None = None,
+) -> Path:
+    """Body of :func:`verify`, run under this proposal's exclusive lock."""
     library.require_enabled(config)
 
     entry_path = _resolve_entry_dir(proposal_id)
 
-    tasks = select_tasks(config, task_pattern=task_pattern, limit=limit)
+    tasks = await asyncio.to_thread(select_tasks, config, task_pattern=task_pattern, limit=limit)
     if not tasks:
         raise RuntimeError(
             "No completed replayable tasks found in the evidence."
