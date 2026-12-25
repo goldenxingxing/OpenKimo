@@ -55,9 +55,7 @@ _IS_WINDOWS = sys.platform == "win32"
 
 def _popen_new_group_kwargs(platform: str) -> dict:
     if platform == "win32":
-        new_group = getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-        )
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         return {"creationflags": new_group | no_window}
     return {"start_new_session": True}
@@ -86,6 +84,7 @@ def _rotate_server_log(path: Path) -> None:
     # the log can still be held open), so a failed rotation loses nothing.
     with contextlib.suppress(OSError):
         os.replace(path, backup)
+
 
 # Uvicorn ships a default LOGGING_CONFIG without timestamps. Inject one with
 # ISO-style timestamps in both default and access formatters; written to a
@@ -153,7 +152,6 @@ def _build_env(p: AppPaths) -> dict[str, str]:
     # One person on loopback: run without a login page.  Same reasoning as the
     # 30-day sliding session above — a login page on a desktop install guards
     # nothing worth the friction.  The always-win block below re-asserts it.
-    env["KIMO_WEB_LOCAL_OWNER"] = "1"
 
     # 2. Static frontend bundled inside the .app.
     if p.static_dir.exists():
@@ -242,6 +240,13 @@ def _build_env(p: AppPaths) -> dict[str, str]:
     env["KIMO_USE_CONTAINERS"] = "false"
     env["ENABLE_BROWSER"] = "false"
     env["ENABLE_JUPYTER"] = "false"
+    # A desktop install is one person on loopback: the local-owner mode and the
+    # absence of Python UTF-8 mode are as much ours as the storage paths. A
+    # `.env` written by hand (or copied from a server deployment) must not turn
+    # the login page back on for a desktop user, and PYTHONUTF8=1 would break
+    # subprocess(text=True) decoding of ANSI-codepage child output.
+    env["KIMO_WEB_LOCAL_OWNER"] = "1"
+    env.pop("PYTHONUTF8", None)
     env["KIMO_DEFAULT_WORK_DIR"] = str(p.work_dir)
     env["KIMO_WORK_DIR"] = str(p.work_dir)
     env["KIMO_SESSIONS_DIR"] = str(p.sessions_dir)
@@ -299,11 +304,23 @@ def request_config_reload(p: AppPaths) -> bool:
 
 
 def _resolve_port(env: dict[str, str]) -> int:
+    """The port to serve on, or 5494 when the configured value is unusable.
+
+    Only a number in 1..65535 can be bound; anything else (``abc``, ``0``,
+    ``99999``) used to be handed to uvicorn as-is, where it died on a bind
+    error and — with a health check that could never pass — burned through the
+    restart budget saying nothing about why.
+    """
     raw = env.get("KIMO_WEB_PORT", "5494")
     try:
-        return int(raw)
-    except ValueError:
+        port = int(raw)
+    except (TypeError, ValueError):
+        log.warning("invalid KIMO_WEB_PORT %r; falling back to 5494", raw)
         return 5494
+    if not 1 <= port <= 65535:
+        log.warning("KIMO_WEB_PORT %d is out of range 1..65535; falling back to 5494", port)
+        return 5494
+    return port
 
 
 #: The server's health endpoint. Note the ``z``: a probe of ``/health`` hits
@@ -322,6 +339,7 @@ def _probe_health(port: int) -> tuple[bool, int | None]:
     try:
         import json as _json
         import urllib.request
+
         with urllib.request.urlopen(  # noqa: S310 - localhost only
             f"http://127.0.0.1:{port}{_HEALTH_PATH}", timeout=1.0
         ) as resp:
@@ -343,7 +361,9 @@ def _port_is_listening(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
+        # OverflowError for a port above 65535, ValueError for one out of range:
+        # a listener probe must answer "nothing is there", never raise.
         return False
 
 
@@ -381,13 +401,73 @@ def _kill_tree_windows(proc: subprocess.Popen) -> None:
     try:
         subprocess.run(
             ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-            capture_output=True, text=True, timeout=10.0,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         )
     except Exception:
         log.exception("taskkill failed for pid %d", proc.pid)
     if proc.poll() is None:
         proc.terminate()
+
+
+def _windows_process_info(pid: int) -> tuple[str, int | None]:
+    """Command line and parent pid of *pid* on Windows.
+
+    Both come back in one tab-separated line. Output that is only a command
+    line is still understood: the parent is then simply unknown.
+    """
+    try:
+        out = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}';"
+                " if ($p) { '{0}`t{1}' -f $p.ParentProcessId, $p.CommandLine }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        ).stdout.strip()
+    except Exception:
+        log.exception("could not read command line of pid %d", pid)
+        return "", None
+    if "\t" in out:
+        parent, _, cmd = out.partition("\t")
+        try:
+            return cmd, int(parent)
+        except ValueError:
+            return cmd, None
+    return out, None
+
+
+def _windows_parent_alive(parent_pid: int) -> bool:
+    """Whether *parent_pid* still exists (Windows never reparents to pid 1).
+
+    A server whose parent is gone is an orphan left by a force-killed tray app
+    and safe to reap; one with a live parent belongs to something that is
+    running right now. An unreadable answer counts as "alive": leaving a
+    listener alone is always safer than killing the wrong one.
+    """
+    try:
+        out = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={parent_pid}').ProcessId",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        ).stdout.strip()
+    except Exception:
+        return True
+    return out.isdigit()
 
 
 def _reap_orphan_listener_windows(port: int) -> None:
@@ -398,16 +478,19 @@ def _reap_orphan_listener_windows(port: int) -> None:
     uvicorn from a force-killed tray app kept the port forever while the new
     supervisor respawned a doomed child every two seconds.
 
-    Ownership is decided the same way and just as narrowly: the command line
-    must mention ``kimo_cli.web.app``. There is no orphan test — Windows does
-    not reparent to a known pid — so this only ever kills our own server, and
-    the single-instance mutex is what keeps a *live* sibling from being here
-    in the first place.
+    Ownership is decided narrowly on both counts: the command line must
+    mention ``kimo_cli.web.app`` *and* ``uvicorn``, and the process must be an
+    orphan — its parent pid must no longer exist. Windows does not reparent to
+    a known pid, so a vanished parent is the same evidence ``ppid == 1`` gives
+    on POSIX, and a live parent means this listener belongs to something that
+    is running right now.
     """
     try:
         netstat = subprocess.run(
             ["netstat", "-ano", "-p", "tcp"],
-            capture_output=True, text=True, timeout=3.0,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
         ).stdout
     except Exception:
         log.exception("netstat failed; cannot reap orphan listener")
@@ -430,25 +513,25 @@ def _reap_orphan_listener_windows(port: int) -> None:
     for pid in pids:
         if pid == os.getpid():
             continue
-        try:
-            cmd = subprocess.run(
-                [
-                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
-                ],
-                capture_output=True, text=True, timeout=5.0,
-            ).stdout.strip()
-        except Exception:
-            log.exception("could not read command line of pid %d", pid)
-            continue
-        if "kimo_cli.web.app" not in cmd:
+        cmd, parent_pid = _windows_process_info(pid)
+        if "kimo_cli.web.app" not in cmd or "uvicorn" not in cmd:
             log.warning("port %d held by foreign pid %d (%s); leaving alone", port, pid, cmd)
+            continue
+        if parent_pid is not None and _windows_parent_alive(parent_pid):
+            log.warning(
+                "port %d held by pid %d (parent %d alive); leaving alone",
+                port,
+                pid,
+                parent_pid,
+            )
             continue
         log.warning("reaping orphan uvicorn pid %d on port %d", pid, port)
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, text=True, timeout=5.0,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
             )
         except Exception:
             log.exception("failed to kill orphan pid %d", pid)
@@ -459,6 +542,12 @@ def _reap_orphan_listener_windows(port: int) -> None:
             if _port_owner_pid(port) is None:
                 break
             time.sleep(0.1)
+
+
+#: Exit codes that mean "shut down on request" rather than "crashed": 0 is
+#: what uvicorn returns for SIGTERM/SIGINT, and the others are the signal and
+#: shell spellings of the same thing.
+_STOP_EXIT_CODES = frozenset({0, -signal.SIGTERM, -signal.SIGINT, 130, 143})
 
 
 def _reap_orphan_listener(port: int) -> None:
@@ -476,7 +565,9 @@ def _reap_orphan_listener(port: int) -> None:
     try:
         lsof = subprocess.run(
             ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-            capture_output=True, text=True, timeout=2.0,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
         )
     except Exception:
         return
@@ -488,7 +579,9 @@ def _reap_orphan_listener(port: int) -> None:
         try:
             ps = subprocess.run(
                 ["ps", "-o", "ppid=,command=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=1.0,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
             ).stdout.strip()
         except Exception:
             continue
@@ -500,12 +593,12 @@ def _reap_orphan_listener(port: int) -> None:
         except ValueError:
             continue
         if "kimo_cli.web.app" not in cmd:
-            log.warning("port %d held by foreign pid %d (%s); leaving alone",
-                        port, pid, cmd)
+            log.warning("port %d held by foreign pid %d (%s); leaving alone", port, pid, cmd)
             continue
         if ppid != 1:
-            log.warning("port %d held by pid %d (parent %d, not orphaned); leaving alone",
-                        port, pid, ppid)
+            log.warning(
+                "port %d held by pid %d (parent %d, not orphaned); leaving alone", port, pid, ppid
+            )
             continue
         log.warning("reaping orphan uvicorn pid %d on port %d", pid, port)
         try:
@@ -544,6 +637,7 @@ class UvicornSupervisor:
         self._port = 5494
         self._restart_attempts = 0
         self._explicit_stop = False
+        self._restart_requested = False
         self._stop_supervisor = threading.Event()
         self._watcher: threading.Thread | None = None
         self._healthcheck_deadline = 0.0
@@ -562,6 +656,12 @@ class UvicornSupervisor:
         with self._lock:
             if self._proc and self._proc.poll() is None:
                 return
+            # The handle is a child that has already exited (or there never
+            # was one). Keep it and `_watch_forever` judges liveness by `poll()`
+            # alone: a dead Popen looked like a live server that never became
+            # healthy, and the supervisor reported CRASHED / health timeout
+            # over the fresh child it had just started.
+            self._proc = None
             self._explicit_stop = False
             self._restart_attempts = 0
             self._spawn_locked()
@@ -570,17 +670,26 @@ class UvicornSupervisor:
         with self._lock:
             self._explicit_stop = True
             self._terminate_locked()
-        self._set_state(ServerState.STOPPED)
+            # Published while the lock is still held: releasing it first let a
+            # concurrent start() set STARTING and then get overwritten with
+            # STOPPED, so the menu showed "stopped" for a server that was up.
+            self._set_state(ServerState.STOPPED)
 
     def restart(self) -> None:
         self.stop()
         self.start()
 
     def request_restart_via_exit_code(self) -> None:
-        """Used by Settings → Save & Restart. The supervisor watcher will
-        see exit code 3 and respawn automatically."""
+        """Used by Settings → Save & Restart.
+
+        The child is signalled gracefully and its exit is then accounted for as
+        a restart request. That intent has to be recorded here: uvicorn turns
+        SIGTERM into a clean exit 0, so inferring "restart" from exit code 3
+        alone never matched anything.
+        """
         with self._lock:
             self._explicit_stop = False
+            self._restart_requested = True
             if self._proc and self._proc.poll() is None:
                 self._send_graceful_signal(self._proc)
 
@@ -636,14 +745,20 @@ class UvicornSupervisor:
 
             cmd = [
                 str(self.paths.app_layer_python),
-                "-m", "uvicorn",
+                "-m",
+                "uvicorn",
                 "kimo_cli.web.app:create_app",
                 "--factory",
-                "--host", host,
-                "--port", str(self._port),
-                "--log-level", "info",
-                "--log-config", str(log_config_path),
-                "--timeout-graceful-shutdown", "3",
+                "--host",
+                host,
+                "--port",
+                str(self._port),
+                "--log-level",
+                "info",
+                "--log-config",
+                str(log_config_path),
+                "--timeout-graceful-shutdown",
+                "3",
             ]
             log.info("spawning uvicorn: %s", " ".join(cmd))
             self._proc = subprocess.Popen(  # noqa: S603 - args are well-known
@@ -728,10 +843,13 @@ class UvicornSupervisor:
             self._watch_forever()
         except BaseException:
             log.exception("watcher thread died; marking the server crashed")
-            self._proc = None
-            self._set_state(
-                ServerState.CRASHED, exit_code=None, reason="supervisor_error"
-            )
+            with self._lock:
+                # A child that outlived the watcher would keep serving with
+                # nobody left to supervise or stop it: end it before reporting.
+                with contextlib.suppress(Exception):
+                    self._terminate_locked()
+                self._proc = None
+            self._set_state(ServerState.CRASHED, exit_code=None, reason="supervisor_error")
             raise
 
     def _watch_forever(self) -> None:
@@ -772,14 +890,20 @@ class UvicornSupervisor:
                                 # newcomer's health is not this pass's to judge.
                                 continue
                             self._terminate_locked()
-                        # _terminate_locked() has already cleared the handle, so
-                        # passing `proc` here would trip _handle_exit's
-                        # superseded-child guard and skip the crash accounting
-                        # altogether: no restart attempt, no reason, and the
-                        # next pass of this loop wrote STOPPED over the
-                        # diagnosis. "Treated as crashed" has to go through the
-                        # crash path to mean anything.
-                        self._handle_exit(rc=-1, proc=None)
+                            # The verdict and the handle it is about are taken
+                            # in ONE critical section. Calling _handle_exit with
+                            # proc=None after the lock was released meant a
+                            # start() in between had its live child dropped and
+                            # a second uvicorn respawned on the same port.
+                            explicit = self._explicit_stop
+                            restart_requested = getattr(self, "_restart_requested", False)
+                            self._restart_requested = False
+                        # _terminate_locked() has already cleared the handle.
+                        # "Treated as crashed" has to go through the crash path
+                        # to mean anything: an attempt is spent and a reason is
+                        # published, otherwise the next pass of this loop wrote
+                        # STOPPED over the diagnosis.
+                        self._after_exit(-1, explicit, restart_requested)
                         continue
                 time.sleep(1.0)
                 continue
@@ -825,22 +949,38 @@ class UvicornSupervisor:
                 log.debug("ignoring exit of a superseded child (rc=%s)", rc)
                 return
             explicit = self._explicit_stop
+            restart_requested = getattr(self, "_restart_requested", False)
+            self._restart_requested = False
+        self._after_exit(rc, explicit, restart_requested)
+
+    def _after_exit(self, rc: int, explicit: bool, restart_requested: bool) -> None:
+        """Account for an exit whose handle the caller has already claimed."""
         if explicit:
             self._set_state(ServerState.STOPPED)
             return
-        if rc == EXIT_CODE_RESTART:
-            log.info("uvicorn requested restart (exit 3); respawning")
+        if rc == EXIT_CODE_RESTART or restart_requested:
+            log.info("uvicorn requested restart (exit %s); respawning", rc)
             self._restart_attempts = 0
             self._respawn()
+            return
+        if rc in _STOP_EXIT_CODES:
+            # The documented protocol: a clean exit (0, or the signal spelling
+            # of it) is a user-initiated stop. Treating it as a crash respawned
+            # a server the user had just quit, three times over.
+            log.info("uvicorn exited cleanly (rc=%s); not restarting", rc)
+            self._set_state(ServerState.STOPPED)
             return
         # Crash path.
         if self._restart_attempts < MAX_AUTO_RESTARTS:
             self._restart_attempts += 1
-            log.warning("uvicorn exited rc=%s; auto-restart %d/%d",
-                        rc, self._restart_attempts, MAX_AUTO_RESTARTS)
-            time.sleep(min(2 ** self._restart_attempts, 10))
+            log.warning(
+                "uvicorn exited rc=%s; auto-restart %d/%d",
+                rc,
+                self._restart_attempts,
+                MAX_AUTO_RESTARTS,
+            )
+            time.sleep(min(2**self._restart_attempts, 10))
             self._respawn()
             return
-        log.error("uvicorn exited rc=%s; giving up after %d retries",
-                  rc, MAX_AUTO_RESTARTS)
+        log.error("uvicorn exited rc=%s; giving up after %d retries", rc, MAX_AUTO_RESTARTS)
         self._set_state(ServerState.CRASHED, exit_code=rc)

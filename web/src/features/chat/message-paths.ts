@@ -29,6 +29,14 @@ const BACKSLASH = /\\/g;
 const EMAIL_LIKE = /^[^/\\\s]+@[^/\\\s]+$/;
 
 /**
+ * `@` only marks an email when the token has no path separator: a directory
+ * called `a@b` (`a@b/report.md`) is a perfectly ordinary workspace path.
+ */
+function looksLikeEmail(token: string): boolean {
+  return token.includes("@") && !PATH_SEPARATOR.test(token);
+}
+
+/**
  * Extensions a bare (no directory component) filename must end with to count
  * as a file mention. Deliberately a whitelist: prose tokens like `7.4.8.1`
  * or `SYS-047` must never become clickable, while `.build_srd_docx.py` and
@@ -71,6 +79,23 @@ function hasKnownFileExtension(token: string): boolean {
   return HAS_LETTER_OR_CJK.test(token.slice(0, -match[0].length));
 }
 
+/** A single character of a path body: never whitespace, a quote or CJK punctuation. */
+const PATH_CHAR = `[^\\s"'\`（）()【】《「『〈〕》,,;；:：!！?？、。…，]`;
+/**
+ * A balanced parenthesised run inside a path body. Downloaded files are named
+ * `report(1).pdf`, so forbidding parentheses outright truncated every mention
+ * to `/tmp/report`; an unbalanced trailing `)` is still stripped by
+ * TRAILING_JUNK.
+ */
+const PAREN_GROUP = `\\(${PATH_CHAR}*\\)`;
+const PATH_BODY = `(?:${PAREN_GROUP}|${PATH_CHAR})+`;
+const NAME_LOOKBEHIND = `(?<=^|[\\s"'\`（(【《「『〈,，;；:：!！?？、。—–-])`;
+
+const ABSOLUTE_PATH = new RegExp(
+  `${NAME_LOOKBEHIND}(?:~/|/|[A-Za-z]:[\\\\/])${PATH_BODY}`,
+  "g",
+);
+
 /**
  * Absolute paths: start at `/`, `~/`, or a Windows drive letter (`C:\`, `D:/`).
  * The lookbehind admits a path glued to Chinese punctuation or a quote but not
@@ -78,10 +103,9 @@ function hasKnownFileExtension(token: string): boolean {
  * whitespace and at the bracket/quote characters that typically close the
  * mention. Backslashes are allowed in the body: Windows-style mentions must
  * survive, and on Unix a literal backslash in a name is rare enough that a
- * false candidate dies at resolution anyway.
+ * false candidate dies at resolution anyway. A balanced `(…)` run is part of
+ * the body so `report(1).pdf` is not truncated.
  */
-const ABSOLUTE_PATH =
-  /(?<=^|[\s"'`（(【《「『〈,，;；:：!！?？、。—–-])(?:~\/|\/|[A-Za-z]:[\\/])[^\s"'`（）()【】《「『〈〕》,,;；:：!！?？、。…，]+/g;
 
 /**
  * Relative paths: only worth offering when the session has a work directory
@@ -91,8 +115,10 @@ const ABSOLUTE_PATH =
  * (`subdir/` — how agents cite a subdirectory of the topic's directory),
  * never bare. Backslashes are accepted so Windows-style mentions work too.
  */
-const RELATIVE_PATH =
-  /(?<=^|[\s"'`（(【《「『〈,，;；:：!！?？、。—–-])(?:\.{1,2}[\\/])?[\w.\u4e00-\u9fff-]+(?:(?:[\\/][^\s"'`（）()【】《「『〈〕》,,;；:：!！?？、。…，]+)+[\\/]?|[\\/])/g;
+const RELATIVE_PATH = new RegExp(
+  `${NAME_LOOKBEHIND}(?:\\.{1,2}[\\\\/])?[\\w.\\u4e00-\\u9fff-]+(?:(?:[\\\\/]${PATH_BODY})+[\\\\/]?|[\\\\/])`,
+  "g",
+);
 
 /** `C:\` or `D:/` — a Windows drive-letter absolute path. */
 const WINDOWS_ABSOLUTE = /^[A-Za-z]:[\\/]/;
@@ -134,19 +160,60 @@ function isPlausiblePath(candidate: string): boolean {
   return true;
 }
 
+/**
+ * Collapse `.` / `..` segments and duplicate separators so that two mentions of
+ * the same file (`output/./report.md`, `output/a/../report.md`,
+ * `output//report.md`) dedupe to one entry and resolve to the same target.
+ * The original separator style is kept: Windows drive paths stay backslashed
+ * and every other form stays forward-slashed.
+ */
+/** A bare drive prefix (`C:`) — the protected root of a Windows path. */
+const DRIVE_PREFIX = /^[A-Za-z]:$/;
+
+/** Separator runs, used to split a path into segments. */
+const SEGMENT_SPLIT = /[\\/]+/;
+
+function canonicalizePath(path: string): string {
+  const usesBackslash = path.includes("\\") && !path.includes("/");
+  const sep = usesBackslash ? "\\" : "/";
+  const hasDrive = WINDOWS_ABSOLUTE.test(path);
+  const absolute = !hasDrive && path.startsWith("/");
+  const keepTrailing = path.length > 1 && TRAILING_SEPARATOR.test(path);
+  const segments = path.split(SEGMENT_SPLIT).filter(Boolean);
+  const out: string[] = [];
+  for (const segment of segments) {
+    if (segment === ".") continue;
+    if (segment === "..") {
+      const top = out[out.length - 1];
+      const atRoot = top === undefined || top === "~" || DRIVE_PREFIX.test(top);
+      if (!atRoot) {
+        out.pop();
+      } else if (!(absolute || hasDrive)) {
+        out.push(segment);
+      }
+      continue;
+    }
+    out.push(segment);
+  }
+  let result = out.join(sep);
+  if (absolute) result = sep + result;
+  if (!result) return path;
+  return keepTrailing ? result + sep : result;
+}
+
 function resolveCandidate(raw: string, workDir?: string | null): string | null {
   if (
     raw.startsWith("/") ||
     raw.startsWith("~/") ||
     WINDOWS_ABSOLUTE.test(raw)
   ) {
-    return raw;
+    return canonicalizePath(raw);
   }
   if (!workDir) return null;
   // Normalize separators on both sides: Windows accepts forward slashes in
   // every downstream API (Path, open), and it keeps the dedup keys consistent.
   const base = workDir.replace(TRAILING_SEPARATORS, "").replace(BACKSLASH, "/");
-  return `${base}/${raw.replace(BACKSLASH, "/")}`;
+  return canonicalizePath(`${base}/${raw.replace(BACKSLASH, "/")}`);
 }
 
 type RawCandidate = { text: string; index: number };
@@ -178,7 +245,7 @@ function isRelativeMention(token: string): boolean {
    * separator alone: backticks and book-title marks are deliberate citation
    * signals, so whitelisting the extension there only blocks legitimate
    * deliverables (.dmg/.app/.whl/...). URLs stay excluded. */
-  if (!token || HAS_WHITESPACE.test(token) || token.includes("@")) return false;
+  if (!token || HAS_WHITESPACE.test(token) || looksLikeEmail(token)) return false;
   if (token.startsWith("//")) return false;
   if (URL_PREFIX.test(token)) return false;
   const isDirectory = TRAILING_SEPARATOR.test(token);
@@ -253,13 +320,18 @@ function cleanCandidate(candidate: string): string {
  */
 const BACKTICKED_SPAN = /`([^`\n]+)`/g;
 
-function bareFilenameCandidates(text: string): string[] {
-  const found: string[] = [];
+function bareFilenameCandidates(text: string): RawCandidate[] {
+  const found: RawCandidate[] = [];
+  const { fenced } = skipRanges(text);
   for (const match of text.matchAll(BACKTICKED_SPAN)) {
-    const token = stripCitationMarks(match[1]);
+    const start = match.index;
+    // A backtick span inside a fenced block is code, not a mention.
+    if (overlaps(fenced, start, start + match[0].length)) continue;
+    const inner = match[1];
+    const token = stripCitationMarks(inner);
     if (token.includes("/") || HAS_WHITESPACE.test(token)) continue;
     if (!hasKnownFileExtension(token)) continue;
-    found.push(token);
+    found.push({ text: token, index: start + 1 + inner.indexOf(token) });
   }
   return found;
 }
@@ -287,15 +359,21 @@ export function extractMentionedPaths(
     result.push({ raw: cleaned, resolved });
   };
 
-  for (const { text: candidate } of collectCandidates(text, workDir)) {
+  // Absolute, relative and backticked bare-filename mentions are merged into
+  // ONE list ordered by where they appear: appending bare filenames after all
+  // textual mentions made the order of the returned action bar depend on how
+  // the file was cited (`[b.md, a.md]` when `b.md` was text and `a.md` was
+  // backticked), and the cap silently dropped whichever came second.
+  const candidates = collectCandidates(text, workDir);
+  if (workDir) candidates.push(...bareFilenameCandidates(text));
+  candidates.sort(
+    (left, right) =>
+      left.index - right.index || right.text.length - left.text.length,
+  );
+
+  for (const { text: candidate } of candidates) {
     if (result.length >= cap) break;
     push(cleanCandidate(candidate));
-  }
-  if (workDir) {
-    for (const token of bareFilenameCandidates(text)) {
-      if (result.length >= cap) break;
-      push(token);
-    }
   }
   return result;
 }
@@ -305,19 +383,133 @@ export function extractMentionedPaths(
 // into `open-path://` links that a custom anchor component renders clickable.
 // ---------------------------------------------------------------------------
 
-/** Regions where text must stay literal: fenced blocks and inline code. */
-const LITERAL_REGION =
-  /(^|\n)```[a-z]*\n[\s\S]*?\n```|`[^`\n]+`|~~[\s\S]*?~~/g;
+/** Fenced-block opener: up to 3 spaces, 3+ backticks or tildes, info string. */
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+/** Strikethrough spans — text that must stay literal. */
+const STRIKE_SPAN = /~~[\s\S]*?~~/g;
+
+type Line = { start: number; text: string };
+
+function splitLines(markdown: string): Line[] {
+  const lines: Line[] = [];
+  let start = 0;
+  while (start <= markdown.length) {
+    const newline = markdown.indexOf("\n", start);
+    const end = newline === -1 ? markdown.length : newline;
+    lines.push({ start, text: markdown.slice(start, end) });
+    if (newline === -1) break;
+    start = newline + 1;
+  }
+  return lines;
+}
+
+/**
+ * Fenced code blocks, scanned line by line.
+ *
+ * The previous single regex (`(^|\n)```[a-z]*\n[\s\S]*?\n````) only knew
+ * lowercase-letter info strings and a fence of exactly three backticks, so
+ * ```python title="x"```, `{.python}`, `~~~`, ```` ```` ```` and an unclosed
+ * fence all fell through and had their contents linkified. Worse, a message
+ * with many unbalanced markers made the regex backtrack quadratically. A
+ * scanner is linear and follows CommonMark's rules: a closing fence is the
+ * same character, at least as long as the opener, and nothing but spaces
+ * after it.
+ */
+function fencedRanges(markdown: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const lines = splitLines(markdown);
+  let i = 0;
+  while (i < lines.length) {
+    const open = FENCE_OPEN.exec(lines[i].text);
+    // A backtick fence's info string may not contain a backtick.
+    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+      const char = open[1][0] === "`" ? "`" : "~";
+      const close = new RegExp(`^ {0,3}${char}{${open[1].length},}[ \\t]*$`);
+      let j = i + 1;
+      let end = markdown.length;
+      while (j < lines.length) {
+        if (close.test(lines[j].text)) {
+          end = lines[j].start + lines[j].text.length;
+          break;
+        }
+        j += 1;
+      }
+      ranges.push([lines[i].start, end]);
+      i = j + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return ranges;
+}
+
+/**
+ * Inline code spans outside the fenced blocks: a run of N backticks closed by
+ * a run of exactly N, spanning lines when it has to. Unmatched runs are just
+ * backtick characters, not code.
+ */
+function inlineCodeRanges(
+  markdown: string,
+  fenced: Array<[number, number]>,
+): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let i = 0;
+  const inFenced = (at: number) =>
+    fenced.some(([start, end]) => at >= start && at < end);
+  while (i < markdown.length) {
+    if (markdown[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let openLen = 0;
+    while (markdown[i + openLen] === "`") openLen += 1;
+    if (inFenced(i)) {
+      i += openLen;
+      continue;
+    }
+    let j = i + openLen;
+    let closeAt = -1;
+    while (j < markdown.length) {
+      if (markdown[j] === "`") {
+        let runLen = 0;
+        while (markdown[j + runLen] === "`") runLen += 1;
+        if (runLen === openLen) {
+          closeAt = j;
+          break;
+        }
+        j += runLen;
+        continue;
+      }
+      j += 1;
+    }
+    if (closeAt === -1) {
+      i += openLen;
+      continue;
+    }
+    ranges.push([i, closeAt + openLen]);
+    i = closeAt + openLen;
+  }
+  return ranges;
+}
 
 /** Existing markdown links and images — never touch their contents. */
 const MARKDOWN_LINK =
-  /!?\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
+  /!?\[[^\]]*\]\((?:<[^>\n]*>|(?:[^()\s]|\([^()]*\))*)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
 
 /** Custom scheme handled by the OpenPathAnchor markdown component. */
 export const OPEN_PATH_SCHEME = "open-path://";
 
 export function encodeOpenPathHref(resolved: string): string {
-  return OPEN_PATH_SCHEME + encodeURIComponent(resolved);
+  // `encodeURIComponent` leaves `(` and `)` alone, and a bare `)` ends the
+  // markdown link destination early — a directory such as `Reports (2026)/`
+  // then produced a truncated, unclickable link. Escaping both is lossless:
+  // `decodeURIComponent` turns `%28`/`%29` straight back into the parens.
+  const payload = encodeURIComponent(resolved).replace(
+    /[()]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return OPEN_PATH_SCHEME + payload;
 }
 
 export function isOpenPathHref(href: string | undefined): href is string {
@@ -341,24 +533,35 @@ export function decodeOpenPathHref(href: string): string | null {
 }
 
 /** Merge the literal regions and markdown links of `text` into skip ranges. */
-function skipRanges(text: string): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
-  for (const regex of [LITERAL_REGION, MARKDOWN_LINK]) {
-    regex.lastIndex = 0;
-    let match: RegExpExecArray | null = regex.exec(text);
-    while (match !== null) {
-      let start = match.index;
-      // A fenced-block match may open with the newline before ```.
-      if (match[0].startsWith("\n")) start += 1;
-      ranges.push([start, match.index + match[0].length]);
-      match = regex.exec(text);
-    }
+function skipRanges(text: string): {
+  literal: Array<[number, number]>;
+  links: Array<[number, number]>;
+  fenced: Array<[number, number]>;
+} {
+  const fenced = fencedRanges(text);
+  const literal: Array<[number, number]> = [
+    ...fenced,
+    ...inlineCodeRanges(text, fenced),
+  ];
+  STRIKE_SPAN.lastIndex = 0;
+  for (const match of text.matchAll(STRIKE_SPAN)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!overlaps(literal, start, end)) literal.push([start, end]);
   }
-  return ranges;
+  const links: Array<[number, number]> = [];
+  for (const match of text.matchAll(MARKDOWN_LINK)) {
+    links.push([match.index, match.index + match[0].length]);
+  }
+  return { literal, links, fenced };
 }
 
-function inRanges(ranges: Array<[number, number]>, index: number): boolean {
-  return ranges.some(([start, end]) => index >= start && index < end);
+function overlaps(
+  ranges: Array<[number, number]>,
+  start: number,
+  end: number,
+): boolean {
+  return ranges.some(([from, to]) => start < to && end > from);
 }
 
 /**
@@ -372,20 +575,25 @@ export function linkifyPathsMarkdown(
 ): string {
   if (!markdown || markdown.length < 2) return markdown;
 
-  const ranges = skipRanges(markdown);
+  const { literal, links } = skipRanges(markdown);
   const candidates = collectCandidates(markdown, workDir);
 
   const edits: Array<{ start: number; end: number; replacement: string }> = [];
   for (const { text: candidate, index: matchStart } of candidates) {
-    if (inRanges(ranges, matchStart)) continue;
     const cleaned = cleanCandidate(candidate);
     if (!isPlausiblePath(cleaned)) continue;
     const resolved = resolveCandidate(cleaned, workDir);
     if (!resolved) continue;
     const rawStart = matchStart + candidate.indexOf(cleaned);
+    const rawEnd = rawStart + cleaned.length;
+    // Any overlap skips the mention: a path that merely *touches* a code span
+    // or an existing link (a destination written with a space, `` [`a.md`] ``)
+    // must not be rewritten into a second, nested link.
+    if (overlaps(literal, rawStart, rawEnd)) continue;
+    if (overlaps(links, rawStart, rawEnd)) continue;
     edits.push({
       start: rawStart,
-      end: rawStart + cleaned.length,
+      end: rawEnd,
       replacement: `[${cleaned.replace(/\[|\]/g, "\\$&")}](${encodeOpenPathHref(resolved)})`,
     });
   }
@@ -419,6 +627,9 @@ const WHITESPACE_BREAK = /[\r\n\t]/;
 /** One or more whitespace characters — splits a whitespace-bearing path into chunks. */
 const WHITESPACE_SPLIT = /\s+/;
 
+/** Shell metacharacters that mark a delimited span as a command line. */
+const SHELL_OPERATOR = /[|&;<>$`]/;
+
 /**
  * A whitespace-bearing path inside an explicitly delimited span. Requires a
  * directory component, a path-like first token (so a code span holding a
@@ -431,7 +642,7 @@ function isWhitespaceBearingPath(
 ): boolean {
   if (WHITESPACE_BREAK.test(text)) return false;
   if (text.length > 512) return false;
-  if (text.includes("@") || text.startsWith("//")) return false;
+  if (looksLikeEmail(text) || text.startsWith("//")) return false;
   if (URL_PREFIX.test(text)) return false;
   if (!PATH_SEPARATOR.test(text)) return false;
   const absolute =
@@ -439,16 +650,38 @@ function isWhitespaceBearingPath(
     text.startsWith("~/") ||
     WINDOWS_ABSOLUTE.test(text);
   if (!(absolute || workDir)) return false;
-  // The first whitespace-separated chunk must itself look like the start of a
-  // path (carry a separator), which rejects prose and shell commands whose
-  // first token is a word.
-  const firstChunk = text.split(WHITESPACE_SPLIT)[0] ?? "";
-  if (!PATH_SEPARATOR.test(firstChunk)) return false;
+  // A path may start with a word, then a space, then the rest of the same
+  // directory segment: `my docs/report.md`. It must be a single space before
+  // the last separator and the tail must go on to contain a separator, which
+  // keeps prose (`see output/report.md for details`) and flags (`head -5 a/b`)
+  // out.
+  const chunks = text.split(WHITESPACE_SPLIT);
+  const firstChunk = chunks[0] ?? "";
+  const lastChunk = chunks[chunks.length - 1] ?? "";
+  // A command invoked by path looks like a spaced path: `./run.sh --out x.pdf`,
+  // `/usr/bin/python3 script.py`. A flag or a shell operator in a later chunk
+  // marks it as a command, not a file.
+  if (chunks.slice(1).some((chunk) => chunk.startsWith("-") || SHELL_OPERATOR.test(chunk))) {
+    return false;
+  }
+  if (!PATH_SEPARATOR.test(firstChunk)) {
+    const lastSep = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+    const firstSpace = HAS_WHITESPACE.exec(text)?.index ?? -1;
+    const spacedDirectoryName =
+      chunks.length === 2 &&
+      firstSpace > 0 &&
+      firstSpace < lastSep &&
+      PATH_SEPARATOR.test(lastChunk);
+    if (!spacedDirectoryName) return false;
+  }
   const isDirectory = TRAILING_SEPARATOR.test(text);
+  // A directory keeps its spaces even when the last segment is a bare word:
+  // `output/projects/year title/` is a directory, and checking the segments
+  // first would have thrown it away for having none after the separator.
+  if (isDirectory) return true;
   const segments = text.split(PATH_SEPARATOR).filter(Boolean);
   const lastSegment = segments.pop() ?? "";
   if (segments.length === 0) return false;
-  if (isDirectory) return true;
   return hasLetterLedExtension(lastSegment) || hasKnownFileExtension(lastSegment);
 }
 
@@ -495,7 +728,7 @@ export function isLikelyStandalonePath(
     }
     if (!workDir) return false;
     if (HAS_WHITESPACE.test(text)) return false;
-    if (text.includes("@") || text.startsWith("//")) return false;
+    if (looksLikeEmail(text) || text.startsWith("//")) return false;
     if (URL_PREFIX.test(text)) return false;
     const isDirectory = TRAILING_SEPARATOR.test(text);
     const segments = text.split(PATH_SEPARATOR).filter(Boolean);
@@ -546,8 +779,12 @@ export function usePathWorkDir(): string | null {
 
 /** Resolve a mentioned token into the absolute path to request. */
 export function resolveMentionedPath(token: string, workDir: string | null): string {
-  const resolved = resolveCandidate(token, workDir);
-  return resolved ?? token;
+  // `《report.md》` / `《/tmp/a.md》` are accepted by isLikelyStandalonePath only
+  // after stripping the book-title marks; resolving the raw token instead
+  // produced `${workDir}/《/tmp/a.md》` — a path that cannot exist.
+  const cleaned = stripCitationMarks(token);
+  const resolved = resolveCandidate(cleaned, workDir);
+  return resolved ?? cleaned;
 }
 
 /**

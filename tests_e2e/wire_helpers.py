@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import queue
+import re
 import shlex
 import subprocess
 import threading
@@ -76,8 +77,12 @@ def _add_replacement(path: Path | None, token: str) -> None:
     if path is None:
         return
     _PATH_REPLACEMENTS[str(path)] = token
+    # Paths emitted by git, shells and Path.as_posix() use forward slashes on
+    # Windows too, so both spellings have to be registered.
+    _PATH_REPLACEMENTS[path.as_posix()] = token
     resolved = path.resolve()
     _PATH_REPLACEMENTS[str(resolved)] = token
+    _PATH_REPLACEMENTS[resolved.as_posix()] = token
 
 
 def write_scripts_file(tmp_path: Path, scripts: list[str], name: str = "scripts.json") -> Path:
@@ -167,11 +172,19 @@ def build_question_response(request_msg: dict[str, Any], answers: dict[str, str]
     }
 
 
+class LineReaderError(RuntimeError):
+    """The reader thread died while reading the child's output."""
+
+
 class LineReader:
     def __init__(self, stream: IO[str]) -> None:
         # Use a background reader so Windows pipes don't rely on select().
         self._stream = stream
         self._queue: queue.Queue[str | None] = queue.Queue()
+        # Set when the read loop failed: the `None` sentinel then means "the
+        # stream broke", not "the child closed stdout", and read_line re-raises
+        # the original error instead of reporting a misleading EOFError.
+        self._error: BaseException | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -179,15 +192,24 @@ class LineReader:
         try:
             for line in self._stream:
                 self._queue.put(line)
-        except Exception:
+        except Exception as exc:
+            self._error = exc
             self._queue.put(None)
             return
         self._queue.put(None)
 
     def read_line(self, timeout: float) -> str | None:
-        return self._queue.get(timeout=timeout)
+        line = self._queue.get(timeout=timeout)
+        if line is None and self._error is not None:
+            raise LineReaderError("wire output stream failed") from self._error
+        return line
 
     def close(self) -> None:
+        # The child is already gone by the time close() runs (WireProcess.close
+        # waits for it), so the reader thread sees EOF and exits on its own.
+        # Closing the stream first would block on the stream's internal lock
+        # while the reader sits inside readline() holding it.
+        self._thread.join(timeout=0.5)
         with contextlib.suppress(Exception):
             self._stream.close()
         self._thread.join(timeout=0.5)
@@ -235,22 +257,31 @@ class WireProcess:
                 return msg
 
     def close(self) -> None:
+        # Order matters: end the child first (stdin EOF, then the bounded
+        # wait -> terminate -> wait -> kill escalation), because closing the
+        # stdout stream while the reader thread is blocked in readline() waits
+        # for the stream's lock — and the escalation below would never run.
         if self.process.stdin is not None:
             with contextlib.suppress(Exception):
                 self.process.stdin.close()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(Exception):
+                    self.process.kill()
+                # Even after kill(), wait with a bound: a process stuck in an
+                # uninterruptible call would otherwise hang the test run.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=2)
         self.reader.close()
         if self.process.stdout is not None:
             with contextlib.suppress(Exception):
                 self.process.stdout.close()
-        try:
-            self.process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
 
 
 def start_wire(
@@ -290,6 +321,11 @@ def start_wire(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # The wire protocol is UTF-8 in both directions; text=True alone uses
+        # the locale encoding (cp1252/cp936/...) and then fails or mojibakes
+        # non-ASCII output on hosts whose locale is not UTF-8.
+        encoding="utf-8",
+        errors="strict",
         env={**make_env(home_dir), **(env_overrides or {})},
     )
     assert process.stdout is not None
@@ -399,7 +435,6 @@ def normalize_value(value: Any, *, replacements: Mapping[str, str] | None = None
     if isinstance(value, str):
         value = _replace_paths(value, active_replacements)
         value = _normalize_line_endings(value)
-        value = _normalize_path_separators(value, active_replacements)
         value = _normalize_echo_error_message(value)
         try:
             uuid.UUID(value)
@@ -439,6 +474,15 @@ def _normalize_line_endings(value: str) -> str:
 
 
 def _normalize_path_separators(value: str, replacements: Mapping[str, str]) -> str:
+    r"""Kept for callers that still ask for it; no longer used in normalization.
+
+    Rewriting every backslash of a whole string corrupted non-path content
+    sharing it — `\d` regexes, literal `\n`, UNC paths outside the replaced
+    roots, and `ToolCall.function.arguments`, which is itself a JSON string
+    whose `\"` and `\\` escapes then became invalid JSON. Separators are now
+    normalized only on the path run that follows a replaced root, in
+    :func:`_replace_paths`.
+    """
     if not replacements:
         return value
     tokens = set(replacements.values())
@@ -449,12 +493,39 @@ def _normalize_path_separators(value: str, replacements: Mapping[str, str]) -> s
     return value
 
 
+#: The remainder of a path after a replaced root: separators, then path chars.
+_PATH_TAIL = re.compile(r"[\\/][^\s\"'`<>|]*")
+
+
 def _replace_paths(value: str, replacements: Mapping[str, str]) -> str:
     if not replacements:
         return value
     for old, new in sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True):
-        if old and old in value:
-            value = value.replace(old, new)
+        if not old:
+            continue
+        # Only a whole path component matches: `.../work` must not rewrite
+        # `.../work2/file` into `<work_dir>2/file`. The next character has to
+        # be a separator, the end of the string, or something that cannot
+        # continue a name.
+        pattern = re.compile(re.escape(old) + r"(?![A-Za-z0-9_.\-])")
+        pieces: list[str] = []
+        cursor = 0
+        for match in pattern.finditer(value):
+            if match.start() < cursor:
+                continue
+            pieces.append(value[cursor : match.start()])
+            pieces.append(new)
+            cursor = match.end()
+            # Normalize separators of THIS path's tail only (`\sub\file.md` ->
+            # `/sub/file.md`), never of the surrounding text.
+            tail = _PATH_TAIL.match(value, cursor)
+            if tail:
+                pieces.append(tail.group(0).replace("\\", "/"))
+                cursor = tail.end()
+        if not pieces:
+            continue
+        pieces.append(value[cursor:])
+        value = "".join(pieces)
     return value
 
 
@@ -533,8 +604,22 @@ def base_command() -> list[str]:
     override = os.getenv(WIRE_COMMAND_ENV)
     if override is not None:
         override = override.strip()
-    parts = shlex.split(override, posix=os.name != "nt") if override else ["uv", "run", "kimo"]
+    if override:
+        parts = shlex.split(override, posix=os.name != "nt")
+        if os.name == "nt":
+            # posix=False keeps the surrounding quotes of a quoted executable
+            # path (`"C:\Program Files\...\agent.exe" run`), and the literal
+            # quotes then end up in argv and the binary is never found.
+            parts = [_strip_quotes(part) for part in parts]
+    else:
+        parts = ["uv", "run", "kimo"]
     return [part for part in parts if part != "--wire"]
+
+
+def _strip_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+        return token[1:-1]
+    return token
 
 
 def _wire_base_command() -> list[str]:
@@ -546,7 +631,18 @@ def _wire_base_command() -> list[str]:
 
 def _normalize_message_order(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = list(messages)
-    step_boundaries = {"StepBegin", "TurnBegin", "CompactionBegin"}
+    step_boundaries = {
+        "StepBegin",
+        "TurnBegin",
+        "CompactionBegin",
+        # TurnEnd is specified to come after everything else in the turn and a
+        # step ends at StepInterrupted. Left out of the boundary set they fell
+        # into the last step's `other` bucket and were hoisted in front of
+        # anything emitted after them — so a buggy order normalized to the
+        # same snapshot as the correct one.
+        "TurnEnd",
+        "StepInterrupted",
+    }
     idx = 0
     while idx < len(normalized):
         if normalized[idx].get("type") != "StepBegin":

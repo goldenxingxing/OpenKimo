@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Iterator
 from hashlib import md5
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from uuid import uuid4
 
 import aiofiles
@@ -63,6 +63,22 @@ def _find_session_dir(work_dir_hash: str, session_id: str) -> Path | None:
         return None
     if not _SESSION_ID_RE.match(work_dir_hash):
         return None
+    # Current layout: sessions live inside their own work directory
+    # (``<work_dir>/session-data``). The list endpoint names them by
+    # ``_work_dir_hash(wd)``, so such a hash has to be resolved through that
+    # work directory first — looking only in the legacy share directory
+    # answered 404 for every session the list had just returned.
+    try:
+        work_dirs = load_metadata().work_dirs
+    except Exception:
+        work_dirs = []
+    for wd in work_dirs:
+        if _work_dir_hash(wd) == work_dir_hash:
+            candidate = wd.sessions_dir / session_id
+            if candidate.is_dir():
+                return candidate
+            break
+    # Pre-move location, still read for sessions written before the move.
     sessions_root = get_share_dir() / "sessions"
     session_dir = sessions_root / work_dir_hash / session_id
     if session_dir.is_dir():
@@ -139,14 +155,27 @@ def iter_session_dirs() -> Iterator[tuple[Path, str, str | None]]:
                     yield found
 
 
-def _extract_title_from_wire(wire_path: Path, max_bytes: int = 8192) -> tuple[str, int]:
-    """Extract title and turn count from the beginning of wire.jsonl.
+def _parse_wire_line(line: str):
+    """Parse one wire line, or None when it is metadata or unparseable."""
+    try:
+        parsed = parse_wire_file_line(line)
+    except Exception as e:
+        logger.debug("Failed to parse wire line: {err}", err=e)
+        return None
+    if isinstance(parsed, WireFileMetadata):
+        return None
+    return parsed
 
-    Only reads up to *max_bytes* to avoid blocking on large files.
-    Returns (title, turn_count).
+
+def _extract_title_from_wire(wire_path: Path, max_bytes: int = 8192) -> str:
+    """Extract the session title from the beginning of wire.jsonl.
+
+    Only reads up to *max_bytes* to avoid blocking on large files. The title
+    comes from the first ``TurnBegin``, so the budget is a hard upper bound on
+    the I/O this needs. It deliberately does NOT count turns: a prefix count
+    is not the session total and was exposed as one.
     """
     title = ""
-    turn_count = 0
     try:
         with wire_path.open(encoding="utf-8") as f:
             bytes_read = 0
@@ -155,30 +184,60 @@ def _extract_title_from_wire(wire_path: Path, max_bytes: int = 8192) -> tuple[st
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    parsed = parse_wire_file_line(line)
-                except Exception as e:
-                    logger.debug("Failed to parse wire line: {err}", err=e)
-                    continue
-                if isinstance(parsed, WireFileMetadata):
-                    continue
-                if parsed.message.type == "TurnBegin":
-                    turn_count += 1
-                    if turn_count == 1:
-                        user_input = parsed.message.payload.get("user_input", "")
-                        if isinstance(user_input, str):
-                            title = user_input[:100]
-                        elif isinstance(user_input, list) and user_input:
-                            first = user_input[0]
-                            if isinstance(first, dict):
-                                title = str(first.get("text", ""))[:100]
-                # Stop once we exceed the byte budget — title is extracted from
-                # the first TurnBegin so this is a hard upper bound on I/O.
+                parsed = _parse_wire_line(line)
+                if parsed is not None and parsed.message.type == "TurnBegin":
+                    user_input = parsed.message.payload.get("user_input", "")
+                    if isinstance(user_input, str):
+                        title = user_input[:100]
+                    elif isinstance(user_input, list) and user_input:
+                        first = user_input[0]
+                        if isinstance(first, dict):
+                            title = str(first.get("text", ""))[:100]
+                    break
                 if bytes_read > max_bytes:
                     break
     except Exception as e:
-        logger.debug("Failed to extract title/turn count: {err}", err=e)
-    return title, turn_count
+        logger.debug("Failed to extract title: {err}", err=e)
+    return title
+
+
+def _count_turns(wire_path: Path) -> int:
+    """Count ``TurnBegin`` events over the WHOLE wire.jsonl.
+
+    The session list reports this as ``turns``, so it has to be a total: the
+    prefix-limited title read counted only the first few turns of any real
+    session, and zero when metadata lines alone filled the budget.
+    """
+    turns = 0
+    try:
+        with wire_path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parsed = _parse_wire_line(line)
+                if parsed is not None and parsed.message.type == "TurnBegin":
+                    turns += 1
+    except Exception as e:
+        logger.debug("Failed to count turns: {err}", err=e)
+    return turns
+
+
+def _as_int(value: Any) -> int:
+    """Best-effort int for an untrusted JSON value: anything else counts as 0."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_number(value: Any) -> int | float:
+    """A numeric timestamp from untrusted metadata, or 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return value
 
 
 def _scan_session_dir(
@@ -224,7 +283,8 @@ def _scan_session_dir(
     title = ""
     turn_count = 0
     if wire_exists:
-        title, turn_count = _extract_title_from_wire(wire_path)
+        title = _extract_title_from_wire(wire_path)
+        turn_count = _count_turns(wire_path)
     if session_state.custom_title:
         title = session_state.custom_title
 
@@ -350,6 +410,12 @@ async def get_context_messages(work_dir_hash: str, session_id: str) -> dict[str,
             except json.JSONDecodeError:
                 logger.debug("Skipped malformed line in {}", context_path)
                 continue
+            if not isinstance(msg, dict):
+                # A line that is valid JSON but not an object (``[]``, ``3``,
+                # ``null``) cannot carry an index; imported archives are
+                # admitted on filenames alone and may hold such lines.
+                logger.debug("Skipped non-object line in {}", context_path)
+                continue
             msg["index"] = index
             messages.append(msg)
             index += 1
@@ -411,7 +477,7 @@ async def get_session_summary(work_dir_hash: str, session_id: str) -> dict[str, 
 
     turns = steps = tool_calls = errors = compactions = 0
     input_tokens = output_tokens = 0
-    first_ts = 0.0
+    first_ts: float | None = None
     last_ts = 0.0
 
     async with aiofiles.open(wire_path, encoding="utf-8") as f:
@@ -431,7 +497,7 @@ async def get_session_summary(work_dir_hash: str, session_id: str) -> dict[str, 
             msg_type = parsed.message.type
             payload = parsed.message.payload
 
-            if first_ts == 0:
+            if first_ts is None:
                 first_ts = ts
             last_ts = ts
 
@@ -460,12 +526,15 @@ async def get_session_summary(work_dir_hash: str, session_id: str) -> dict[str, 
                 elif ev_type == "StatusUpdate":
                     tu: dict[str, Any] | None = ev_payload.get("token_usage")
                     if isinstance(tu, dict):
+                        # Values come from untrusted JSON: a null or a string
+                        # used to raise TypeError/ValueError and turn the
+                        # whole summary into a 500.
                         input_tokens += (
-                            int(tu.get("input_other", 0))
-                            + int(tu.get("input_cache_read", 0))
-                            + int(tu.get("input_cache_creation", 0))
+                            _as_int(tu.get("input_other"))
+                            + _as_int(tu.get("input_cache_read"))
+                            + _as_int(tu.get("input_cache_creation"))
                         )
-                        output_tokens += int(tu.get("output", 0))
+                        output_tokens += _as_int(tu.get("output"))
 
     return {
         "turns": turns,
@@ -473,7 +542,7 @@ async def get_session_summary(work_dir_hash: str, session_id: str) -> dict[str, 
         "tool_calls": tool_calls,
         "errors": errors,
         "compactions": compactions,
-        "duration_sec": last_ts - first_ts if last_ts > first_ts else 0,
+        "duration_sec": last_ts - first_ts if first_ts is not None and last_ts > first_ts else 0,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "wire_size": wire_size,
@@ -505,7 +574,11 @@ def list_subagents(work_dir_hash: str, session_id: str) -> list[dict[str, Any]]:
         meta: dict[str, Any] = {}
         if meta_path.exists():
             with contextlib.suppress(Exception):
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                parsed_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                # meta.json is untrusted: valid JSON may be a list or a string,
+                # and ``meta.get`` would then fail the whole request.
+                if isinstance(parsed_meta, dict):
+                    meta = parsed_meta
 
         wire_path = entry / "wire.jsonl"
         context_path = entry / "context.jsonl"
@@ -515,8 +588,8 @@ def list_subagents(work_dir_hash: str, session_id: str) -> list[dict[str, Any]]:
                 "subagent_type": meta.get("subagent_type", "unknown"),
                 "status": meta.get("status", "unknown"),
                 "description": meta.get("description", ""),
-                "created_at": meta.get("created_at", 0),
-                "updated_at": meta.get("updated_at", 0),
+                "created_at": _as_number(meta.get("created_at")),
+                "updated_at": _as_number(meta.get("updated_at")),
                 "last_task_id": meta.get("last_task_id"),
                 "launch_spec": meta.get("launch_spec", {}),
                 "wire_size": wire_path.stat().st_size if wire_path.exists() else 0,
@@ -524,6 +597,8 @@ def list_subagents(work_dir_hash: str, session_id: str) -> list[dict[str, Any]]:
             }
         )
 
+    # created_at is normalized to a number above, so this sort cannot raise
+    # TypeError on a null or string timestamp from an imported meta.json.
     results.sort(key=lambda s: s.get("created_at", 0))
     return results
 
@@ -599,6 +674,12 @@ async def get_subagent_context(
             except json.JSONDecodeError:
                 logger.debug("Skipped malformed line in {}", context_path)
                 continue
+            if not isinstance(msg, dict):
+                # A line that is valid JSON but not an object (``[]``, ``3``,
+                # ``null``) cannot carry an index; imported archives are
+                # admitted on filenames alone and may hold such lines.
+                logger.debug("Skipped non-object line in {}", context_path)
+                continue
             msg["index"] = index
             messages.append(msg)
             index += 1
@@ -628,6 +709,31 @@ async def get_subagent_meta(work_dir_hash: str, session_id: str, agent_id: str) 
         raise HTTPException(status_code=500, detail="Invalid meta.json") from err
 
 
+#: Download chunk size — one threadpool hop per block instead of one per line.
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+def _iter_file_chunks(fp: IO[bytes], size: int = _DOWNLOAD_CHUNK_BYTES) -> Iterator[bytes]:
+    """Yield *fp* in fixed-size chunks and always close it.
+
+    Handing the spooled file to StreamingResponse as a sync iterable made
+    Starlette iterate it by LINES: compressed ZIP data contains ``0x0A`` every
+    few hundred bytes, so an archive became hundreds of thousands of tiny
+    chunks, each a separate threadpool dispatch. Closing in ``finally`` also
+    covers a client that disconnects midway — nothing else closes a sync
+    iterable.
+    """
+    try:
+        while True:
+            chunk = fp.read(size)
+            if not chunk:
+                return
+            yield chunk
+    finally:
+        with contextlib.suppress(Exception):
+            fp.close()
+
+
 @router.get("/sessions/{work_dir_hash}/{session_id}/download")
 def download_session(work_dir_hash: str, session_id: str) -> StreamingResponse:
     """Download all files in a session directory as a ZIP archive."""
@@ -637,17 +743,23 @@ def download_session(work_dir_hash: str, session_id: str) -> StreamingResponse:
 
     # Small archives stay in memory; large ones spill to a temp file so a few
     # concurrent downloads cannot each pin an archive-sized buffer. It must
-    # outlive this function (StreamingResponse streams it), so no `with` here.
+    # outlive this function (StreamingResponse streams it), so no `with` here —
+    # the chunk iterator closes it, and the build below closes it on error.
     buf = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")  # noqa: SIM115
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for file_path in sorted(session_dir.rglob("*")):
-            if file_path.is_file():
-                zf.write(file_path, arcname=str(file_path.relative_to(session_dir)))
-    buf.seek(0)
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(session_dir.rglob("*")):
+                if file_path.is_file():
+                    zf.write(file_path, arcname=str(file_path.relative_to(session_dir)))
+        buf.seek(0)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            buf.close()
+        raise
 
     filename = f"session-{session_id}.zip"
     return StreamingResponse(
-        buf,
+        _iter_file_chunks(buf),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -678,35 +790,30 @@ def _extract_and_flatten(zf: zipfile.ZipFile, session_dir: Path) -> None:
             nested_dir.rmdir()
 
 
-@router.post("/sessions/import")
-async def import_session(file: UploadFile) -> dict[str, Any]:
-    """Import a session from an uploaded ZIP archive."""
-    if not file.filename or not file.filename.endswith(".zip"):
-        raise HTTPException(status_code=400, detail="Only .zip files are accepted")
+def _import_archive(content: bytes, session_dir: Path) -> None:
+    """Validate *content* as a session archive and extract it into *session_dir*.
 
-    # Check the received size before reading it into memory. `file.size` counts
-    # the bytes actually written to the spooled file, so it is the real size of
-    # this part whatever the request headers claimed.
-    if file.size and file.size > _MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
-
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Empty file")
-
-    # Validate ZIP
+    Runs in a worker thread and owns the ZipFile from open to close: opening
+    and closing it in the cancellable coroutine meant a cancelled request
+    unwound ``with zf:`` while the worker was still extracting from it.
+    """
     buf = io.BytesIO(content)
     try:
         zf = zipfile.ZipFile(buf, "r")
     except zipfile.BadZipFile as err:
         raise HTTPException(status_code=400, detail="Invalid ZIP file") from err
 
+    valid_files = ("wire.jsonl", "context.jsonl")
     with zf:
         names = zf.namelist()
-        # Must contain wire.jsonl or context.jsonl at root or under exactly one directory
-        _VALID_FILES = ("wire.jsonl", "context.jsonl")
+        # A session file is a member whose BASENAME is exactly `wire.jsonl` or
+        # `context.jsonl`, at the root or one directory below. `endswith`
+        # matched `pkg/mywire.jsonl`, which was admitted and then never
+        # flattened, leaving a session with neither file at its root.
         has_valid = any(
-            n in _VALID_FILES or (n.count("/") == 1 and n.endswith(_VALID_FILES)) for n in names
+            len(parts) <= 2 and parts[-1] in valid_files
+            for parts in ([part for part in name.split("/") if part] for name in names)
+            if parts
         )
         if not has_valid:
             raise HTTPException(
@@ -726,31 +833,71 @@ async def import_session(file: UploadFile) -> dict[str, Any]:
                 detail="Archive expands beyond the allowed size (max 2 GB)",
             )
 
-        session_id = uuid4().hex[:16]
-        imported_root = _get_imported_root()
-        session_dir = imported_root / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
-
         # Zip Slip protection: reject entries with path traversal or absolute paths
         for info in zf.infolist():
             if info.filename.startswith("/") or ".." in info.filename.split("/"):
-                shutil.rmtree(session_dir, ignore_errors=True)
                 raise HTTPException(
                     status_code=400,
                     detail="ZIP contains unsafe path entries",
                 )
 
-        # Extract - handle both flat ZIPs and ZIPs with a single top-level directory.
-        # Decompressing 200 MB and moving the files around takes real time, so
-        # it runs in a worker thread instead of on the event loop.
+        # Flat ZIPs and ZIPs with a single top-level directory both end up
+        # flat. Two directories that each hold a session file cannot be
+        # flattened into one, and the check below refuses them instead of
+        # reporting a session that has neither file.
         try:
-            await asyncio.to_thread(_extract_and_flatten, zf, session_dir)
-        except Exception:
+            _extract_and_flatten(zf, session_dir)
+        except BaseException:
             # A failed extraction leaves a half-populated directory that the
             # session scanner would still list (has_wire=False). Remove it so a
             # failed import does not masquerade as a session.
             shutil.rmtree(session_dir, ignore_errors=True)
             raise
+
+    if not any((session_dir / name).exists() for name in valid_files):
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail="ZIP must contain wire.jsonl or context.jsonl at the top level "
+            "(or inside a single directory)",
+        )
+
+
+@router.post("/sessions/import")
+async def import_session(file: UploadFile) -> dict[str, Any]:
+    """Import a session from an uploaded ZIP archive."""
+    if not file.filename or not file.filename.endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Only .zip files are accepted")
+
+    # Check the received size before reading it into memory. `file.size` counts
+    # the bytes actually written to the spooled file, so it is the real size of
+    # this part whatever the request headers claimed.
+    if file.size and file.size > _MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    session_id = uuid4().hex[:16]
+    session_dir = _get_imported_root() / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # Decompressing 200 MB and moving the files around takes real time, so the
+    # whole job runs in a worker thread. The future is shielded and waited on
+    # when the request is cancelled: `asyncio.to_thread` keeps running after a
+    # cancellation, and removing session_dir underneath it is its own bug.
+    worker = asyncio.ensure_future(asyncio.to_thread(_import_archive, content, session_dir))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        with contextlib.suppress(BaseException):
+            await worker
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
+    except BaseException:
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
 
     return {
         "session_id": session_id,
