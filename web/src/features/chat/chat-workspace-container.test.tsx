@@ -135,8 +135,11 @@ describe("ChatWorkspaceContainer prompt submission", () => {
       />,
     );
 
+    // A failed send rejects so the composer keeps the draft for a retry.
     await act(async () => {
-      await mocks.workspaceProps.onSubmit({ text: "hello", files: [] });
+      await expect(
+        mocks.workspaceProps.onSubmit({ text: "hello", files: [] }),
+      ).rejects.toThrow("send failed");
     });
 
     expect(mocks.sendMessage).toHaveBeenCalledWith("hello");
@@ -162,17 +165,19 @@ describe("ChatWorkspaceContainer prompt submission", () => {
     );
 
     await act(async () => {
-      await mocks.workspaceProps.onSubmit({
-        text: "",
-        files: [
-          {
-            type: "file",
-            url: "blob:upload",
-            filename: "report.txt",
-            mediaType: "text/plain",
-          },
-        ],
-      });
+      await expect(
+        mocks.workspaceProps.onSubmit({
+          text: "",
+          files: [
+            {
+              type: "file",
+              url: "blob:upload",
+              filename: "report.txt",
+              mediaType: "text/plain",
+            },
+          ],
+        }),
+      ).rejects.toThrow("report.txt");
     });
 
     expect(uploadSessionFile).toHaveBeenCalledOnce();
@@ -285,10 +290,12 @@ describe("ChatWorkspaceContainer prompt submission", () => {
     );
 
     await act(async () => {
-      await mocks.workspaceProps.onSubmit({
-        text: "",
-        files: [filePart("report.txt")],
-      });
+      await expect(
+        mocks.workspaceProps.onSubmit({
+          text: "",
+          files: [filePart("report.txt")],
+        }),
+      ).rejects.toThrow("report.txt");
     });
 
     // No bare upload sentinel may be sent once the file is gone.
@@ -619,10 +626,12 @@ describe("ChatWorkspaceContainer prompt submission", () => {
     );
 
     await act(async () => {
-      await mocks.workspaceProps.onSubmit({
-        text: "with-file",
-        files: [filePart("a.txt")],
-      });
+      await expect(
+        mocks.workspaceProps.onSubmit({
+          text: "with-file",
+          files: [filePart("a.txt")],
+        }),
+      ).rejects.toThrow("attachments wait for the running turn");
     });
 
     expect(uploadSessionFile).not.toHaveBeenCalled();

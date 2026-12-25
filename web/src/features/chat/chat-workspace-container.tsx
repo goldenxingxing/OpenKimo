@@ -486,18 +486,20 @@ export function ChatWorkspaceContainer({
     async (message: PromptInputMessage) => {
       const hasPayload =
         message.text.trim().length > 0 || message.files.length > 0;
+      // Every blocked branch rejects: a resolved submit tells PromptInput the
+      // message went out, and it would clear the draft and attachments.
       if (!hasPayload) {
         toast.info(t("chatUpload.emptyTitle"), {
           description: t("chatUpload.emptyDesc"),
         });
-        return;
+        throw new Error("Prompt submission blocked: empty payload");
       }
 
       if (isUploadingFiles) {
         toast.info(t("chatUpload.stillUploadingTitle"), {
           description: t("chatUpload.stillUploadingDesc"),
         });
-        return;
+        throw new Error("Prompt submission blocked: upload in progress");
       }
 
       if (
@@ -514,7 +516,7 @@ export function ChatWorkspaceContainer({
         toast.info(t("queue.stillProcessingTitle"), {
           description: t("queue.stillProcessingDesc"),
         });
-        return;
+        throw new Error("Prompt submission blocked: attachments wait for the running turn");
       }
 
       // Text messages go straight through; the server holds them and runs them
@@ -525,7 +527,7 @@ export function ChatWorkspaceContainer({
 
       // Note: This check is defensive - the submit button is disabled when no session exists
       if (!selectedSessionId) {
-        return;
+        throw new Error("Prompt submission blocked: no session selected");
       }
 
       const targetSessionId = selectedSessionId;
@@ -571,6 +573,9 @@ export function ChatWorkspaceContainer({
           ...current,
           [targetSessionId]: submitError.message,
         }));
+        // Reject so the composer keeps the draft and attachments for a retry;
+        // resolving here made PromptInput clear them on a failed send.
+        throw submitError;
       }
     },
     [status, waitingOnBackground, isUploadingFiles, selectedSessionId, uploadFilesToSession, sendMessage, t, clearSessionError],
