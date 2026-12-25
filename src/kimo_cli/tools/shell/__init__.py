@@ -36,6 +36,35 @@ _STREAM_CHUNK_SIZE = 64 * 1024
 _MAX_CWD_SENTINEL_TAIL = 16 * 1024
 _CLEANUP_GRACE_S = 0.2
 _PROCESS_WAIT_TIMEOUT_S = 5.0
+# Grace period for draining pipes after the shell itself has exited.
+_DETACHED_OUTPUT_GRACE_S = 1.0
+
+
+async def _wait_for_shell_exit(process: Any, timeout: float) -> int:
+    """Wait for the shell process itself to exit, within ``timeout`` seconds.
+
+    ``Process.wait()`` also waits for the pipes to close on Python 3.14+, which
+    never happens while a background child inherited stdout/stderr. The
+    returncode is set as soon as the process terminates, so poll it alongside
+    the wait (which still resolves immediately for in-memory fake processes).
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    wait_task = asyncio.create_task(process.wait())
+    try:
+        while True:
+            if process.returncode is not None:
+                return int(process.returncode)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait({wait_task}, timeout=min(0.05, remaining))
+            if done:
+                return int(wait_task.result())
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
 
 
 class Params(BaseModel):
@@ -144,7 +173,12 @@ class Shell(CallableTool2[Params]):
         hand-parsing bash or mutating the worker process's global cwd. The
         sentinel line is stripped from stdout before it reaches the model.
         """
-        pwd_arg = '"$(cygpath -w "$PWD")"' if self._on_windows else '"$PWD"'
+        # cygpath only exists in MSYS/Cygwin bash; the bundled busybox sh or a
+        # KIMO_CLI_SHELL_PATH override cannot run it. Fall back to $PWD there.
+        if self._on_windows and self._shell_name == "bash":
+            pwd_arg = '"$(cygpath -w "$PWD" 2>/dev/null || printf %s "$PWD")"'
+        else:
+            pwd_arg = '"$PWD"'
         return (
             f"cd {shlex.quote(self._effective_cwd())} || exit 1\n"
             f"trap 'printf \"\\n{sentinel}%s\\n\" {pwd_arg}' EXIT\n"
@@ -153,17 +187,21 @@ class Shell(CallableTool2[Params]):
 
     @staticmethod
     def _extract_cwd_sentinel(raw_stdout: bytes, sentinel: str) -> tuple[bytes, str | None]:
-        """Strip the trailing sentinel line from stdout, returning ``(clean, cwd)``."""
-        text = raw_stdout.decode("utf-8", errors="replace")
-        marker = f"\n{sentinel}"
-        idx = text.rfind(marker)
+        """Strip the trailing sentinel line from stdout, returning ``(clean, cwd)``.
+
+        Works on raw bytes so a multi-byte character straddling the tail buffer
+        boundary is never re-decoded with replacement characters: only the
+        sentinel line itself is decoded.
+        """
+        marker = f"\n{sentinel}".encode()
+        idx = raw_stdout.rfind(marker)
         if idx == -1:
             return raw_stdout, None
-        tail = text[idx + 1 :]
+        tail = raw_stdout[idx + 1 :].decode("utf-8", errors="replace")
         if not tail.startswith(sentinel) or "\n" in tail.strip():
             return raw_stdout, None
         new_cwd = tail[len(sentinel) :].strip()
-        return text[:idx].encode("utf-8"), (new_cwd or None)
+        return raw_stdout[:idx], (new_cwd or None)
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -217,8 +255,9 @@ class Shell(CallableTool2[Params]):
             raw = bytes(pending_stdout)
             pending_stdout.clear()
             clean, new_cwd = self._extract_cwd_sentinel(raw, sentinel)
-            if clean:
-                builder.write(stdout_decoder.decode(clean, final=True))
+            # Always finalize the decoder, even when nothing is left: it may
+            # still hold a lead byte from a character cut at the buffer edge.
+            builder.write(stdout_decoder.decode(clean, final=True))
             return new_cwd
 
         def record_cwd(new_cwd: str | None) -> str:
@@ -389,12 +428,24 @@ class Shell(CallableTool2[Params]):
         async def _signal_process(force: bool) -> None:
             if process is None:
                 return
-            if private_pgid and os.name != "nt":
+            pid = getattr(process, "pid", -1)
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            if os.name != "nt":
+                if private_pgid:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, sig)
+                    return
+                # Spawned without its own process group (the kaos.exec path):
+                # killpg(pid) only matches when pid leads a group, so it is a
+                # safe best-effort, then signal the leader itself.
+                if isinstance(pid, int) and pid > 0:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pid, sig)
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+                    await process.kill()
                 return
-            if os.name == "nt":
-                args = ["taskkill", "/PID", str(process.pid), "/T"]
+            if isinstance(pid, int) and pid > 0:
+                args = ["taskkill", "/PID", str(pid), "/T"]
                 if force:
                     args.append("/F")
                 try:
@@ -409,11 +460,12 @@ class Shell(CallableTool2[Params]):
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     logger.warning(
                         "taskkill failed for shell process {pid}: {error}",
-                        pid=process.pid,
+                        pid=pid,
                         error=exc,
                     )
                 return
-            with contextlib.suppress(ProcessLookupError):
+            # Remote process (e.g. SSH) reports pid -1: taskkill cannot reach it.
+            with contextlib.suppress(Exception):
                 await process.kill()
 
         async def _cleanup_process() -> None:
@@ -451,11 +503,15 @@ class Shell(CallableTool2[Params]):
                 asyncio.create_task(_read_stream(spawned_process.stdout, stdout_cb)),
                 asyncio.create_task(_read_stream(spawned_process.stderr, stderr_cb)),
             )
-            results = await asyncio.wait_for(
-                asyncio.gather(*readers, spawned_process.wait()),
-                timeout,
-            )
-            return results[2]
+            exitcode = await _wait_for_shell_exit(spawned_process, timeout)
+            # The shell itself has exited. Drain the pipes for a bounded grace
+            # period only: a background child that inherited stdout/stderr can
+            # keep them open forever, and that must not turn an already
+            # successful command into a false timeout. The finally block below
+            # cancels any reader still blocked on EOF.
+            if readers:
+                await asyncio.wait(readers, timeout=_DETACHED_OUTPUT_GRACE_S)
+            return exitcode
         except BaseException:
             # Timeout, cancellation, reader failures, and post-spawn errors all
             # share the same process-tree cleanup and bounded wait.

@@ -161,12 +161,11 @@ class AgentTool(CallableTool2[Params]):
         # surface as ToolError instead of uncaught ValueError at launch time.
         if params.resume is not None:
             resume_id = params.resume.strip()
-            if (
-                not resume_id
-                or resume_id == "."
-                or ".." in resume_id
-                or "/" in resume_id
-                or "\\" in resume_id
+            # A blank value is how an LLM passes an optional field it has no
+            # value for; treat it as "not resuming", consistent with
+            # _launch_agent_task, instead of rejecting it as a bad id.
+            if resume_id and (
+                resume_id == "." or ".." in resume_id or "/" in resume_id or "\\" in resume_id
             ):
                 return ToolError(
                     message=(
@@ -261,14 +260,37 @@ class AgentTool(CallableTool2[Params]):
             )
             created_instance = True
 
-        # Mark running_background synchronously before dispatching the
-        # async task so that concurrent resume attempts see the guard
-        # immediately (asyncio.create_task only queues the coroutine).
-        self._runtime.subagent_store.update_instance(
-            agent_id,
-            status="running_background",
-        )
+        # Remember the prior status so a failed launch restores it instead of
+        # overwriting a finished instance's failed/killed state with "idle".
+        previous_status = record.status if record is not None else "idle"
+
+        def _rollback() -> None:
+            # Each step is guarded: a rollback failure must not mask the
+            # launch error or skip the remaining cleanup.
+            try:
+                self._runtime.subagent_store.update_instance(agent_id, status=previous_status)
+            except Exception:
+                logger.warning(
+                    "Failed to restore status for agent {agent_id}",
+                    agent_id=agent_id,
+                )
+            if created_instance:
+                try:
+                    self._runtime.subagent_store.delete_instance(agent_id)
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back agent instance {agent_id}",
+                        agent_id=agent_id,
+                    )
+
         try:
+            # Mark running_background synchronously before dispatching the
+            # async task so that concurrent resume attempts see the guard
+            # immediately (asyncio.create_task only queues the coroutine).
+            self._runtime.subagent_store.update_instance(
+                agent_id,
+                status="running_background",
+            )
             view = self._runtime.background_tasks.create_agent_task(
                 agent_id=agent_id,
                 subagent_type=actual_type,
@@ -281,12 +303,7 @@ class AgentTool(CallableTool2[Params]):
                 notify_on_terminal=notify_on_terminal,
             )
         except Exception:
-            self._runtime.subagent_store.update_instance(
-                agent_id,
-                status="idle",
-            )
-            if created_instance:
-                self._runtime.subagent_store.delete_instance(agent_id)
+            _rollback()
             raise
         return _LaunchedAgentTask(
             view=view,
@@ -323,15 +340,11 @@ class AgentTool(CallableTool2[Params]):
 
         manager = self._runtime.background_tasks
         task_id = launched.view.spec.id
-        try:
-            while True:
-                view = await manager.wait(task_id, timeout_s=30)
-                if is_terminal_status(view.runtime.status):
-                    break
-        except asyncio.CancelledError:
-            # The parent turn is being replaced, but the subagent should keep
-            # running. Re-enable the terminal notification so its eventual
-            # result still reaches the user.
+
+        def _restore_terminal_notification() -> None:
+            # The parent turn is being replaced/failed, but the subagent should
+            # keep running. Re-enable the terminal notification so its eventual
+            # result still reaches the user instead of being silently dropped.
             try:
                 current = manager.get_task(task_id)
                 if current is None or not is_terminal_status(current.runtime.status):
@@ -341,10 +354,29 @@ class AgentTool(CallableTool2[Params]):
                     "Failed to re-enable terminal notification for {task_id}",
                     task_id=task_id,
                 )
-            raise
 
-        output = self._read_task_output(task_id)
-        summary = self._extract_summary(output)
+        try:
+            while True:
+                view = await manager.wait(task_id, timeout_s=30)
+                if is_terminal_status(view.runtime.status):
+                    break
+        except asyncio.CancelledError:
+            _restore_terminal_notification()
+            raise
+        except Exception as exc:
+            # A store read error (missing/corrupt task dir) must not drop the
+            # subagent's eventual result: re-enable notification and report.
+            logger.warning(
+                "Waiting for agent task {task_id} failed: {error}",
+                task_id=task_id,
+                error=exc,
+            )
+            _restore_terminal_notification()
+            return ToolError(
+                message=f"Failed while waiting for the agent task: {exc}",
+                brief="Agent wait failed",
+            )
+
         if view.runtime.status != "completed":
             reason = (
                 view.runtime.failure_reason
@@ -359,6 +391,8 @@ class AgentTool(CallableTool2[Params]):
                     brief = "Agent lost"
             return ToolError(message=reason, brief=brief)
 
+        output = self._read_task_output(task_id, launched.agent_id)
+        summary = self._extract_summary(output)
         if not summary:
             return ToolError(
                 message="Agent completed but produced no output.",
@@ -432,12 +466,24 @@ class AgentTool(CallableTool2[Params]):
             logger.exception("Background agent launch failed")
             return ToolError(message=str(exc), brief="Background start failed")
 
-    def _read_task_output(self, task_id: str) -> str:
+    def _read_task_output(self, task_id: str, agent_id: str | None = None) -> str:
         output_path = self._runtime.background_tasks.resolve_output_path(task_id)
         try:
-            return output_path.read_text(encoding="utf-8", errors="replace")
+            text = output_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return ""
+            text = ""
+        if text.strip() or not agent_id:
+            return text
+        # The task log is only a best-effort tee target; the canonical
+        # transcript lives in the subagent store. Fall back to it so a missing
+        # or unreadable task log is not reported as an empty agent response.
+        store = self._runtime.subagent_store
+        if store is None:
+            return text
+        try:
+            return store.output_path(agent_id).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return text
 
     @staticmethod
     def _extract_summary(output: str) -> str:

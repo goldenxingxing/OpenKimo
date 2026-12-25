@@ -28,6 +28,7 @@ class SwitchToWeb(Exception):
     def __init__(self, session_id: str | None = None):
         super().__init__("switch_to_web")
         self.session_id = session_id
+        self.source_session: Session | None = None
 
 
 class SwitchToVis(Exception):
@@ -36,6 +37,7 @@ class SwitchToVis(Exception):
     def __init__(self, session_id: str | None = None):
         super().__init__("switch_to_vis")
         self.session_id = session_id
+        self.source_session: Session | None = None
 
 
 cli = typer.Typer(
@@ -580,6 +582,10 @@ def kimo(
         Returns:
             The session and the exit code (0 = success, 1 = failure, 75 = retryable).
         """
+        nonlocal _latest_created_session
+        # Reset per attempt: a failure during session resolution must not make
+        # the loop's exception handler act on the session of a previous attempt.
+        _latest_created_session = None
         startup_progress = ShellStartupProgress(enabled=ui == "shell")
         instance_owner = _CLIInstanceOwner()
         try:
@@ -615,7 +621,6 @@ def kimo(
                 session = await Session.create(work_dir)
                 logger.info("Created new session: {session_id}", session_id=session.id)
 
-            nonlocal _latest_created_session
             _latest_created_session = session
 
             # Add CLI-provided additional directories to session state
@@ -672,86 +677,99 @@ def kimo(
             instance_owner.instance = instance
             startup_progress.stop()
 
-            # --- SessionStart hook ---
-            _session_source = "resume" if resumed else "startup"
-            await instance.soul.hook_engine.trigger(
-                "SessionStart",
-                matcher_value=_session_source,
-                input_data=hook_events.session_start(
-                    session_id=session.id,
-                    cwd=str(work_dir),
-                    source=_session_source,
-                ),
-            )
-
-            # Install stderr redirection only after initialization succeeded, so runtime
-            # stderr noise is captured into logs without hiding startup failures.
-            redirect_stderr_to_logger()
             preserve_background_tasks = False
             session_is_ending = True
+            # The outer try starts before the SessionStart hook and the stderr
+            # redirect, and the outer finally always runs instance teardown:
+            # a failing or cancelled hook (CancelledError is not an Exception,
+            # so the SessionEnd suppress below does not stop it) must not skip
+            # shutdown_background_tasks().
             try:
-                match ui:
-                    case "shell":
-                        shell_ok = await instance.run_shell(prompt, prefill_text=prefill_text)
-                        exit_code = ExitCode.SUCCESS if shell_ok else ExitCode.FAILURE
-                    case "print":
-                        exit_code = await instance.run_print(
-                            input_format or "text",
-                            output_format or "text",
-                            prompt,
-                            final_only=final_message_only,
-                        )
-                    case "acp":
-                        if prompt is not None:
-                            logger.warning("ACP server ignores prompt argument")
-                        await instance.run_acp()
-                        exit_code = ExitCode.SUCCESS
-                    case "wire":
-                        if prompt is not None:
-                            logger.warning("Wire server ignores prompt argument")
-                        await instance.run_wire_stdio()
-                        exit_code = ExitCode.SUCCESS
-            except Reload as e:
-                preserve_background_tasks = True
-                session_is_ending = False
-                if e.session_id is None:
-                    r = Reload(session_id=session.id, prefill_text=e.prefill_text)
-                    r.source_session = session
-                    raise r from e
-                e.source_session = session
-                raise
-            except SwitchToWeb:
-                preserve_background_tasks = True
-                session_is_ending = False
-                raise
-            except SwitchToVis:
-                preserve_background_tasks = True
-                session_is_ending = False
-                raise
-            finally:
-                # A Reload or a UI switch is not the end of the session: the
-                # same conversation continues in the next process. Running the
-                # end-of-session archival and hook here duplicates summaries
-                # and fires SessionEnd for a session that never ended.
-                if session_is_ending:
-                    # --- SessionEnd hook ---
-                    # Cross-session memory archival on session end is disabled:
-                    # the session summary stays in-session only (the context and
-                    # the session's own archive/), nothing is written to
-                    # recent.jsonl here.
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(
-                            instance.soul.hook_engine.trigger(
-                                "SessionEnd",
-                                matcher_value="exit",
-                                input_data=hook_events.session_end(
-                                    session_id=session.id,
-                                    cwd=str(work_dir),
-                                    reason="exit",
+                # --- SessionStart hook ---
+                _session_source = "resume" if resumed else "startup"
+                await instance.soul.hook_engine.trigger(
+                    "SessionStart",
+                    matcher_value=_session_source,
+                    input_data=hook_events.session_start(
+                        session_id=session.id,
+                        cwd=str(work_dir),
+                        source=_session_source,
+                    ),
+                )
+
+                # Install stderr redirection only after initialization succeeded, so runtime
+                # stderr noise is captured into logs without hiding startup failures.
+                redirect_stderr_to_logger()
+                try:
+                    match ui:
+                        case "shell":
+                            shell_ok = await instance.run_shell(prompt, prefill_text=prefill_text)
+                            exit_code = ExitCode.SUCCESS if shell_ok else ExitCode.FAILURE
+                        case "print":
+                            exit_code = await instance.run_print(
+                                input_format or "text",
+                                output_format or "text",
+                                prompt,
+                                final_only=final_message_only,
+                            )
+                        case "acp":
+                            if prompt is not None:
+                                logger.warning("ACP server ignores prompt argument")
+                            await instance.run_acp()
+                            exit_code = ExitCode.SUCCESS
+                        case "wire":
+                            if prompt is not None:
+                                logger.warning("Wire server ignores prompt argument")
+                            await instance.run_wire_stdio()
+                            exit_code = ExitCode.SUCCESS
+                except Reload as e:
+                    preserve_background_tasks = True
+                    session_is_ending = False
+                    if e.session_id is None:
+                        r = Reload(session_id=session.id, prefill_text=e.prefill_text)
+                        r.source_session = session
+                        raise r from e
+                    e.source_session = session
+                    raise
+                except SwitchToWeb as e:
+                    preserve_background_tasks = True
+                    session_is_ending = False
+                    if e.session_id is None:
+                        e.session_id = session.id
+                    e.source_session = session
+                    raise
+                except SwitchToVis as e:
+                    preserve_background_tasks = True
+                    session_is_ending = False
+                    if e.session_id is None:
+                        e.session_id = session.id
+                    e.source_session = session
+                    raise
+                finally:
+                    # A Reload or a UI switch is not the end of the session: the
+                    # same conversation continues in the next process. Running the
+                    # end-of-session archival and hook here duplicates summaries
+                    # and fires SessionEnd for a session that never ended.
+                    if session_is_ending:
+                        # --- SessionEnd hook ---
+                        # Cross-session memory archival on session end is disabled:
+                        # the session summary stays in-session only (the context and
+                        # the session's own archive/), nothing is written to
+                        # recent.jsonl here.
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                instance.soul.hook_engine.trigger(
+                                    "SessionEnd",
+                                    matcher_value="exit",
+                                    input_data=hook_events.session_end(
+                                        session_id=session.id,
+                                        cwd=str(work_dir),
+                                        reason="exit",
+                                    ),
                                 ),
-                            ),
-                            timeout=5,
-                        )
+                                timeout=5,
+                            )
+            finally:
                 if not preserve_background_tasks:
                     await instance.shutdown_background_tasks()
                     await instance.await_bg_tasks_shutdown()
@@ -828,16 +846,24 @@ def kimo(
                     prefill_text = e.prefill_text
                     continue
                 except SwitchToWeb as e:
+                    session = None
                     if e.session_id is not None:
                         session = await Session.find(work_dir, e.session_id)
-                        if session is not None:
-                            await _post_run(session, ExitCode.SUCCESS)
+                    if session is None:
+                        # Fall back to the session that was just running so the
+                        # last-session pointer / empty-session cleanup still run.
+                        session = e.source_session
+                    if session is not None:
+                        await _post_run(session, ExitCode.SUCCESS)
                     return "web", ExitCode.SUCCESS
                 except SwitchToVis as e:
+                    session = None
                     if e.session_id is not None:
                         session = await Session.find(work_dir, e.session_id)
-                        if session is not None:
-                            await _post_run(session, ExitCode.SUCCESS)
+                    if session is None:
+                        session = e.source_session
+                    if session is not None:
+                        await _post_run(session, ExitCode.SUCCESS)
                     return "vis", ExitCode.SUCCESS
             assert last_session is not None
             await _post_run(last_session, exit_code)

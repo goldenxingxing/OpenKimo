@@ -12,6 +12,7 @@ import tomlkit
 from pydantic import (
     AliasChoices,
     BaseModel,
+    ConfigDict,
     Field,
     SecretStr,
     ValidationError,
@@ -44,6 +45,10 @@ class OAuthRef(BaseModel):
 
 class LLMProvider(BaseModel):
     """LLM provider configuration."""
+
+    # Keep failing inputs (an api_key, an env value, a custom header) out of
+    # ValidationError messages, which end up in logs and ConfigError text.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     type: ProviderType
     """Provider type"""
@@ -130,6 +135,15 @@ class LoopControl(BaseModel):
     bounds that silent window while allowing arbitrarily long generations as
     long as tokens keep arriving. Tool calls are bounded by their own timeouts
     (usually 120-600 s). Default is 300 s."""
+
+    @field_validator("step_timeout_s", mode="before")
+    @classmethod
+    def _zero_step_timeout_means_disabled(cls, v: object) -> object:
+        """Treat ``0`` as the documented disable value (TOML has no null)."""
+        if isinstance(v, int | float) and not isinstance(v, bool) and v == 0:
+            return None
+        return v
+
     max_ralph_iterations: int = Field(default=0, ge=-1)
     """Extra iterations after the first turn in Ralph mode. Use -1 for unlimited."""
     reserved_context_size: int = Field(default=50_000, ge=1000)
@@ -248,6 +262,23 @@ class BackgroundConfig(BaseModel):
     ``min(max(active_task.timeout_s or agent_task_timeout_s), print_wait_ceiling_s)``.
     Default: 3600 (1 hour)."""
 
+    @model_validator(mode="after")
+    def _stall_kill_after_warn(self) -> Self:
+        # The watchdogs evaluate warn and kill independently in the same pass:
+        # a kill threshold below its warn threshold terminates a task before it
+        # was ever flagged as stalled, so such a pair is a misconfiguration.
+        if self.worker_stall_kill_s <= self.worker_stall_warn_s:
+            raise ValueError(
+                "worker_stall_kill_s must be greater than worker_stall_warn_s "
+                f"(got kill={self.worker_stall_kill_s}, warn={self.worker_stall_warn_s})"
+            )
+        if self.agent_stall_kill_s <= self.agent_stall_warn_s:
+            raise ValueError(
+                "agent_stall_kill_s must be greater than agent_stall_warn_s "
+                f"(got kill={self.agent_stall_kill_s}, warn={self.agent_stall_warn_s})"
+            )
+        return self
+
 
 class NotificationConfig(BaseModel):
     """Notification runtime configuration."""
@@ -258,7 +289,7 @@ class NotificationConfig(BaseModel):
 class MCPClientConfig(BaseModel):
     """MCP client configuration."""
 
-    tool_call_timeout_ms: int = 60000
+    tool_call_timeout_ms: int = Field(default=60000, ge=1)
     """Timeout for tool calls in milliseconds."""
 
 
@@ -312,6 +343,8 @@ class ComputerConfig(BaseModel):
 
 class Config(BaseModel):
     """Main configuration structure."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     is_from_default_location: bool = Field(
         default=False,
@@ -517,6 +550,20 @@ def get_default_config() -> Config:
     )
 
 
+def _describe_validation_error(error: ValidationError) -> str:
+    """Render a ValidationError without echoing the failing inputs.
+
+    Pydantic's default text embeds ``input_value=...`` for every failing field,
+    which can put an API key or a secret header straight into ConfigError text.
+    """
+    parts: list[str] = []
+    for err in error.errors(include_input=False):
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        message = str(err.get("msg", ""))
+        parts.append(f"{loc}: {message}" if loc else message)
+    return "; ".join(parts) or "validation failed"
+
+
 def load_config(config_file: Path | None = None) -> Config:
     """
     Load configuration from config file.
@@ -565,7 +612,10 @@ def load_config(config_file: Path | None = None) -> Config:
     except TOMLKitError as e:
         raise ConfigError(f"Invalid TOML in configuration file {config_file}: {e}") from e
     except ValidationError as e:
-        raise ConfigError(f"Invalid configuration file {config_file}: {e}") from e
+        # Not chained: the raw ValidationError repr carries the rejected inputs.
+        raise ConfigError(
+            f"Invalid configuration file {config_file}: {_describe_validation_error(e)}"
+        ) from None
     config.is_from_default_location = is_default_config_file
     config.source_file = config_file
     return config
@@ -605,7 +655,7 @@ def load_config_from_string(config_string: str) -> Config:
     try:
         config = Config.model_validate(data)
     except ValidationError as e:
-        raise ConfigError(f"Invalid configuration text: {e}") from e
+        raise ConfigError(f"Invalid configuration text: {_describe_validation_error(e)}") from None
     config.is_from_default_location = False
     config.source_file = None
     return config
@@ -624,6 +674,10 @@ def save_config(config: Config, config_file: Path | None = None):
     config_file.parent.mkdir(parents=True, exist_ok=True)
     config_data = config.model_dump(mode="json", exclude_none=True)
     if config_file.suffix.lower() == ".json":
+        # ``exclude_none`` would drop an explicit ``step_timeout_s: null`` (the
+        # documented way to disable the step guard); JSON can carry it, so keep it.
+        if config.loop_control.step_timeout_s is None:
+            config_data.setdefault("loop_control", {})["step_timeout_s"] = None
         text = json.dumps(config_data, ensure_ascii=False, indent=2)
     else:
         text = tomlkit.dumps(config_data)  # type: ignore[reportUnknownMemberType]
@@ -674,7 +728,9 @@ def _migrate_json_config_to_toml() -> None:
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"Invalid JSON in legacy configuration file: {e}") from e
     except ValidationError as e:
-        raise ConfigError(f"Invalid legacy configuration file: {e}") from e
+        raise ConfigError(
+            f"Invalid legacy configuration file: {_describe_validation_error(e)}"
+        ) from None
 
     # Write new TOML config, then keep a backup of the original JSON file.
     save_config(config, new_toml_config_file)

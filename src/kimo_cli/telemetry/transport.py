@@ -77,16 +77,25 @@ def _flatten_event(event: dict[str, Any]) -> dict[str, Any]:
     keys are passed through without transformation.
 
     Raises ``TypeError`` on nested dict / list values inside properties or
-    context. Does not mutate the input.
+    context, and on a non-dict event or non-dict properties/context value.
+    Does not mutate the input.
     """
+    if not isinstance(event, dict):
+        raise TypeError(f"telemetry event must be an object, got {type(event).__name__}")
     out: dict[str, Any] = {}
     for key, value in event.items():
         if key == "properties":
+            if value is not None and not isinstance(value, dict):
+                raise TypeError(
+                    f"telemetry properties must be an object, got {type(value).__name__}"
+                )
             props: dict[str, Any] = value or {}
             for pk, pv in props.items():
                 _assert_primitive("property", pk, pv)
                 out[f"property_{pk}"] = pv
         elif key == "context":
+            if value is not None and not isinstance(value, dict):
+                raise TypeError(f"telemetry context must be an object, got {type(value).__name__}")
             ctx: dict[str, Any] = value or {}
             for ck, cv in ctx.items():
                 _assert_primitive("context", ck, cv)
@@ -251,13 +260,25 @@ class AsyncTransport:
             return
         try:
             path = _telemetry_dir() / f"failed_{uuid.uuid4().hex[:12]}.jsonl"
+            # Write to a name the retry glob does not pick up, then publish it
+            # with an atomic rename: a reader (or a concurrent process) must
+            # never see a half-written spool file, or it would drop the batch.
+            temp_path = _telemetry_dir() / f".pending-{uuid.uuid4().hex}.part"
             # Create with 0o600 up-front — avoids a race window where the
             # file is briefly world-readable before a post-hoc chmod.
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with open(fd, "w", encoding="utf-8") as f:
-                for event in events:
-                    f.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
-                    f.write("\n")
+            fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with open(fd, "w", encoding="utf-8") as f:
+                    for event in events:
+                        f.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+                        f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_path, path)
+            except BaseException:
+                with suppress(OSError):
+                    temp_path.unlink()
+                raise
             logger.debug(
                 "Saved {count} telemetry events to {path}",
                 count=len(events),
@@ -279,36 +300,67 @@ class AsyncTransport:
             try:
                 if now - path.stat().st_mtime > DISK_EVENT_MAX_AGE_S:
                     logger.debug("Removing expired telemetry file: {path}", path=path)
-                    path.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
                     continue
             except OSError:
                 pass
 
             try:
                 events: list[dict[str, Any]] = []
+                dropped = 0
                 with open(path, encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
-                        if line:
-                            events.append(json.loads(line))
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                        except ValueError:
+                            # A truncated trailing line (e.g. killed mid-write)
+                            # must not discard the complete events before it.
+                            dropped += 1
+                            continue
+                        if not isinstance(parsed, dict):
+                            dropped += 1
+                            continue
+                        events.append(parsed)
+                if dropped:
+                    logger.debug(
+                        "Skipped {count} unreadable telemetry line(s) in {path}",
+                        count=dropped,
+                        path=path,
+                    )
                 if events:
                     # Same outbound-only rules as ``send``; disk JSONL stored
                     # the bare, nested client-side shape.
                     await self._send_http(_build_payload(events, self._device_id))
-                # Success — delete the file
-                path.unlink(missing_ok=True)
-                logger.debug(
-                    "Retried {count} telemetry events from {path}",
-                    count=len(events),
-                    path=path,
-                )
+                # Sent, or nothing usable left — delete the file. A cleanup
+                # failure is logged as such: the events were delivered, so it
+                # must not look like a send failure.
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.debug(
+                        "Telemetry spool file {path} was sent but could not be removed: {error}",
+                        path=path,
+                        error=exc,
+                    )
+                else:
+                    logger.debug(
+                        "Retried {count} telemetry events from {path}",
+                        count=len(events),
+                        path=path,
+                    )
             except _TransientError:
                 # Still failing — leave file for next startup
                 logger.debug("Retry of {path} failed, will try again later", path=path)
-            except (json.JSONDecodeError, TypeError):
-                # Corrupted file — delete it
+            except (ValueError, TypeError):
+                # Corrupted file (bad encoding or malformed event shape) —
+                # delete it. ``ValueError`` covers UnicodeDecodeError too.
                 logger.debug("Removing corrupted telemetry file: {path}", path=path)
-                path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
             except Exception as exc:
                 # Unexpected error — leave file for next startup
                 logger.debug(

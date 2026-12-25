@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -104,6 +105,7 @@ class ExitPlanMode(CallableTool2[Params]):
     def __init__(self) -> None:
         super().__init__()
         self._toggle_callback: Callable[[], Awaitable[bool]] | None = None
+        self._set_plan_mode_callback: Callable[[bool], Awaitable[bool] | bool] | None = None
         self._plan_file_path_getter: Callable[[], Path | None] | None = None
         self._plan_mode_checker: Callable[[], bool] | None = None
         self._should_auto_approve_exit: Callable[[], bool] | None = None
@@ -114,12 +116,32 @@ class ExitPlanMode(CallableTool2[Params]):
         plan_file_path_getter: Callable[[], Path | None],
         plan_mode_checker: Callable[[], bool],
         should_auto_approve_exit: Callable[[], bool] | None = None,
+        *,
+        set_plan_mode_callback: Callable[[bool], Awaitable[bool] | bool] | None = None,
     ) -> None:
         """Late-bind soul callbacks after KimoSoul is constructed."""
         self._toggle_callback = toggle_callback
+        if set_plan_mode_callback is None:
+            # KimoSoul passes its bound `toggle_plan_mode`; derive the explicit
+            # setter so leaving plan mode never flips a concurrent manual change.
+            soul = getattr(toggle_callback, "__self__", None)
+            set_plan_mode_callback = getattr(soul, "set_plan_mode_from_manual", None)
+        self._set_plan_mode_callback = set_plan_mode_callback
         self._plan_file_path_getter = plan_file_path_getter
         self._plan_mode_checker = plan_mode_checker
         self._should_auto_approve_exit = should_auto_approve_exit
+
+    async def _deactivate_plan_mode(self) -> None:
+        """Turn plan mode OFF idempotently (never toggles a stale state)."""
+        if self._set_plan_mode_callback is not None:
+            result = self._set_plan_mode_callback(False)
+            if inspect.isawaitable(result):
+                await result
+            return
+        if self._plan_mode_checker and not self._plan_mode_checker():
+            return
+        if self._toggle_callback is not None:
+            await self._toggle_callback()
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -143,8 +165,21 @@ class ExitPlanMode(CallableTool2[Params]):
         if plan_path:
             try:
                 plan_content = await asyncio.to_thread(plan_path.read_text, encoding="utf-8")
-            except OSError:
+            except FileNotFoundError:
                 plan_content = None
+            except UnicodeDecodeError:
+                return ToolError(
+                    message=(
+                        f"Plan file {plan_path} is not valid UTF-8. Rewrite it as UTF-8 text, "
+                        "then call ExitPlanMode."
+                    ),
+                    brief="Unreadable plan file",
+                )
+            except OSError as exc:
+                return ToolError(
+                    message=f"Cannot read plan file {plan_path}: {exc}",
+                    brief="Cannot read plan file",
+                )
 
         if plan_content is not None and not plan_content.strip():
             return ToolError(
@@ -174,7 +209,7 @@ class ExitPlanMode(CallableTool2[Params]):
             from kimo_cli.telemetry import track
 
             track("plan_resolved", outcome="auto_approved")
-            await self._toggle_callback()
+            await self._deactivate_plan_mode()
             return ToolReturnValue(
                 is_error=False,
                 output=(
@@ -271,6 +306,17 @@ class ExitPlanMode(CallableTool2[Params]):
 
         if not answers:
             _track_telemetry("plan_resolved", outcome="dismissed")
+            if self._plan_mode_checker and not self._plan_mode_checker():
+                return ToolReturnValue(
+                    is_error=False,
+                    output=(
+                        "User dismissed without choosing. Plan mode is no longer active "
+                        "(it was turned off externally). All tools are available; "
+                        "continue with the user's request."
+                    ),
+                    message="Dismissed",
+                    display=[BriefDisplayBlock(text="Dismissed")],
+                )
             return ToolReturnValue(
                 is_error=False,
                 output="User dismissed without choosing. Plan mode remains active. "
@@ -284,7 +330,7 @@ class ExitPlanMode(CallableTool2[Params]):
 
         if chose_reject_and_exit:
             _track_telemetry("plan_resolved", outcome="rejected_and_exited")
-            await self._toggle_callback()
+            await self._deactivate_plan_mode()
             return ToolRejectedError(
                 message=(
                     "Plan rejected by user. Plan mode deactivated. "
@@ -299,6 +345,16 @@ class ExitPlanMode(CallableTool2[Params]):
         if chose_reject:
             _track_telemetry("plan_resolved", outcome="rejected")
             feedback = "; ".join(str(v) for v in answers.values() if str(v) != "Reject")
+            if self._plan_mode_checker and not self._plan_mode_checker():
+                return ToolRejectedError(
+                    message=(
+                        "Plan rejected by user. Plan mode is no longer active "
+                        "(it was turned off externally). "
+                        f"User feedback: {feedback or '(none)'}. "
+                        "Wait for the user's next message."
+                    ),
+                    brief="Plan rejected",
+                )
             return ToolRejectedError(
                 message=(
                     "Plan rejected by user. Stay in plan mode. "
@@ -320,7 +376,7 @@ class ExitPlanMode(CallableTool2[Params]):
 
             if chosen_option:
                 _track_telemetry("plan_resolved", outcome="approved", chosen_option=chosen_option)
-                await self._toggle_callback()
+                await self._deactivate_plan_mode()
                 return ToolReturnValue(
                     is_error=False,
                     output=(
@@ -339,7 +395,7 @@ class ExitPlanMode(CallableTool2[Params]):
         chose_approve = not has_options and any(v == "Approve" for v in answers.values())
         if chose_approve:
             _track_telemetry("plan_resolved", outcome="approved")
-            await self._toggle_callback()
+            await self._deactivate_plan_mode()
             return ToolReturnValue(
                 is_error=False,
                 output=(
@@ -360,15 +416,21 @@ class ExitPlanMode(CallableTool2[Params]):
         has_feedback = bool(feedback)
         _track_telemetry("plan_resolved", outcome="revise", has_feedback=has_feedback)
         _echo_revise_feedback(feedback)
+        plan_mode_off = bool(self._plan_mode_checker) and not self._plan_mode_checker()
+        stay_clause = (
+            "Plan mode is no longer active (it was turned off externally). "
+            if plan_mode_off
+            else "Stay in plan mode. "
+        )
         if feedback:
             msg = (
-                "User wants to revise the plan. Stay in plan mode. "
+                f"User wants to revise the plan. {stay_clause}"
                 "Revise based on the feedback below.\n\n"
                 f"User feedback: {feedback}"
             )
         else:
             msg = (
-                "User wants to revise the plan. Stay in plan mode. "
+                f"User wants to revise the plan. {stay_clause}"
                 "Wait for the user's next message with feedback before revising."
             )
         return ToolReturnValue(

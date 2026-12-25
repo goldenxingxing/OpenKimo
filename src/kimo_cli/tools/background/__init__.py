@@ -1,3 +1,4 @@
+import asyncio
 import time
 from pathlib import Path
 from typing import override
@@ -10,6 +11,7 @@ from kimo_cli.background import (
     format_progress_lines,
     format_task,
     format_task_list,
+    is_terminal_status,
     list_task_views,
 )
 from kimo_cli.soul.agent import Runtime
@@ -237,8 +239,20 @@ class TaskOutput(CallableTool2[TaskOutputParams]):
 
         watchdog_reset = False
         if params.reset_watchdog:
-            watchdog_reset = self._runtime.background_tasks.reset_watchdog(params.task_id)
-            view = self._runtime.background_tasks.get_task(params.task_id) or view
+            if self._runtime.session.state.plan_mode:
+                # Resetting the watchdog mutates supervision state; keep normal
+                # output reads available but refuse the side effect in plan mode.
+                return ToolError(
+                    message="TaskOutput(reset_watchdog=true) is not available in plan mode.",
+                    brief="Blocked in plan mode",
+                )
+            watchdog_reset = await asyncio.to_thread(
+                self._runtime.background_tasks.reset_watchdog, params.task_id
+            )
+            view = (
+                await asyncio.to_thread(self._runtime.background_tasks.get_task, params.task_id)
+                or view
+            )
 
         if params.block:
             view = await self._runtime.background_tasks.wait(
@@ -264,19 +278,23 @@ class TaskOutput(CallableTool2[TaskOutputParams]):
             output_preview_bytes,
             output_truncated,
             output_path,
-        ) = self._render_output_preview(params.task_id)
+        ) = await asyncio.to_thread(self._render_output_preview, params.task_id)
         checkpoint_block = await self._runtime.background_tasks.checkpoint_block_for_task(
             params.task_id
         )
+
         # Re-read after delivery: it may have just recorded a dedupe key.
-        store = self._runtime.background_tasks.store
-        consumer = store.read_consumer(params.task_id).model_copy(
-            update={
-                "last_seen_output_size": output_size,
-                "last_viewed_at": time.time(),
-            }
-        )
-        store.write_consumer(params.task_id, consumer)
+        def _record_consumer() -> None:
+            store = self._runtime.background_tasks.store
+            consumer = store.read_consumer(params.task_id).model_copy(
+                update={
+                    "last_seen_output_size": output_size,
+                    "last_viewed_at": time.time(),
+                }
+            )
+            store.write_consumer(params.task_id, consumer)
+
+        await asyncio.to_thread(_record_consumer)
 
         formatted = _format_task_output(
             view,
@@ -326,6 +344,17 @@ class TaskStop(CallableTool2[TaskStopParams]):
         if view is None:
             return ToolError(message=f"Task not found: {params.task_id}", brief="Task not found")
 
+        if is_terminal_status(view.runtime.status):
+            # Already finished: report its state without an approval prompt
+            # (the prompt could only mislead the user, or be rejected for a
+            # no-op).
+            return ToolReturnValue(
+                is_error=False,
+                output=format_task(view, include_command=True),
+                message="Task already finished.",
+                display=[_task_display(self._runtime, params.task_id)],
+            )
+
         result = await self._approval.request(
             self.name,
             "stop background task",
@@ -335,7 +364,8 @@ class TaskStop(CallableTool2[TaskStopParams]):
         if not result:
             return result.rejection_error()
 
-        view = self._runtime.background_tasks.kill(
+        view = await asyncio.to_thread(
+            self._runtime.background_tasks.kill,
             params.task_id,
             reason=params.reason.strip() or "Stopped by TaskStop",
         )

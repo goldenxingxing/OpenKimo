@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import json
+import os
 import platform
+import tempfile
 import time
 import zipfile
 from datetime import UTC, datetime
@@ -85,7 +86,9 @@ def _find_session_by_id(session_id: str, *, work_dir: KaosPath | None = None) ->
         if not work_dir_hash_dir.is_dir():
             continue
         candidate = work_dir_hash_dir / session_id
-        if candidate.is_dir():
+        # A symlinked session directory would make the archive walk a tree
+        # outside the sessions root; refuse it outright.
+        if candidate.is_dir() and not candidate.is_symlink():
             return candidate
 
     return None
@@ -305,8 +308,36 @@ def export(
             typer.echo(f"Error: session '{session_id}' not found.", err=True)
             raise typer.Exit(code=1)
 
-    # Collect all files in the session directory (including subagents/ and tasks/)
-    files = sorted(f for f in session_dir.rglob("*") if f.is_file())
+    if session_dir.is_symlink():
+        typer.echo(
+            f"Error: session '{session_id}' resolves to a symlink; refusing to export.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    # Collect all files in the session directory (including subagents/ and tasks/).
+    # Symlinks are skipped: archiving follows them, which would silently pull
+    # files from outside the session directory (e.g. .env, another session)
+    # into a shareable archive. Anything whose resolved path escapes the
+    # session root is skipped for the same reason.
+    session_root = session_dir.resolve()
+    files: list[Path] = []
+    symlink_skips: list[str] = []
+    for candidate in sorted(session_dir.rglob("*")):
+        if not (candidate.is_file() or candidate.is_symlink()):
+            continue
+        rel_name = str(candidate.relative_to(session_dir))
+        if candidate.is_symlink():
+            symlink_skips.append(rel_name)
+            continue
+        try:
+            if not candidate.resolve().is_relative_to(session_root):
+                symlink_skips.append(rel_name)
+                continue
+        except OSError:
+            symlink_skips.append(rel_name)
+            continue
+        files.append(candidate)
     if not files:
         typer.echo(f"Error: session '{session_id}' has no files.", err=True)
         raise typer.Exit(code=1)
@@ -322,22 +353,67 @@ def export(
     # Build manifest with system diagnostics
     manifest = _build_manifest(session_id, session_dir)
 
-    # Create ZIP
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-        for file_path in files:
-            with contextlib.suppress(OSError):
-                zf.write(file_path, arcname=str(file_path.relative_to(session_dir)))
-        for log_path in log_files:
-            with contextlib.suppress(OSError):
-                zf.write(log_path, arcname=f"logs/{log_path.name}")
-    buf.seek(0)
-
+    # Create ZIP by streaming straight into a sibling temp file, then replace
+    # the target atomically: no in-memory copy of the whole archive, and an
+    # interrupted export never leaves a truncated zip behind.
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(buf.getvalue())
+    used_arcnames: set[str] = set()
+    skipped_files: list[str] = []
+
+    def _unique_arcname(arcname: str) -> str:
+        if arcname not in used_arcnames:
+            return arcname
+        stem, dot, ext = arcname.rpartition(".")
+        index = 1
+        while True:
+            candidate = (
+                f"{stem}-{index}{dot}{ext}" if dot and "/" not in ext else f"{arcname}-{index}"
+            )
+            if candidate not in used_arcnames:
+                return candidate
+            index += 1
+
+    fd, tmp_name = tempfile.mkstemp(dir=output.parent, prefix=".export-", suffix=".zip.tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            manifest_arcname = "manifest.json"
+            used_arcnames.add(manifest_arcname)
+            zf.writestr(manifest_arcname, json.dumps(manifest, ensure_ascii=False, indent=2))
+            for file_path in files:
+                arcname = _unique_arcname(str(file_path.relative_to(session_dir)))
+                try:
+                    zf.write(file_path, arcname=arcname)
+                except OSError:
+                    skipped_files.append(str(file_path.relative_to(session_dir)))
+                    continue
+                used_arcnames.add(arcname)
+            for log_path in log_files:
+                arcname = _unique_arcname(f"logs/{log_path.name}")
+                try:
+                    zf.write(log_path, arcname=arcname)
+                except OSError:
+                    skipped_files.append(f"logs/{log_path.name}")
+                    continue
+                used_arcnames.add(arcname)
+        os.replace(tmp_path, output)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
     typer.echo(str(output))
+    for skipped in symlink_skips:
+        typer.echo(f"Warning: skipped symlink entry: {skipped}", err=True)
+    for skipped in skipped_files:
+        typer.echo(f"Warning: failed to archive file: {skipped}", err=True)
+    if skipped_files:
+        typer.echo(
+            f"Warning: {len(skipped_files)} file(s) could not be archived; "
+            "the export is incomplete.",
+            err=True,
+        )
     if log_files:
         typer.echo(
             "\nNote: This archive includes recent diagnostic logs that may contain "
