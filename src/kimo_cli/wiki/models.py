@@ -73,13 +73,17 @@ def validate_relative_source_path(value: str) -> str:
     """Validate portable provenance without allowing host-specific paths."""
     path = PurePosixPath(value)
     windows_path = PureWindowsPath(value)
+    # `_source_key()` serializes a SourceRef to JSON and that representation is
+    # accepted as an internal logical path for source-group digests; keep it
+    # allowed while still rejecting NTFS alternate data streams on real paths.
+    is_source_key = value.startswith("{") and value.endswith("}")
     if (
         not value
         or "\\" in value
         # Win32 normalization strips trailing spaces/dots per component, and
         # `:` opens NTFS alternate data streams, so both let a value that is
         # not literally sensitive resolve to one (e.g. ".env ", ".env::$DATA").
-        or ":" in value
+        or (":" in value and not is_source_key)
         or any(part.endswith((" ", ".")) for part in path.parts)
         or path.is_absolute()
         or windows_path.drive
