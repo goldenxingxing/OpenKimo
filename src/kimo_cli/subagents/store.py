@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -72,19 +76,63 @@ class SubagentStore:
         return self._session.dir / "subagents"
 
     def instance_dir(self, agent_id: str, *, create: bool = False) -> Path:
-        # Reject traversal sequences in agent_id to prevent escaping root/.
+        # Reject traversal sequences in agent_id to prevent escaping root/. A colon
+        # is rejected too: on Windows `C:` / `D:foo` is drive-qualified and joining it
+        # discards the left-hand side, escaping root.
         if (
             not agent_id
             or agent_id == "."
             or ".." in agent_id
             or "/" in agent_id
             or "\\" in agent_id
+            or ":" in agent_id
         ):
             raise ValueError(f"Invalid agent_id (contains traversal): {agent_id!r}")
         path = self.root / agent_id
+        if path.drive or path.parent != self.root:
+            raise ValueError(f"Invalid agent_id (escapes root): {agent_id!r}")
         if create:
             path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @contextmanager
+    def _instance_lock(self, agent_id: str) -> Iterator[None]:
+        """Serialize meta.json read-modify-write across processes and threads.
+
+        The manager process and detached worker processes share the session
+        directory, so a thread lock is not enough: take an exclusive file lock
+        for the instance while reading and writing its metadata.
+        """
+        instance_dir = self.instance_dir(agent_id)
+        if not instance_dir.is_dir():
+            raise FileNotFoundError(f"Subagent instance not found: {agent_id}")
+        lock_path = instance_dir / "meta.lock"
+        with lock_path.open("a+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def context_path(self, agent_id: str) -> Path:
         return self.instance_dir(agent_id) / "context.jsonl"
@@ -154,8 +202,25 @@ class SubagentStore:
         last_task_id: str | None | object = ...,
         run_generation: int | None = None,
     ) -> AgentInstanceRecord:
-        import time
+        with self._instance_lock(agent_id):
+            return self._update_instance_locked(
+                agent_id,
+                status=status,
+                description=description,
+                last_task_id=last_task_id,
+                run_generation=run_generation,
+            )
 
+    def _update_instance_locked(
+        self,
+        agent_id: str,
+        *,
+        status: SubagentStatus | None = None,
+        description: str | None = None,
+        last_task_id: str | None | object = ...,
+        run_generation: int | None = None,
+    ) -> AgentInstanceRecord:
+        """Read-modify-write of ``meta.json``; the caller holds the instance lock."""
         current = self.require_instance(agent_id)
         record = AgentInstanceRecord(
             agent_id=current.agent_id,
@@ -180,10 +245,13 @@ class SubagentStore:
 
         The generation is what separates one run's evidence from a resumed
         run's, so it must move forward before any tool of the new run can
-        report, and it must never be reused after a restart.
+        report, and it must never be reused after a restart. The increment is
+        computed from the read taken inside the instance lock, so two concurrent
+        callers cannot both persist the same generation.
         """
-        current = self.require_instance(agent_id)
-        return self.update_instance(agent_id, run_generation=current.run_generation + 1)
+        with self._instance_lock(agent_id):
+            current = self.require_instance(agent_id)
+            return self._update_instance_locked(agent_id, run_generation=current.run_generation + 1)
 
     def list_instances(self) -> list[AgentInstanceRecord]:
         records: list[AgentInstanceRecord] = []

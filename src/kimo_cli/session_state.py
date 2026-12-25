@@ -74,31 +74,51 @@ def _migrate_legacy_metadata(session_dir: Path, state: SessionState) -> str:
 
     changed = False
 
+    # Legacy values are untyped JSON. Copy only values with the field's type:
+    # assigning a mismatched value would persist a state.json that fails
+    # validation on the next load and resets the whole session state.
     # Migrate title fields (only if state has defaults)
-    if state.custom_title is None and data.get("title") and data["title"] != "Untitled":
-        state.custom_title = data["title"]
+    title = data.get("title")
+    if state.custom_title is None and isinstance(title, str) and title and title != "Untitled":
+        state.custom_title = title
         changed = True
-    if not state.title_generated and data.get("title_generated"):
+    if not state.title_generated and data.get("title_generated") is True:
         state.title_generated = True
         changed = True
-    if state.title_generate_attempts == 0 and data.get("title_generate_attempts", 0) > 0:
-        state.title_generate_attempts = data["title_generate_attempts"]
+    attempts = data.get("title_generate_attempts")
+    if (
+        state.title_generate_attempts == 0
+        and isinstance(attempts, int)
+        and not isinstance(attempts, bool)
+        and attempts > 0
+    ):
+        state.title_generate_attempts = attempts
         changed = True
 
     # Migrate archive fields
-    if not state.archived and data.get("archived"):
+    if not state.archived and data.get("archived") is True:
         state.archived = True
         changed = True
-    if state.archived_at is None and data.get("archived_at") is not None:
-        state.archived_at = data["archived_at"]
+    archived_at = data.get("archived_at")
+    if (
+        state.archived_at is None
+        and isinstance(archived_at, (int, float))
+        and not isinstance(archived_at, bool)
+    ):
+        state.archived_at = float(archived_at)
         changed = True
-    if not state.auto_archive_exempt and data.get("auto_archive_exempt"):
+    if not state.auto_archive_exempt and data.get("auto_archive_exempt") is True:
         state.auto_archive_exempt = True
         changed = True
 
     # Migrate wire_mtime
-    if state.wire_mtime is None and data.get("wire_mtime") is not None:
-        state.wire_mtime = data["wire_mtime"]
+    wire_mtime = data.get("wire_mtime")
+    if (
+        state.wire_mtime is None
+        and isinstance(wire_mtime, (int, float))
+        and not isinstance(wire_mtime, bool)
+    ):
+        state.wire_mtime = float(wire_mtime)
         changed = True
 
     return "migrated" if changed else "no_change"
@@ -120,7 +140,15 @@ def load_session_state(session_dir: Path) -> SessionState:
             state = SessionState()
 
     # One-time migration from legacy metadata.json (best-effort)
-    migration = _migrate_legacy_metadata(session_dir, state)
+    try:
+        migration = _migrate_legacy_metadata(session_dir, state)
+    except Exception:
+        logger.warning(
+            "Legacy metadata migration failed for {path}, skipping",
+            path=session_dir,
+            exc_info=True,
+        )
+        migration = "skip"
     if migration in ("migrated", "no_change"):
         try:
             if migration == "migrated":

@@ -29,6 +29,10 @@ class QuestionRequestPanel:
         self._current_question_index = 0
         self._answers: dict[str, str] = {}
         self._saved_selections: dict[int, tuple[int, set[int]]] = {}
+        # (selected index, multi-select set, Other text) of an answer already
+        # submitted from this panel, so revisiting the question restores the
+        # real selection instead of re-parsing the joined answer string.
+        self._submitted_selections: dict[int, tuple[int, set[int], str]] = {}
         self._other_drafts: dict[int, str] = {}
         self._selected_index = 0
         self._multi_selected: set[int] = set()
@@ -46,7 +50,13 @@ class QuestionRequestPanel:
         if idx in self._saved_selections:
             saved_idx, saved_multi = self._saved_selections[idx]
             self._selected_index = min(saved_idx, len(self._options) - 1)
-            self._multi_selected = saved_multi
+            self._multi_selected = set(saved_multi)
+        elif idx in self._submitted_selections:
+            saved_idx, saved_multi, other_text = self._submitted_selections[idx]
+            self._selected_index = min(saved_idx, len(self._options) - 1)
+            self._multi_selected = {i for i in saved_multi if 0 <= i < len(self._options)}
+            if other_text:
+                self._other_drafts[idx] = other_text
         elif q.question in self._answers:
             answer = self._answers[q.question]
             if q.multi_select:
@@ -105,7 +115,9 @@ class QuestionRequestPanel:
         self._selected_index = index
         return True
 
-    def render(self, *, other_input_text: str | None = None) -> RenderableType:
+    def render(
+        self, *, other_input_text: str | None = None, awaiting_other: bool = False
+    ) -> RenderableType:
         q = self._current_question
         lines: list[RenderableType] = []
 
@@ -136,7 +148,9 @@ class QuestionRequestPanel:
             )
             lines.append(Text(""))
 
-        show_inline_input = other_input_text is not None and self.is_other_selected
+        show_inline_input = other_input_text is not None and (
+            awaiting_other or self.is_other_selected
+        )
 
         for i, (label, description) in enumerate(self._options):
             num = i + 1
@@ -167,6 +181,16 @@ class QuestionRequestPanel:
                 lines.append(Text(f"      {description}", style="dim"))
 
         if show_inline_input:
+            if q.multi_select:
+                input_display = escape(other_input_text) if other_input_text else ""
+                other_label = escape(self._options[-1][0])
+                lines.append(Text(""))
+                lines.append(
+                    Text.from_markup(
+                        f"[cyan]\u2192 \\[{len(self._options)}] {other_label}: "
+                        f"{input_display}\u2588[/cyan]"
+                    )
+                )
             lines.append(Text(""))
             lines.append(
                 Text("  Type your answer, then press Enter to submit.", style="dim italic")
@@ -250,6 +274,11 @@ class QuestionRequestPanel:
             self._answers[q.question] = self._options[self._selected_index][0]
         self._saved_selections.pop(self._current_question_index, None)
         self._other_drafts.pop(self._current_question_index, None)
+        self._submitted_selections[self._current_question_index] = (
+            self._selected_index,
+            set(self._multi_selected),
+            "",
+        )
         return self._advance()
 
     def submit_other(self, text: str) -> bool:
@@ -268,6 +297,11 @@ class QuestionRequestPanel:
             self._answers[q.question] = text
         self._saved_selections.pop(self._current_question_index, None)
         self._other_drafts.pop(self._current_question_index, None)
+        self._submitted_selections[self._current_question_index] = (
+            self._selected_index,
+            set(self._multi_selected),
+            text,
+        )
         return self._advance()
 
     def _advance(self) -> bool:
@@ -366,10 +400,13 @@ class QuestionPromptDelegate:
         if self._panel is None:
             return ANSI("")
         other_input_text: str | None = None
-        if self._is_inline_other_active():
+        if self._awaiting_other_input or self._is_inline_other_active():
             other_input_text = self._buffer_text_provider() if self._buffer_text_provider else ""
         body = render_to_ansi(
-            self._panel.render(other_input_text=other_input_text),
+            self._panel.render(
+                other_input_text=other_input_text,
+                awaiting_other=self._awaiting_other_input,
+            ),
             columns=columns,
         ).rstrip("\n")
         return ANSI(body if body else "")
@@ -383,7 +420,12 @@ class QuestionPromptDelegate:
         return self._is_inline_other_active()
 
     def running_prompt_hides_input_buffer(self) -> bool:
-        return self._panel is not None and not self._awaiting_other_input
+        # Stay in MODAL_HIDDEN_INPUT while typing the Other answer too: the Other
+        # input is rendered inside the panel from the shared buffer, like the
+        # inline Other row. Switching UI state here would make the prompt's
+        # HIDDEN->visible transition (on the next invalidate from any wire refresh)
+        # drop the main prompt's suspended draft into the Other box, or lose it.
+        return self._panel is not None
 
     def running_prompt_accepts_submission(self) -> bool:
         return self._panel is not None

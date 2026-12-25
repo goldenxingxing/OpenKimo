@@ -627,22 +627,19 @@ class KimoToolset:
                         call_id=tool_call.id,
                     )
                     # --- PostToolUseFailure (fire-and-forget) ---
-                    _hook_task = asyncio.create_task(
-                        self._hook_engine.trigger(
-                            "PostToolUseFailure",
-                            matcher_value=tool_name,
-                            input_data=events.post_tool_use_failure(
-                                session_id=_get_session_id(),
-                                cwd=str(Path.cwd()),
-                                tool_name=tool_name,
-                                tool_input=tool_input_dict,
-                                error=str(e),
-                                tool_call_id=tool_call.id,
-                            ),
-                        )
-                    )
-                    _hook_task.add_done_callback(
-                        lambda t: t.exception() if not t.cancelled() else None
+                    # The engine keeps the strong reference; a bare local task
+                    # could be garbage-collected before the hook finishes.
+                    self._hook_engine.fire_and_forget_trigger(
+                        "PostToolUseFailure",
+                        matcher_value=tool_name,
+                        input_data=events.post_tool_use_failure(
+                            session_id=_get_session_id(),
+                            cwd=str(Path.cwd()),
+                            tool_name=tool_name,
+                            tool_input=tool_input_dict,
+                            error=str(e),
+                            tool_call_id=tool_call.id,
+                        ),
                     )
                     from kimo_cli.telemetry import track
 
@@ -884,10 +881,20 @@ class KimoToolset:
     @staticmethod
     def _load_tool(tool_path: str, dependencies: dict[type[Any], Any]) -> ToolType | None:
         logger.debug("Loading tool: {tool_path}", tool_path=tool_path)
+        if ":" not in tool_path:
+            logger.warning(
+                "Tool path must look like 'module:Class': {tool_path}", tool_path=tool_path
+            )
+            return None
         module_name, class_name = tool_path.rsplit(":", 1)
+        if not module_name or not class_name:
+            logger.warning(
+                "Tool path must look like 'module:Class': {tool_path}", tool_path=tool_path
+            )
+            return None
         try:
             module = importlib.import_module(module_name)
-        except ImportError as e:
+        except (ImportError, ValueError) as e:
             logger.warning(
                 "Tool module import failed: {module_name}: {error}",
                 module_name=module_name,
@@ -924,7 +931,17 @@ class KimoToolset:
                     )
                     raise SkipThisTool()
                 args.append(dependencies[param.annotation])
-        return tool_cls(*args)
+        try:
+            return tool_cls(*args)
+        except SkipThisTool:
+            raise
+        except Exception as e:
+            logger.warning(
+                "Tool instantiation failed: {tool_path}: {error}",
+                tool_path=tool_path,
+                error=e,
+            )
+            return None
 
     # TODO(rc): remove `in_background` parameter and always load in background
     async def load_mcp_tools(

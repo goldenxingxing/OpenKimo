@@ -79,6 +79,13 @@ class ComputerApp(CallableTool2[Params]):
         self._require_approval = settings.require_approval
 
     def _args(self, params: Params) -> dict[str, Any] | ToolReturnValue:
+        # Driving OpenKimo's own process can close the very session the agent runs in.
+        # ComputerObserve refuses own windows; the pid-targeted actions here must too.
+        if params.pid is not None and params.pid in shared.own_pids():
+            return shared.fail(
+                f"{params.action} 不能作用于 OpenKimo 自身进程（pid={params.pid}）",
+                brief="Own process",
+            )
         match params.action:
             case "launch":
                 if not params.app and not params.bundle_id:
@@ -143,7 +150,7 @@ class ComputerApp(CallableTool2[Params]):
             case "clipboard_read":
                 return {"include_text": True}
             case _:
-                if not params.text:
+                if params.text is None:
                     return shared.fail("clipboard_write 需要 text", brief="Missing text")
                 return {"text": params.text}
 

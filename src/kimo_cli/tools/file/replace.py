@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import override
@@ -153,14 +157,34 @@ class StrReplaceFile(CallableTool2[Params]):
             original_content = content
             edits = [params.edit] if isinstance(params.edit, Edit) else params.edit
 
-            # Apply all edits, counting the replacements actually performed.
+            # Apply all edits, counting the replacements actually performed. An edit
+            # whose old text is not found is not silently skipped: the whole call
+            # fails before writing so the caller is never told it succeeded.
             total_replacements = 0
-            for edit in edits:
-                if edit.replace_all:
-                    total_replacements += content.count(edit.old)
-                else:
-                    total_replacements += 1 if edit.old in content else 0
+            unmatched: list[str] = []
+            for index, edit in enumerate(edits, start=1):
+                matched = content.count(edit.old)
+                if matched == 0:
+                    unmatched.append(f"edit {index}: {edit.old!r}")
+                    continue
+                total_replacements += matched if edit.replace_all else 1
                 content = self._apply_edit(content, edit)
+            if unmatched:
+                if total_replacements == 0:
+                    return ToolError(
+                        message=(
+                            "No replacements were made. The old string was not found in the file."
+                        ),
+                        brief="No replacements made",
+                    )
+                return ToolError(
+                    message=(
+                        "No changes were written: the old text of "
+                        + "; ".join(unmatched)
+                        + " was not found in the file (after earlier edits in this call)."
+                    ),
+                    brief="Edit did not match",
+                )
 
             # Check if any changes were made
             if content == original_content:
@@ -196,6 +220,35 @@ class StrReplaceFile(CallableTool2[Params]):
                 )
                 if not result:
                     return result.rejection_error()
+
+            # The content was snapshotted before the approval prompt, which can wait a
+            # long time. Refuse to overwrite if the file changed meanwhile, so edits
+            # made in an editor or by another process are not clobbered silently.
+            # A target that is now a link is left to write_verified_text, which rejects
+            # it with a more specific error.
+            check_stale = True
+            try:
+                info = os.lstat(p.unsafe_to_local_path())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    check_stale = False
+            except Exception:
+                check_stale = True
+            if check_stale:
+                try:
+                    current_content = await p.read_text()
+                except UnicodeDecodeError:
+                    return ToolError(
+                        message=f"`{p}` is no longer valid UTF-8; refusing to overwrite it.",
+                        brief="Non-UTF-8 file",
+                    )
+                if current_content != original_content:
+                    return ToolError(
+                        message=(
+                            f"`{p}` changed on disk while this edit was pending; refusing to "
+                            "overwrite it with the stale snapshot. Re-read the file and retry."
+                        ),
+                        brief="File changed",
+                    )
 
             # Final mutation revalidates the post-approval target through a
             # no-follow file descriptor; the earlier path check is not enough.

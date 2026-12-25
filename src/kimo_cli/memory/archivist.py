@@ -47,18 +47,28 @@ if TYPE_CHECKING:
 _MIN_HISTORY_FOR_SESSION_END_SUMMARY = 4
 RAW_FALLBACK_TAIL_MESSAGES = 6
 RAW_FALLBACK_MAX_CHARS = 4_000
+_SESSION_END_TAIL_MAX_CHARS = 4_000
 
 
 def extract_text(messages: Sequence[Message]) -> str:
-    """Concatenate text content from messages, skipping internal ``<system>`` markers."""
+    """Concatenate dialogue text from messages.
+
+    Skips internal ``<system>`` markers, ``<notification ...>`` notices, and
+    tool results: a summary is about what was said, not raw file contents or
+    command output.
+    """
     out: list[str] = []
     for msg in messages:
+        if getattr(msg, "role", None) == "tool":
+            continue
         for part in msg.content:
             if not isinstance(part, TextPart):
                 continue
             text = part.text
             stripped = text.strip()
             if stripped.startswith("<system>") or stripped.startswith("<system-reminder>"):
+                continue
+            if stripped.startswith("<notification"):
                 continue
             out.append(text)
     return "\n".join(t for t in (s.strip() for s in out) if t)
@@ -177,6 +187,22 @@ async def archive_compaction(
         await propose_candidates(soul, history_before)
 
 
+def _with_preserved_tail(summary: str, result: CompactionResult) -> str:
+    """Append the recent turns ``SimpleCompaction`` kept verbatim out of the LLM input.
+
+    ``compact`` leaves the newest messages unsummarised so a caller continuing
+    the conversation can keep them as-is. An archived summary has no such
+    continuation, so the tail has to travel with it or the end of the
+    conversation is lost.
+    """
+    tail = extract_text(list(result.messages[1:]))
+    if not tail:
+        return summary
+    if len(tail) > _SESSION_END_TAIL_MAX_CHARS:
+        tail = tail[-_SESSION_END_TAIL_MAX_CHARS:]
+    return f"{summary}\n\nLatest messages:\n{tail}"
+
+
 async def archive_on_session_end(soul: KimoSoul) -> None:
     """Best-effort summary at shutdown.
 
@@ -196,6 +222,8 @@ async def archive_on_session_end(soul: KimoSoul) -> None:
             compactor = SimpleCompaction()
             result = await compactor.compact(history, llm)
             summary_text = summary_from_compaction_result(result)
+            if summary_text:
+                summary_text = _with_preserved_tail(summary_text, result)
         except Exception:
             logger.warning("archivist: session-end LLM summary failed", exc_info=True)
 

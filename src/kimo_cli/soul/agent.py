@@ -676,27 +676,30 @@ async def load_agent(
         system_prompt = system_prompt + "\n\n" + evolution_append
 
     # Register built-in subagent types before loading tools because some tools render
-    # descriptions from the labor market on initialization.
-    for subagent_name, subagent_spec in agent_spec.subagents.items():
-        logger.debug(
-            "Registering builtin subagent type: {subagent_name}", subagent_name=subagent_name
-        )
-        builtin_spec = load_agent_spec(subagent_spec.path)
-        tool_policy = (
-            ToolPolicy(mode="allowlist", tools=tuple(builtin_spec.allowed_tools))
-            if builtin_spec.allowed_tools is not None
-            else ToolPolicy(mode="inherit")
-        )
-        runtime.labor_market.add_builtin_type(
-            AgentTypeDefinition(
-                name=subagent_name,
-                description=subagent_spec.description,
-                agent_file=subagent_spec.path,
-                when_to_use=builtin_spec.when_to_use,
-                default_model=builtin_spec.model,
-                tool_policy=tool_policy,
+    # descriptions from the labor market on initialization. Subagents cannot launch
+    # subagents and share the root's labor market, so registering from a subagent
+    # build would only mutate the root's registry.
+    if runtime.role == "root":
+        for subagent_name, subagent_spec in agent_spec.subagents.items():
+            logger.debug(
+                "Registering builtin subagent type: {subagent_name}", subagent_name=subagent_name
             )
-        )
+            builtin_spec = load_agent_spec(subagent_spec.path)
+            tool_policy = (
+                ToolPolicy(mode="allowlist", tools=tuple(builtin_spec.allowed_tools))
+                if builtin_spec.allowed_tools is not None
+                else ToolPolicy(mode="inherit")
+            )
+            runtime.labor_market.add_builtin_type(
+                AgentTypeDefinition(
+                    name=subagent_name,
+                    description=subagent_spec.description,
+                    agent_file=subagent_spec.path,
+                    when_to_use=builtin_spec.when_to_use,
+                    default_model=builtin_spec.model,
+                    tool_policy=tool_policy,
+                )
+            )
 
     toolset = KimoToolset(runtime)
     tool_deps = {
@@ -723,6 +726,12 @@ async def load_agent(
 
     plugin_tools = load_plugin_tools(get_plugins_dir(), runtime.config, approval=runtime.approval)
     for plugin_tool in plugin_tools:
+        if not _plugin_tool_allowed(plugin_tool.name, agent_spec):
+            logger.debug(
+                "Plugin tool '{name}' not permitted by the agent spec, skipping",
+                name=plugin_tool.name,
+            )
+            continue
         if toolset.find(plugin_tool.name) is not None:
             logger.warning(
                 "Plugin tool '{name}' conflicts with an existing tool, skipping",
@@ -766,6 +775,21 @@ async def load_agent(
         toolset=toolset,
         runtime=runtime,
     )
+
+
+def _plugin_tool_allowed(tool_name: str, spec: ResolvedAgentSpec) -> bool:
+    """Whether *spec*'s tool filters permit a plugin tool.
+
+    A non-null ``allowed_tools`` is the agent's whole allowlist (``[]`` means no
+    tools at all), so a plugin tool has to be named there to run. ``exclude_tools``
+    always wins. Plugin tools may be named bare or as ``plugin:<name>``.
+    """
+    names = {tool_name, f"plugin:{tool_name}"}
+    if names & set(spec.exclude_tools):
+        return False
+    if spec.allowed_tools is not None:
+        return bool(names & set(spec.allowed_tools))
+    return True
 
 
 def _apply_spec_to_builtin_args(

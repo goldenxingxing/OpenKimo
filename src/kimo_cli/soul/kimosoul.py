@@ -2404,7 +2404,10 @@ class KimoSoul:
                 error_type=type(compact_err).__name__,
                 error=compact_err,
             )
-        if changed and self._estimated_request_bytes() <= max_request_bytes:
+        if (
+            changed
+            and self._estimated_request_bytes() + self._tools_overhead()[1] <= max_request_bytes
+        ):
             return True
 
         stripped, n_stripped = strip_image_parts(self._context.history, keep_last_user_message=True)
@@ -2563,23 +2566,117 @@ class KimoSoul:
         # mid-summary cancel it. Mark it as foreground work for the duration.
         background_tasks = self._runtime.background_tasks
         background_tasks.begin_compaction()
+        compaction_end_sent = False
         try:
-            compaction_result = await _compact_with_retry()
-        except Exception as _compact_exc:
-            from kimo_cli.telemetry import get_current_trace_id, track
+            try:
+                compaction_result = await _compact_with_retry()
+            except Exception as _compact_exc:
+                from kimo_cli.telemetry import get_current_trace_id, track
 
-            if isinstance(_compact_exc, ChatProviderError) and self._runtime.llm is not None:
-                _track_api_error(
-                    _compact_exc,
-                    llm=self._runtime.llm,
+                if isinstance(_compact_exc, ChatProviderError) and self._runtime.llm is not None:
+                    _track_api_error(
+                        _compact_exc,
+                        llm=self._runtime.llm,
+                        duration_ms=int((time.monotonic() - start_time) * 1000),
+                        input_tokens=before_tokens,
+                    )
+
+                failed_kwargs: dict[str, Any] = dict(
+                    source="auto" if trigger_reason == "auto" else "manual",
+                    tokens_before=before_tokens,
                     duration_ms=int((time.monotonic() - start_time) * 1000),
-                    input_tokens=before_tokens,
+                    round=1,
+                    retry_count=retry_count,
+                    thinking_effort=(
+                        self._runtime.llm.chat_provider.thinking_effort or "unknown"
+                        if self._runtime.llm is not None
+                        else "unknown"
+                    ),
+                    error_type=type(_compact_exc).__name__,
+                )
+                # Trace id of the failed compaction request (absent for network errors)
+                if _exc_trace_id := (
+                    getattr(_compact_exc, "trace_id", None) or get_current_trace_id()
+                ):
+                    failed_kwargs["trace_id"] = _exc_trace_id
+                track("compaction_failed", **failed_kwargs)
+                # Every CompactionBegin is followed by a CompactionEnd; without it
+                # the UI keeps showing the compaction as running. `success=False`
+                # tells the client the run ended because compact gave up, not
+                # because it succeeded — otherwise the UI reports "Conversation
+                # history compacted." on a session whose history is untouched.
+                wire_send(CompactionEnd(success=False, note=failure_note))
+                compaction_end_sent = True
+                raise
+            self._set_trace_id(compaction_result.trace_id)
+
+            # Reversibility (P1): archive the full pre-compaction context before it
+            # is cleared, so the summary is never the only surviving record. The
+            # reference is wrapped as a <system> part so the cross-session memory
+            # extractor (which skips <system> parts) does not carry the path into
+            # memory. Best effort — an archive failure must not abort compaction.
+            try:
+                from kimo_cli.soul.compaction_archive import CompactionArchiver
+
+                archiver = CompactionArchiver(self._runtime.session.dir / "archive")
+                archive_path = await asyncio.to_thread(archiver.archive, history)
+                if compaction_result.messages:
+                    compaction_result.messages[0].content.append(
+                        system(CompactionArchiver.reference(archive_path, n_messages=len(history)))
+                    )
+            except Exception as archive_err:
+                logger.warning(
+                    "Failed to archive pre-compaction context (continuing): {error}",
+                    error=archive_err,
                 )
 
-            failed_kwargs: dict[str, Any] = dict(
+            history_count_before = len(self._context.history)
+            post_compaction_messages = list(compaction_result.messages)
+            estimated_token_count = compaction_result.estimated_token_count
+            if self.is_root:
+                active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
+                if active_task_snapshot is not None:
+                    active_task_message = Message(
+                        role="user",
+                        content=[
+                            system(
+                                "The following background tasks are still active after compaction. "
+                                "Use TaskList if you need to re-enumerate them later."
+                            ),
+                            TextPart(text=active_task_snapshot),
+                        ],
+                    )
+                    post_compaction_messages.append(active_task_message)
+                    estimated_token_count += estimate_text_tokens([active_task_message])
+
+            # Estimate token count so context_usage is not reported as 0%. The
+            # rebuild is shielded as one unit so cancellation cannot strand an empty
+            # or half-restored context after its initial clear.
+            await self._replace_context_history(
+                post_compaction_messages,
+                estimated_token_count=estimated_token_count,
+            )
+
+            # Notify dynamic injection providers that history has been rebuilt so
+            # they can reset any one-shot throttling state. Failures are isolated
+            # per-provider so compaction completion (wire event + telemetry) is
+            # not affected by a buggy provider.
+            await self._notify_injection_providers_compacted()
+
+            wire_send(CompactionEnd())
+            compaction_end_sent = True
+
+            from kimo_cli.telemetry import track
+
+            duration_ms = int((time.monotonic() - start_time) * 1000)
+            track_kwargs = dict(
                 source="auto" if trigger_reason == "auto" else "manual",
                 tokens_before=before_tokens,
-                duration_ms=int((time.monotonic() - start_time) * 1000),
+                tokens_after=estimated_token_count,
+                duration_ms=duration_ms,
+                compacted_count=max(
+                    0, history_count_before - (len(compaction_result.messages) - 1)
+                ),
                 round=1,
                 retry_count=retry_count,
                 thinking_effort=(
@@ -2587,121 +2684,40 @@ class KimoSoul:
                     if self._runtime.llm is not None
                     else "unknown"
                 ),
-                error_type=type(_compact_exc).__name__,
             )
-            # Trace id of the failed compaction request (absent for network errors)
-            if _exc_trace_id := (getattr(_compact_exc, "trace_id", None) or get_current_trace_id()):
-                failed_kwargs["trace_id"] = _exc_trace_id
-            track("compaction_failed", **failed_kwargs)
-            # Every CompactionBegin is followed by a CompactionEnd; without it
-            # the UI keeps showing the compaction as running. `success=False`
-            # tells the client the run ended because compact gave up, not
-            # because it succeeded — otherwise the UI reports "Conversation
-            # history compacted." on a session whose history is untouched.
-            wire_send(CompactionEnd(success=False, note=failure_note))
-            raise
+            if compaction_result.usage is not None:
+                track_kwargs["input_tokens"] = compaction_result.usage.input
+                track_kwargs["output_tokens"] = compaction_result.usage.output
+            if compaction_result.trace_id is not None:
+                track_kwargs["trace_id"] = compaction_result.trace_id
+            track("compaction_finished", **track_kwargs)
+
+            _hook_task = asyncio.create_task(
+                self._hook_engine.trigger(
+                    "PostCompact",
+                    matcher_value=trigger_reason,
+                    input_data=events.post_compact(
+                        session_id=self._runtime.session.id,
+                        cwd=str(Path.cwd()),
+                        trigger=trigger_reason,
+                        estimated_token_count=estimated_token_count,
+                    ),
+                )
+            )
+            _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+            # Compaction stays in-session only: the summary lives in the session
+            # context (result.messages[0]) and the full pre-compaction history is
+            # archived under the session's own archive/ directory (CompactionArchiver),
+            # reachable via ContextRetrieve. Nothing is written to cross-session
+            # memory (recent.jsonl) or the candidate queue (candidates.jsonl) here.
         finally:
             background_tasks.end_compaction()
-        self._set_trace_id(compaction_result.trace_id)
-
-        # Reversibility (P1): archive the full pre-compaction context before it
-        # is cleared, so the summary is never the only surviving record. The
-        # reference is wrapped as a <system> part so the cross-session memory
-        # extractor (which skips <system> parts) does not carry the path into
-        # memory. Best effort — an archive failure must not abort compaction.
-        try:
-            from kimo_cli.soul.compaction_archive import CompactionArchiver
-
-            archiver = CompactionArchiver(self._runtime.session.dir / "archive")
-            archive_path = await asyncio.to_thread(archiver.archive, history)
-            if compaction_result.messages:
-                compaction_result.messages[0].content.append(
-                    system(CompactionArchiver.reference(archive_path, n_messages=len(history)))
-                )
-        except Exception as archive_err:
-            logger.warning(
-                "Failed to archive pre-compaction context (continuing): {error}",
-                error=archive_err,
-            )
-
-        history_count_before = len(self._context.history)
-        post_compaction_messages = list(compaction_result.messages)
-        estimated_token_count = compaction_result.estimated_token_count
-        if self.is_root:
-            active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
-            if active_task_snapshot is not None:
-                active_task_message = Message(
-                    role="user",
-                    content=[
-                        system(
-                            "The following background tasks are still active after compaction. "
-                            "Use TaskList if you need to re-enumerate them later."
-                        ),
-                        TextPart(text=active_task_snapshot),
-                    ],
-                )
-                post_compaction_messages.append(active_task_message)
-                estimated_token_count += estimate_text_tokens([active_task_message])
-
-        # Estimate token count so context_usage is not reported as 0%. The
-        # rebuild is shielded as one unit so cancellation cannot strand an empty
-        # or half-restored context after its initial clear.
-        await self._replace_context_history(
-            post_compaction_messages,
-            estimated_token_count=estimated_token_count,
-        )
-
-        # Notify dynamic injection providers that history has been rebuilt so
-        # they can reset any one-shot throttling state. Failures are isolated
-        # per-provider so compaction completion (wire event + telemetry) is
-        # not affected by a buggy provider.
-        await self._notify_injection_providers_compacted()
-
-        wire_send(CompactionEnd())
-
-        from kimo_cli.telemetry import track
-
-        duration_ms = int((time.monotonic() - start_time) * 1000)
-        track_kwargs = dict(
-            source="auto" if trigger_reason == "auto" else "manual",
-            tokens_before=before_tokens,
-            tokens_after=estimated_token_count,
-            duration_ms=duration_ms,
-            compacted_count=max(0, history_count_before - (len(compaction_result.messages) - 1)),
-            round=1,
-            retry_count=retry_count,
-            thinking_effort=(
-                self._runtime.llm.chat_provider.thinking_effort or "unknown"
-                if self._runtime.llm is not None
-                else "unknown"
-            ),
-        )
-        if compaction_result.usage is not None:
-            track_kwargs["input_tokens"] = compaction_result.usage.input
-            track_kwargs["output_tokens"] = compaction_result.usage.output
-        if compaction_result.trace_id is not None:
-            track_kwargs["trace_id"] = compaction_result.trace_id
-        track("compaction_finished", **track_kwargs)
-
-        _hook_task = asyncio.create_task(
-            self._hook_engine.trigger(
-                "PostCompact",
-                matcher_value=trigger_reason,
-                input_data=events.post_compact(
-                    session_id=self._runtime.session.id,
-                    cwd=str(Path.cwd()),
-                    trigger=trigger_reason,
-                    estimated_token_count=estimated_token_count,
-                ),
-            )
-        )
-        _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-
-        # Compaction stays in-session only: the summary lives in the session
-        # context (result.messages[0]) and the full pre-compaction history is
-        # archived under the session's own archive/ directory (CompactionArchiver),
-        # reachable via ContextRetrieve. Nothing is written to cross-session
-        # memory (recent.jsonl) or the candidate queue (candidates.jsonl) here.
+            # Cancellation (BaseException) or a failure while rebuilding the
+            # history would otherwise leave CompactionBegin unmatched on the
+            # wire, which keeps clients showing "Compacting..." forever.
+            if not compaction_end_sent:
+                wire_send(CompactionEnd(success=False, note=failure_note))
 
     @staticmethod
     def _is_retryable_error(exception: BaseException) -> bool:

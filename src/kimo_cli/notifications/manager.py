@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -107,17 +108,21 @@ class NotificationManager:
         If the handler raises for a notification, the error is logged and that
         notification stays in ``claimed`` state (will be recovered later).
         Delivery continues for remaining notifications.
+
+        Store work (``before_claim``, claiming, acking) touches the cross-process
+        file lock and JSON files, so it runs in a worker thread to keep the event
+        loop responsive.
         """
         if before_claim is not None:
-            before_claim()
+            await asyncio.to_thread(before_claim)
 
         delivered: list[NotificationView] = []
-        for view in self.claim_for_sink(sink, limit=limit):
+        claimed = await asyncio.to_thread(self.claim_for_sink, sink, limit=limit)
+        for view in claimed:
             try:
                 result = on_notification(view)
                 if result is not None:
                     await result
-                delivered.append(self.ack(sink, view.event.id))
             except Exception:
                 logger.exception(
                     "Notification handler failed for {sink}/{id}, leaving claimed for recovery",
@@ -125,6 +130,18 @@ class NotificationManager:
                     id=view.event.id,
                 )
                 continue
+            try:
+                acked = await asyncio.to_thread(self.ack, sink, view.event.id)
+            except Exception:
+                logger.exception(
+                    "Notification ack failed for {sink}/{id} after the handler ran, "
+                    "leaving claimed for recovery",
+                    sink=sink,
+                    id=view.event.id,
+                )
+                delivered.append(view)
+                continue
+            delivered.append(acked)
         return delivered
 
     def ack(self, sink: str, notification_id: str) -> NotificationView:

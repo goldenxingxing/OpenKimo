@@ -118,18 +118,52 @@ class SetTodoList(CallableTool2[Params]):
         session.save_state()
 
     def _load_root_todos(self) -> list[Todo]:
-        from kimo_cli.session_state import load_session_state
+        """Return the root session's todos without changing any state.
 
+        Query mode is read-only: ``session.state.todos`` is the live in-memory
+        list shared with the UI, so it is only read, never overwritten from a
+        disk snapshot (a missing or invalid ``state.json`` would wipe it).
+        """
         session = self._runtime.session
-        fresh = load_session_state(session.dir)
-        session.state.todos = fresh.todos
+        items: list[TodoItemState] = list(session.state.todos)
+        if not items:
+            items = self._read_persisted_root_todos()
         result: list[Todo] = []
-        for t in fresh.todos:
+        for t in items:
             try:
                 result.append(Todo(title=t.title, status=t.status))
             except Exception:
                 logger.warning("Skipping malformed todo item in root state: {t}", t=t)
         return result
+
+    def _read_persisted_root_todos(self) -> list[TodoItemState]:
+        """Read persisted todos, skipping malformed entries one at a time.
+
+        Whole-state validation rejects the entire list over one bad item (e.g. an
+        unknown status), losing all the valid ones with it. The validating loader
+        still runs first so an unreadable state surfaces as an error, and its
+        result is used when it succeeds.
+        """
+        from kimo_cli.session_state import STATE_FILE_NAME, load_session_state
+
+        validated = load_session_state(self._runtime.session.dir)
+        if validated.todos:
+            return list(validated.todos)
+        state_file = self._runtime.session.dir / STATE_FILE_NAME
+        try:
+            raw = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        raw_todos = raw.get("todos") if isinstance(raw, dict) else None
+        if not isinstance(raw_todos, list):
+            return []
+        items: list[TodoItemState] = []
+        for raw_item in cast(list[Any], raw_todos):
+            try:
+                items.append(TodoItemState.model_validate(raw_item))
+            except Exception:
+                logger.warning("Skipping malformed todo item in root state: {t}", t=raw_item)
+        return items
 
     def _save_subagent_todos(self, items: list[TodoItemState]) -> None:
         state_file = self._subagent_state_file()

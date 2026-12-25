@@ -56,14 +56,17 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
 def _is_internal_address(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
-    return (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-    )
+    """True for any address that is not globally routable.
+
+    ``is_global`` is False for every special-purpose range — private, loopback,
+    link-local, reserved, unspecified, and CGNAT/shared space such as
+    ``100.64.0.0/10`` (Tailscale and other overlays) — so a hand-picked flag list
+    only drifts from the registry. IPv4-mapped IPv6 addresses are judged by
+    their IPv4 address.
+    """
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return not address.ipv4_mapped.is_global
+    return not address.is_global
 
 
 def _reject_internal_host(hostname: str) -> None:
@@ -225,13 +228,21 @@ class InstallSkill(CallableTool2[Params]):
         # Approve before any network access. The download is the step that can
         # reach hosts the user never sees — the cloud metadata address, a
         # service on the LAN — so it must not happen on the agent's say-so.
+        # A replace is destructive and its target name is only known after the
+        # download, so the prompt has to say a replacement was requested.
+        description = (
+            f"Download and install a skill from {params.source_url} into "
+            "OpenKimo's managed skill library"
+        )
+        if params.replace:
+            description += (
+                ", REPLACING any existing or builtin skill whose name matches the one "
+                "declared by the archive"
+            )
         result = await self._runtime.approval.request(
             self.name,
             "skill.install",
-            (
-                f"Download and install a skill from {params.source_url} into "
-                "OpenKimo's managed skill library"
-            ),
+            description,
         )
         if not result:
             return result.rejection_error()

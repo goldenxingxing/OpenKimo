@@ -36,6 +36,14 @@ _PASTED_TEXT_PLACEHOLDER_RE = re.compile(
 _TEXT_PASTE_CHAR_THRESHOLD = get_env_int("KIMO_CLI_PASTE_CHAR_THRESHOLD", 1000)
 _TEXT_PASTE_LINE_THRESHOLD = get_env_int("KIMO_CLI_PASTE_LINE_THRESHOLD", 15)
 _PASTED_TEXT_MAX_ENTRIES = 128
+_REFOLD_MAX_DIFF_CHARS = 20_000
+"""Above this size the post-editor refold is skipped.
+
+The character-level diff with ``autojunk=False`` scans position lists per
+character, so large repetitive text (the usual thing worth placeholderizing)
+costs seconds on the event loop. Leaving the entries expanded keeps the text
+correct, just without re-collapsing it into tokens.
+"""
 
 
 def sanitize_surrogates(text: str) -> str:
@@ -266,7 +274,10 @@ class PastedTextPlaceholderHandler:
         return entry.token
 
     def maybe_placeholderize(self, text: str) -> str:
-        normalized = normalize_pasted_text(text)
+        # Sanitize before the threshold branch: short pastes go straight into the
+        # buffer and can reach the editor and immediate-steer paths without
+        # passing the submission-time sanitizer.
+        normalized = sanitize_surrogates(normalize_pasted_text(text))
         if not should_placeholderize_pasted_text(normalized):
             return normalized
         return self.create_placeholder(normalized)
@@ -323,6 +334,14 @@ class PastedTextPlaceholderHandler:
     def refold_after_editor(self, edited_text: str, original_command: str) -> str:
         expanded_original, intervals = self._expanded_text_and_intervals(original_command)
         if not intervals:
+            return edited_text
+        if max(len(expanded_original), len(edited_text)) > _REFOLD_MAX_DIFF_CHARS:
+            logger.debug(
+                "Skipping paste refold for large edit: original={orig} chars, "
+                "edited={edited} chars",
+                orig=len(expanded_original),
+                edited=len(edited_text),
+            )
             return edited_text
 
         opcodes = SequenceMatcher(

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from io import BytesIO
 from pathlib import Path
@@ -38,13 +39,27 @@ _LLM_UNSAFE_IMAGE_MIMES = frozenset({"image/heic", "image/heif", "image/avif"})
 def _transcode_image_to_jpeg(data: bytes) -> bytes | None:
     """Decode an image and re-encode as JPEG. Returns None on failure."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except Exception:
         return None
     try:
-        with Image.open(BytesIO(data)) as image:
-            image.load()
-            if image.mode not in ("RGB", "L"):
+        with Image.open(BytesIO(data)) as opened:
+            opened.load()
+            # Normalize EXIF orientation into pixels: JPEG output drops EXIF, so a
+            # portrait photo stored sideways would otherwise reach the model rotated.
+            image = ImageOps.exif_transpose(opened)
+            if image is None:  # pragma: no cover - exif_transpose returns an image
+                image = opened
+            if image.mode in ("RGBA", "LA", "PA") or (
+                image.mode == "P" and "transparency" in image.info
+            ):
+                # JPEG has no alpha: composite onto white instead of dropping the
+                # channel, which exposes the raw background pixels.
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            elif image.mode not in ("RGB", "L"):
                 image = image.convert("RGB")
             buf = BytesIO()
             image.save(buf, format="JPEG", quality=90)
@@ -158,7 +173,7 @@ class ReadMediaFile(CallableTool2[Params]):
                 data = await path.read_bytes()
                 effective_mime = file_type.mime_type
                 if effective_mime in _LLM_UNSAFE_IMAGE_MIMES:
-                    transcoded = _transcode_image_to_jpeg(data)
+                    transcoded = await asyncio.to_thread(_transcode_image_to_jpeg, data)
                     if transcoded is None:
                         return ToolError(
                             message=(
@@ -177,14 +192,14 @@ class ReadMediaFile(CallableTool2[Params]):
                     data = transcoded
                     effective_mime = "image/jpeg"
                 payload_size = len(data)
-                data_url = _to_data_url(effective_mime, data)
+                data_url = await asyncio.to_thread(_to_data_url, effective_mime, data)
                 part = ImageURLPart(image_url=ImageURLPart.ImageURL(url=data_url))
                 wrapped = wrap_media_part(part, tag="image", attrs={"path": media_path})
-                image_size = _extract_image_size(data)
+                image_size = await asyncio.to_thread(_extract_image_size, data)
                 file_type = FileType(kind="image", mime_type=effective_mime)
             case "video":
                 data = await path.read_bytes()
-                data_url = _to_data_url(file_type.mime_type, data)
+                data_url = await asyncio.to_thread(_to_data_url, file_type.mime_type, data)
                 part = VideoURLPart(video_url=VideoURLPart.VideoURL(url=data_url))
                 wrapped = wrap_media_part(part, tag="video", attrs={"path": media_path})
                 image_size = None
