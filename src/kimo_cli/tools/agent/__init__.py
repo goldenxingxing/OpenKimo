@@ -161,11 +161,15 @@ class AgentTool(CallableTool2[Params]):
         # surface as ToolError instead of uncaught ValueError at launch time.
         if params.resume is not None:
             resume_id = params.resume.strip()
-            # A blank value is how an LLM passes an optional field it has no
-            # value for; treat it as "not resuming", consistent with
-            # _launch_agent_task, instead of rejecting it as a bad id.
-            if resume_id and (
-                resume_id == "." or ".." in resume_id or "/" in resume_id or "\\" in resume_id
+            # The tool entry point rejects a blank resume as an invalid id
+            # (callers that genuinely have nothing to resume should omit it);
+            # ``_launch_agent_task`` still tolerates blank for direct callers.
+            if (
+                not resume_id
+                or resume_id == "."
+                or ".." in resume_id
+                or "/" in resume_id
+                or "\\" in resume_id
             ):
                 return ToolError(
                     message=(

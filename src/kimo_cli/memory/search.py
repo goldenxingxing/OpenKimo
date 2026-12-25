@@ -46,9 +46,11 @@ def scan_entries(query: str, entries: Sequence[MemoryEntry], *, limit: int = 8) 
     return _carryover_scan(_carryover_needles(query) or [query], entries, limit=limit)
 
 
+# ``scan_entries`` is a kimo-cli addition (no upstream counterpart), so it is
+# deliberately left out of ``__all__``: the re-export list only names the
+# symbols forwarded from :mod:`carryover.search`.
 __all__ = [
     "FTS_MIN_QUERY_LEN",
     "MemorySearchIndex",
     "SearchHit",
-    "scan_entries",
 ]
