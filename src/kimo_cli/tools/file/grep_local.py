@@ -164,14 +164,35 @@ def _rg_binary_name() -> str:
     return "rg.exe" if platform.system() == "Windows" else "rg"
 
 
+def _is_usable_rg(path: Path) -> bool:
+    """Whether *path* looks like an executable ripgrep binary."""
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _evict_cached_rg(rg_path: str) -> bool:
+    """Remove a broken cached binary so the next lookup re-downloads it."""
+    candidate = Path(rg_path)
+    try:
+        if candidate.parent.resolve() != (get_share_dir() / "bin").resolve():
+            return False
+        candidate.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
 def _find_existing_rg(bin_name: str) -> Path | None:
     share_bin = get_share_dir() / "bin" / bin_name
-    if share_bin.is_file():
+    if _is_usable_rg(share_bin):
         return share_bin
 
     assert kimo_cli.__file__ is not None
     local_dep = Path(kimo_cli.__file__).parent / "deps" / "bin" / bin_name
-    if local_dep.is_file():
+    if _is_usable_rg(local_dep):
         return local_dep
 
     system_rg = shutil.which("rg")
@@ -264,40 +285,62 @@ async def _download_and_install_rg(bin_name: str) -> Path:
             # stays broken until somebody clears the cache by hand.
             staged = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
             try:
-                if is_windows:
-                    with zipfile.ZipFile(tar_path, "r") as zf:
-                        member_name = next(
-                            (name for name in zf.namelist() if Path(name).name == bin_name),
-                            None,
-                        )
-                        if not member_name:
-                            raise RuntimeError("Ripgrep binary not found in archive")
-                        with zf.open(member_name) as source, open(staged, "wb") as dest_fh:
-                            shutil.copyfileobj(source, dest_fh)
-                else:
-                    with tarfile.open(tar_path, "r:gz") as tar:
-                        member = next(
-                            (m for m in tar.getmembers() if Path(m.name).name == bin_name),
-                            None,
-                        )
-                        if not member:
-                            raise RuntimeError("Ripgrep binary not found in archive")
-                        extracted = tar.extractfile(member)
-                        if not extracted:
-                            raise RuntimeError("Failed to extract ripgrep binary")
-                        with open(staged, "wb") as dest_fh:
-                            shutil.copyfileobj(extracted, dest_fh)
-                staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                os.replace(staged, destination)
-            except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
-                staged.unlink(missing_ok=True)
-                raise RuntimeError("Failed to extract ripgrep archive") from exc
+                try:
+                    if is_windows:
+                        with zipfile.ZipFile(tar_path, "r") as zf:
+                            member_name = next(
+                                (name for name in zf.namelist() if Path(name).name == bin_name),
+                                None,
+                            )
+                            if not member_name:
+                                raise RuntimeError("Ripgrep binary not found in archive")
+                            with zf.open(member_name) as source, open(staged, "wb") as dest_fh:
+                                shutil.copyfileobj(source, dest_fh)
+                    else:
+                        with tarfile.open(tar_path, "r:gz") as tar:
+                            member = next(
+                                (m for m in tar.getmembers() if Path(m.name).name == bin_name),
+                                None,
+                            )
+                            if not member:
+                                raise RuntimeError("Ripgrep binary not found in archive")
+                            extracted = tar.extractfile(member)
+                            if not extracted:
+                                raise RuntimeError("Failed to extract ripgrep binary")
+                            with open(staged, "wb") as dest_fh:
+                                shutil.copyfileobj(extracted, dest_fh)
+                except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
+                    raise RuntimeError("Failed to extract ripgrep archive") from exc
+
+                try:
+                    _install_staged_binary(staged, destination)
+                finally:
+                    staged.unlink(missing_ok=True)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 raise
 
     logger.info("Installed ripgrep to {destination}", destination=destination)
     return destination
+
+
+def _install_staged_binary(staged: Path, destination: Path) -> None:
+    """Make *staged* executable and move it onto *destination*.
+
+    Another process may have installed a working binary while we were
+    extracting; prefer it over failing this call.
+    """
+    try:
+        staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.replace(staged, destination)
+    except OSError as exc:
+        if not _is_usable_rg(destination):
+            raise RuntimeError("Failed to install ripgrep binary") from exc
+        logger.info(
+            "Using ripgrep installed concurrently at {destination}",
+            destination=destination,
+        )
+        staged.unlink(missing_ok=True)
 
 
 async def _ensure_rg_path() -> str:
@@ -366,7 +409,7 @@ def _build_rg_args(rg_path: str, params: Params, *, single_threaded: bool = Fals
     # Separate pattern from flags to avoid ambiguity (e.g. pattern starting with -)
     args.append("--")
     args.append(params.pattern)
-    args.append(os.path.expanduser(normalize_user_path(params.path)))
+    args.append(os.path.abspath(os.path.expanduser(normalize_user_path(params.path))))
 
     return args
 
@@ -431,6 +474,11 @@ def _mtime_or_zero(path: str) -> float:
         return 0.0
 
 
+def _sort_lines_by_mtime(lines: list[str]) -> list[str]:
+    """Sort paths by mtime (newest first); runs in a worker thread."""
+    return sorted(lines, key=_mtime_or_zero, reverse=True)
+
+
 def _strip_path_prefix(output: str, search_base: str) -> str:
     """Strip search_base prefix from each line to produce relative paths.
 
@@ -480,11 +528,25 @@ class Grep(CallableTool2[Params]):
             args = _build_rg_args(rg_path, params, single_threaded=_retry)
 
             # Execute search as async subprocess (non-blocking, cancellable)
-            process = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except OSError as exc:
+                # A cached binary that cannot be executed (e.g. corrupted or
+                # without the execute bit) must not break Grep permanently.
+                if not _evict_cached_rg(rg_path):
+                    raise
+                logger.warning("Cached ripgrep binary is unusable ({err}); reinstalling", err=exc)
+                rg_path = await _ensure_rg_path()
+                args = _build_rg_args(rg_path, params, single_threaded=_retry)
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
 
             # Stream stdout/stderr incrementally with buffer limit
             stdout_buf = bytearray()
@@ -560,7 +622,8 @@ class Grep(CallableTool2[Params]):
             # Step 1: mtime sorting (files_with_matches only, skip on timeout)
             if not timed_out and params.output_mode == "files_with_matches":
                 lines = [x for x in output.split("\n") if x.strip()]
-                lines.sort(key=_mtime_or_zero, reverse=True)
+                # stat() calls can be slow (network/cloud dirs); keep off the loop.
+                lines = await asyncio.to_thread(_sort_lines_by_mtime, lines)
                 output = "\n".join(lines)
 
             # Step 2: shorten paths to relative (prefix stripping)

@@ -195,13 +195,57 @@ export const mapArchivedSessionList = (
       )
     : [];
 
+const statusUpdatedAt = (status: SessionStatus | null | undefined): number => {
+  const value = status?.updatedAt as unknown;
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+};
+
+/**
+ * Whether *incoming* is at least as recent as *current*. A refresh response
+ * can resolve after the stream already delivered a newer status (e.g. the
+ * terminal `idle`), and that older snapshot must not overwrite it. `seq`
+ * restarts when the worker restarts, so `updatedAt` is compared first.
+ */
+export const isNewerStatus = (
+  incoming: SessionStatus | null | undefined,
+  current: SessionStatus | null | undefined,
+): boolean => {
+  if (!incoming) {
+    return false;
+  }
+  if (!current) {
+    return true;
+  }
+  const incomingAt = statusUpdatedAt(incoming);
+  const currentAt = statusUpdatedAt(current);
+  if (incomingAt !== currentAt) {
+    return incomingAt > currentAt;
+  }
+  return (incoming.seq ?? 0) >= (current.seq ?? 0);
+};
+
 export const mergeRuntimeStatus = (
   session: SessionWithBackground,
   status: SessionStatus,
-): SessionWithBackground => ({
-  ...session,
-  status: { ...session.status, ...status },
-});
+): SessionWithBackground => {
+  if (session.status && !isNewerStatus(status, session.status)) {
+    return session;
+  }
+  return {
+    ...session,
+    status: { ...session.status, ...status },
+  };
+};
 
 export const fetchSessionPages = async (
   targetCount: number,
@@ -363,6 +407,10 @@ export function useSessions(): UseSessionsReturn {
   //: How many sessions are on screen, so a refresh can ask for that many.
   const loadedCountRef = useRef(0);
   const loadMoreInFlightRef = useRef(false);
+  //: Server rows already consumed by the paginated list for the current
+  //: search query. Kept apart from `sessions.length` because sessions inserted
+  //: out of page (deep-link select, create, fork) must not shift the offset.
+  const serverOffsetRef = useRef(0);
   const archivedRefreshSequenceRef = useRef(0);
   const archivedLoadMoreInFlightRef = useRef(false);
   //: Bumped by every mutation that changes list membership (create/fork/
@@ -436,8 +484,24 @@ export function useSessions(): UseSessionsReturn {
         return;
       }
 
-      setSessions(result.sessions);
-      loadedCountRef.current = result.sessions.length;
+      const existingById = new Map(
+        sessionsRef.current.map((session) => [session.sessionId, session]),
+      );
+      const mergedSessions = result.sessions.map((session) => {
+        const previous = existingById.get(session.sessionId);
+        if (
+          previous?.status &&
+          session.status &&
+          !isNewerStatus(session.status, previous.status)
+        ) {
+          // Keep the newer runtime status the stream already delivered.
+          return { ...session, status: previous.status };
+        }
+        return session;
+      });
+      setSessions(mergedSessions);
+      loadedCountRef.current = mergedSessions.length;
+      serverOffsetRef.current = mergedSessions.length;
       setHasMoreSessions(result.hasMore);
       lastRefreshRef.current = Date.now();
     } catch (err) {
@@ -466,7 +530,8 @@ export function useSessions(): UseSessionsReturn {
       loadMoreInFlightRef.current ||
       isLoadingMore ||
       isLoading ||
-      !hasMoreSessions
+      !hasMoreSessions ||
+      pendingQueryRefreshRef.current
     ) {
       return;
     }
@@ -476,7 +541,7 @@ export function useSessions(): UseSessionsReturn {
     setIsLoadingMore(true);
     setError(null);
     try {
-      const offset = sessions.length;
+      const offset = serverOffsetRef.current;
       const response =
         await apiClient.sessions.listSessionsApiSessionsGetRaw({
           limit: PAGE_SIZE,
@@ -497,6 +562,8 @@ export function useSessions(): UseSessionsReturn {
       const next = mergeUniqueSessions(sessionsRef.current, moreSessions);
       setSessions(next);
       loadedCountRef.current = next.length;
+      // Advance by the server rows actually fetched, not by list growth.
+      serverOffsetRef.current = offset + moreSessions.length;
       setHasMoreSessions(moreSessions.length === PAGE_SIZE);
       lastRefreshRef.current = Date.now();
     } catch (err) {
@@ -516,7 +583,7 @@ export function useSessions(): UseSessionsReturn {
         setIsLoadingMore(false);
       }
     }
-  }, [hasMoreSessions, isLoading, isLoadingMore, searchQuery, sessions.length]);
+  }, [hasMoreSessions, isLoading, isLoadingMore, searchQuery]);
 
   const applySessionStatus = useCallback((status: SessionStatus) => {
     const updateList = (current: SessionWithBackground[]) =>
@@ -645,16 +712,28 @@ export function useSessions(): UseSessionsReturn {
   // guard inside refreshSessions already discards stale responses; the timer
   // just stops most of them from being sent. The initial load stays immediate.
   const searchFirstRunRef = useRef(true);
+  //: True while a debounced refresh for a new query is pending; blocks
+  //: loadMoreSessions from paging the previous query's list in the meantime.
+  const pendingQueryRefreshRef = useRef(false);
   useEffect(() => {
     if (searchFirstRunRef.current) {
       searchFirstRunRef.current = false;
       refreshSessions();
       return;
     }
+    // Invalidate in-flight list requests for the previous query right away:
+    // the debounce delays the new refresh, and until then those responses
+    // would still pass the sequence guard and commit old-query rows.
+    refreshSequenceRef.current += 1;
+    pendingQueryRefreshRef.current = true;
     const handle = window.setTimeout(() => {
+      pendingQueryRefreshRef.current = false;
       refreshSessions();
     }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(handle);
+    return () => {
+      window.clearTimeout(handle);
+      pendingQueryRefreshRef.current = false;
+    };
   }, [refreshSessions]);
 
   // Load archived sessions on initial mount (for showing the count)
@@ -736,6 +815,20 @@ export function useSessions(): UseSessionsReturn {
           };
         }
 
+        if (sessionWithBackground?.status) {
+          const existingStatus =
+            sessionsRef.current.find((s) => s.sessionId === sessionId)?.status ??
+            archivedSessionsRef.current.find((s) => s.sessionId === sessionId)
+              ?.status;
+          if (existingStatus && !isNewerStatus(sessionWithBackground.status, existingStatus)) {
+            // The stream already delivered a newer status; keep it.
+            sessionWithBackground = {
+              ...sessionWithBackground,
+              status: existingStatus,
+            };
+          }
+        }
+
         const isArchived = Boolean(session?.archived);
 
         if (isArchived) {
@@ -786,6 +879,12 @@ export function useSessions(): UseSessionsReturn {
     const generations = sessionRefreshGenerationRef.current;
     for (const sessionId of sessionIds) {
       generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1);
+    }
+  }, []);
+  /** Active rows removed from the server window shift the pagination cursor. */
+  const shrinkServerOffset = useCallback((removed: number) => {
+    if (removed > 0) {
+      serverOffsetRef.current = Math.max(0, serverOffsetRef.current - removed);
     }
   }, []);
 
@@ -884,20 +983,6 @@ export function useSessions(): UseSessionsReturn {
         setSelectedSessionId(session.sessionId);
 
         return session;
-      } catch (err) {
-        // Re-throw DirectoryNotFoundError without setting global error
-        // Use property check instead of instanceof for reliability
-        if (
-          err instanceof Error &&
-          "isDirectoryNotFound" in err &&
-          (err as DirectoryNotFoundError).isDirectoryNotFound
-        ) {
-          throw err;
-        }
-        const message =
-          err instanceof Error ? err.message : "Failed to create session";
-        setError(message);
-        throw err;
       } finally {
         endLoading();
       }
@@ -938,9 +1023,17 @@ export function useSessions(): UseSessionsReturn {
         listMutationGenerationRef.current += 1;
         archivedMutationGenerationRef.current += 1;
         bumpSessionRefreshGenerations([sessionId]);
-        setArchivedSessions((current) =>
-          current.filter((session) => session.sessionId !== sessionId),
+        const remainingArchived = archivedSessionsRef.current.filter(
+          (session) => session.sessionId !== sessionId,
         );
+        // Sync the refs now: render only re-syncs them, and a second deletion
+        // resolving in the same batch must not read the pre-delete list.
+        archivedSessionsRef.current = remainingArchived;
+        sessionsRef.current = remainingActive;
+        if (wasInActiveList) {
+          shrinkServerOffset(1);
+        }
+        setArchivedSessions(remainingArchived);
         setSessions((current) =>
           current.filter((session) => session.sessionId !== sessionId),
         );
@@ -970,7 +1063,12 @@ export function useSessions(): UseSessionsReturn {
         endLoading();
       }
     },
-    [beginLoading, endLoading, bumpSessionRefreshGenerations],
+    [
+      beginLoading,
+      endLoading,
+      bumpSessionRefreshGenerations,
+      shrinkServerOffset,
+    ],
   );
 
   /**
@@ -1007,21 +1105,12 @@ export function useSessions(): UseSessionsReturn {
       sessionId: string,
       file: File,
     ): Promise<UploadSessionFileResponse> => {
-      try {
-        const response =
-          await apiClient.sessions.uploadSessionFileApiSessionsSessionIdFilesPost(
-            {
-              sessionId,
-              file,
-            },
-          );
-        return response;
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Failed to upload file";
-        setError(message);
-        throw err;
-      }
+      const response =
+        await apiClient.sessions.uploadSessionFileApiSessionsSessionIdFilesPost({
+          sessionId,
+          file,
+        });
+      return response;
     },
     [],
   );
@@ -1055,25 +1144,17 @@ export function useSessions(): UseSessionsReturn {
    */
   const getSessionFile = useCallback(
     async (sessionId: string, path: string): Promise<Blob> => {
-      setError(null);
-      try {
-        const response =
-          await apiClient.sessions.getSessionFileApiSessionsSessionIdFilesPathGetRaw(
-            {
-              sessionId,
-              path: normalizeSessionPath(path),
-            },
-          );
-        if (isDirectoryResponse(response.raw)) {
-          throw new Error("Requested path is a directory, not a file");
-        }
-        return await response.raw.blob();
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Failed to get file";
-        setError(message);
-        throw err;
+      const response =
+        await apiClient.sessions.getSessionFileApiSessionsSessionIdFilesPathGetRaw(
+          {
+            sessionId,
+            path: normalizeSessionPath(path),
+          },
+        );
+      if (isDirectoryResponse(response.raw)) {
+        throw new Error("Requested path is a directory, not a file");
       }
+      return await response.raw.blob();
     },
     [],
   );
@@ -1254,6 +1335,13 @@ export function useSessions(): UseSessionsReturn {
         // An in-flight GET from before the archive must not put the session
         // back into the active list when it lands.
         bumpSessionRefreshGenerations([sessionId]);
+        const wasInActiveList = sessionsRef.current.some(
+          (session) => session.sessionId === sessionId,
+        );
+        sessionsRef.current = next;
+        if (wasInActiveList) {
+          shrinkServerOffset(1);
+        }
         setSessions((current) =>
           current.filter((session) => session.sessionId !== sessionId),
         );
@@ -1273,7 +1361,11 @@ export function useSessions(): UseSessionsReturn {
         return false;
       }
     },
-    [refreshArchivedSessions, bumpSessionRefreshGenerations],
+    [
+      refreshArchivedSessions,
+      bumpSessionRefreshGenerations,
+      shrinkServerOffset,
+    ],
   );
 
   /**
@@ -1299,9 +1391,11 @@ export function useSessions(): UseSessionsReturn {
         // An in-flight GET from before the unarchive must not reinsert the
         // session into the archived list when it lands.
         bumpSessionRefreshGenerations([sessionId]);
-        setArchivedSessions((current) =>
-          current.filter((s) => s.sessionId !== sessionId),
+        const remainingArchived = archivedSessionsRef.current.filter(
+          (s) => s.sessionId !== sessionId,
         );
+        archivedSessionsRef.current = remainingArchived;
+        setArchivedSessions(remainingArchived);
 
         // Refresh active sessions to get the updated list
         await refreshSessions();
@@ -1356,6 +1450,11 @@ export function useSessions(): UseSessionsReturn {
         archivedMutationGenerationRef.current += 1;
         // Same guard as archiveSession, per affected session.
         bumpSessionRefreshGenerations(successfulIds);
+        const removedFromActive = sessionsRef.current.filter((session) =>
+          successfulIds.includes(session.sessionId),
+        ).length;
+        sessionsRef.current = next;
+        shrinkServerOffset(removedFromActive);
         setSessions((current) =>
           current.filter(
             (session) => !successfulIds.includes(session.sessionId),
@@ -1378,7 +1477,11 @@ export function useSessions(): UseSessionsReturn {
 
       return successCount;
     },
-    [refreshArchivedSessions, bumpSessionRefreshGenerations],
+    [
+      refreshArchivedSessions,
+      bumpSessionRefreshGenerations,
+      shrinkServerOffset,
+    ],
   );
 
   /**
@@ -1414,9 +1517,11 @@ export function useSessions(): UseSessionsReturn {
         archivedMutationGenerationRef.current += 1;
         // Same guard as unarchiveSession, per affected session.
         bumpSessionRefreshGenerations(successfulIds);
-        setArchivedSessions((current) =>
-          current.filter((s) => !successfulIds.includes(s.sessionId)),
+        const remainingArchived = archivedSessionsRef.current.filter(
+          (s) => !successfulIds.includes(s.sessionId),
         );
+        archivedSessionsRef.current = remainingArchived;
+        setArchivedSessions(remainingArchived);
         await refreshSessions();
       }
 
@@ -1473,6 +1578,11 @@ export function useSessions(): UseSessionsReturn {
         listMutationGenerationRef.current += 1;
         archivedMutationGenerationRef.current += 1;
         bumpSessionRefreshGenerations(successfulIds);
+        const removedFromActive = successfulIds.filter((id) =>
+          activeIdsBeforeDelete.has(id),
+        ).length;
+        sessionsRef.current = next;
+        shrinkServerOffset(removedFromActive);
         setSessions((current) =>
           current.filter(
             (session) => !successfulIds.includes(session.sessionId),
@@ -1507,7 +1617,7 @@ export function useSessions(): UseSessionsReturn {
 
       return successCount;
     },
-    [bumpSessionRefreshGenerations],
+    [bumpSessionRefreshGenerations, shrinkServerOffset],
   );
 
   /**
@@ -1516,43 +1626,38 @@ export function useSessions(): UseSessionsReturn {
    */
   const forkSession = useCallback(
     async (sessionId: string, turnIndex: number): Promise<Session> => {
-      try {
-        const response = await requestSessionMutation(
-          sessionId,
-          "POST",
-          { turn_index: turnIndex },
-          "/fork",
-        );
+      // Failures reject to the caller (which shows its own toast); setting the
+      // global error here too produced two toasts for one failed fork.
+      const response = await requestSessionMutation(
+        sessionId,
+        "POST",
+        { turn_index: turnIndex },
+        "/fork",
+      );
 
-        if (!response.ok) {
-          await throwSessionMutationError(response, "Failed to fork session");
-        }
-
-        const sessionData = await response.json();
-        const session = SessionFromJSON(sessionData);
-
-        // Invalidate in-flight list refreshes, then upsert into sessions list
-        listMutationGenerationRef.current += 1;
-        const current = sessionsRef.current;
-        const next = current.some((s) => s.sessionId === session.sessionId)
-          ? current.map((s) =>
-              s.sessionId === session.sessionId ? session : s,
-            )
-          : [session, ...current];
-        sessionsRef.current = next;
-        setSessions(next);
-        loadedCountRef.current = next.length;
-
-        // Auto-select the new session
-        setSelectedSessionId(session.sessionId);
-
-        return session;
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Failed to fork session";
-        setError(message);
-        throw err;
+      if (!response.ok) {
+        await throwSessionMutationError(response, "Failed to fork session");
       }
+
+      const sessionData = await response.json();
+      const session = SessionFromJSON(sessionData);
+
+      // Invalidate in-flight list refreshes, then upsert into sessions list
+      listMutationGenerationRef.current += 1;
+      const current = sessionsRef.current;
+      const next = current.some((s) => s.sessionId === session.sessionId)
+        ? current.map((s) =>
+            s.sessionId === session.sessionId ? session : s,
+          )
+        : [session, ...current];
+      sessionsRef.current = next;
+      setSessions(next);
+      loadedCountRef.current = next.length;
+
+      // Auto-select the new session
+      setSelectedSessionId(session.sessionId);
+
+      return session;
     },
     [],
   );

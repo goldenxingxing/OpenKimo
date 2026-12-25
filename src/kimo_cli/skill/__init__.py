@@ -304,7 +304,7 @@ async def resolve_skills_roots(
         if get_current_kaos().name == local_kaos.name:
             try:
                 local_resolved = await asyncio.to_thread(Path(str(root)).resolve)
-            except OSError:
+            except (OSError, RuntimeError, ValueError):
                 # Keep the original path; canonical() below still does what it can.
                 pass
             else:
@@ -325,7 +325,7 @@ async def resolve_skills_roots(
         """Append an auto-discovered root unless the user asked to skip it."""
         try:
             resolved = await asyncio.to_thread(lambda: str(Path(str(path)).expanduser().resolve()))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             resolved = str(path)
         if resolved in skipped:
             logger.debug("Skipping skills dir per skip_skill_dirs: {path}", path=resolved)
@@ -427,7 +427,7 @@ def _normalize_skip_paths(raw: Sequence[str] | None) -> set[str]:
             continue
         try:
             out.add(str(Path(text).expanduser().resolve()))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             logger.info("Ignoring unusable skip_skill_dirs entry: {entry}", entry=entry)
     return out
 
@@ -641,102 +641,126 @@ async def discover_skills(
         return []
 
     skills_by_name: dict[str, Skill] = {}
+    subdir_keys: set[str] = set()
 
     # Pass 1: subdirectory form (canonical).
     try:
-        async for entry in skills_dir.iterdir():
-            try:
-                if not await entry.is_dir():
-                    continue
-                skill_md = entry / "SKILL.md"
-                if not await skill_md.is_file():
-                    continue
-                content = await skill_md.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                logger.info(
-                    "Skipping unreadable skill entry {path}: {error}",
-                    path=entry,
-                    error=exc,
-                )
-                continue
-            try:
-                if not _skill_supports_current_runtime(content):
-                    logger.info(
-                        "Skipping skill unsupported by this runtime at {}.",
-                        skill_md,
-                    )
-                    continue
-                skill = parse_skill_text(
-                    content, dir_path=entry, skill_md_file=skill_md, scope=scope
-                )
-            except Exception as exc:
-                logger.info("Skipping invalid skill at {}: {}", skill_md, exc)
-                continue
-            skills_by_name[normalize_skill_name(skill.name)] = skill
+        subdir_entries = sorted(
+            [entry async for entry in skills_dir.iterdir()], key=lambda e: e.name
+        )
     except OSError as exc:
         logger.warning(
             "Failed to iterate skills directory {path}: {error}",
             path=skills_dir,
             error=exc,
         )
-        return sorted(skills_by_name.values(), key=lambda s: s.name)
+        return []
+    for entry in subdir_entries:
+        try:
+            if not await entry.is_dir():
+                continue
+            skill_md = entry / "SKILL.md"
+            if not await skill_md.is_file():
+                continue
+            content = await skill_md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.info(
+                "Skipping unreadable skill entry {path}: {error}",
+                path=entry,
+                error=exc,
+            )
+            continue
+        try:
+            if not _skill_supports_current_runtime(content):
+                logger.info(
+                    "Skipping skill unsupported by this runtime at {}.",
+                    skill_md,
+                )
+                continue
+            skill = parse_skill_text(content, dir_path=entry, skill_md_file=skill_md, scope=scope)
+        except Exception as exc:
+            logger.info("Skipping invalid skill at {}: {}", skill_md, exc)
+            continue
+        key = normalize_skill_name(skill.name)
+        existing = skills_by_name.get(key)
+        if existing is not None:
+            # Deterministic winner: entries are visited in sorted name order.
+            logger.warning(
+                "Duplicate skill name {name}: {kept} is used, {ignored} is ignored.",
+                name=skill.name,
+                kept=existing.dir,
+                ignored=entry,
+            )
+            continue
+        skills_by_name[key] = skill
+        subdir_keys.add(key)
 
     # Pass 2: flat ``.md`` form, skipping names already claimed by a subdir.
     try:
-        async for entry in skills_dir.iterdir():
-            try:
-                if await entry.is_dir():
-                    continue
-            except OSError as exc:
-                logger.info(
-                    "Skipping unstattable entry {path}: {error}",
-                    path=entry,
-                    error=exc,
-                )
-                continue
-            if not entry.name.lower().endswith(".md"):
-                continue
-            # A bare ``SKILL.md`` at the top of skills_dir is a stray marker file,
-            # not a skill — it has no per-skill directory to associate with.
-            if entry.name.upper() == "SKILL.MD":
-                continue
-
-            try:
-                content = await entry.read_text(encoding="utf-8")
-                if not _skill_supports_current_runtime(content):
-                    logger.info(
-                        "Skipping flat skill unsupported by this runtime at {}.",
-                        entry,
-                    )
-                    continue
-                skill = parse_skill_text(
-                    content,
-                    dir_path=skills_dir,
-                    skill_md_file=entry,
-                    scope=scope,
-                    flat_file=entry,
-                )
-            except Exception as exc:
-                logger.info("Skipping invalid flat skill at {}: {}", entry, exc)
-                continue
-
-            key = normalize_skill_name(skill.name)
-            if key in skills_by_name:
-                logger.warning(
-                    "Flat skill {flat} shadowed by subdirectory skill of the same "
-                    "name at {sub}; the subdirectory version is used.",
-                    flat=entry,
-                    sub=skills_by_name[key].dir,
-                )
-                continue
-            skills_by_name[key] = skill
+        flat_entries = sorted([entry async for entry in skills_dir.iterdir()], key=lambda e: e.name)
     except OSError as exc:
         logger.warning(
             "Failed to iterate skills directory for flat scan {path}: {error}",
             path=skills_dir,
             error=exc,
         )
+        flat_entries = []
+    for entry in flat_entries:
+        try:
+            if await entry.is_dir():
+                continue
+        except OSError as exc:
+            logger.info(
+                "Skipping unstattable entry {path}: {error}",
+                path=entry,
+                error=exc,
+            )
+            continue
+        if not entry.name.lower().endswith(".md"):
+            continue
+        # A bare ``SKILL.md`` at the top of skills_dir is a stray marker file,
+        # not a skill — it has no per-skill directory to associate with.
+        if entry.name.upper() == "SKILL.MD":
+            continue
 
+        try:
+            content = await entry.read_text(encoding="utf-8")
+            if not _skill_supports_current_runtime(content):
+                logger.info(
+                    "Skipping flat skill unsupported by this runtime at {}.",
+                    entry,
+                )
+                continue
+            skill = parse_skill_text(
+                content,
+                dir_path=skills_dir,
+                skill_md_file=entry,
+                scope=scope,
+                flat_file=entry,
+            )
+        except Exception as exc:
+            logger.info("Skipping invalid flat skill at {}: {}", entry, exc)
+            continue
+
+        key = normalize_skill_name(skill.name)
+        existing = skills_by_name.get(key)
+        if existing is not None:
+            if key in subdir_keys:
+                logger.warning(
+                    "Flat skill {flat} shadowed by subdirectory skill of the same "
+                    "name at {sub}; the subdirectory version is used.",
+                    flat=entry,
+                    sub=existing.dir,
+                )
+            else:
+                logger.warning(
+                    "Flat skill {ignored} declares the same name as flat skill "
+                    "{kept}; the first by file name is used.",
+                    ignored=entry,
+                    kept=existing.skill_md_file,
+                )
+            continue
+        skills_by_name[key] = skill
     return sorted(skills_by_name.values(), key=lambda s: s.name)
 
 

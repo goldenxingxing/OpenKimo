@@ -110,8 +110,8 @@ def _extract_entries(
             while current != destination and not current.exists():
                 missing.append(current)
                 current = current.parent
-            path.mkdir(parents=True, exist_ok=True)
             created_directories.update(missing)
+            path.mkdir(parents=True, exist_ok=True)
 
         try:
             actual_expanded = 0
@@ -124,6 +124,9 @@ def _extract_entries(
                     _mkdir(target)
                     continue
                 _mkdir(target.parent)
+                if target.is_symlink():
+                    # Never write through, or roll back, a pre-existing link.
+                    raise ValueError("archive targets an existing symbolic link")
                 if target.exists():
                     if target.is_file():
                         original_files[target] = target.read_bytes()
@@ -139,16 +142,29 @@ def _extract_entries(
             roots = {parts[0] for _, parts in safe_entries}
             has_root_skill_md = any(parts == ("SKILL.md",) for _, parts in safe_entries)
             if len(roots) == 1 and not has_root_skill_md:
-                skill_dir = destination / next(iter(roots))
+                skill_parts: tuple[str, ...] = (next(iter(roots)), "SKILL.md")
+                skill_dir = destination / skill_parts[0]
             else:
+                skill_parts = ("SKILL.md",)
                 skill_dir = destination
             skill_file = skill_dir / "SKILL.md"
-            if not skill_file.is_file():
+            # The manifest must come from the archive itself, not a stale file
+            # that happened to be in a pre-existing destination.
+            manifest_in_archive = any(parts == skill_parts for _, parts in safe_entries)
+            if not manifest_in_archive or not skill_file.is_file():
                 raise ValueError("archive must contain exactly one skill with SKILL.md")
 
             content = skill_file.read_text(encoding="utf-8")
             frontmatter = parse_frontmatter(content) or {}
-            name = str(frontmatter.get("name") or skill_dir.name)
+            raw_name = frontmatter.get("name")
+            if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
+                if skill_dir == destination:
+                    raise ValueError("A root SKILL.md must declare a name")
+                name = skill_dir.name
+            elif isinstance(raw_name, str):
+                name = raw_name.strip()
+            else:
+                raise ValueError("skill name must be a string")
             normalize_managed_skill_name(name)
             return PreparedSkill(name=name, directory=skill_dir)
         except BaseException:

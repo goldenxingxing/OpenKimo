@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -53,6 +55,20 @@ def collect_host_values(config: Config, oauth: OAuthManager) -> dict[str, str]:
     return values
 
 
+def _clear_readonly_and_retry(func, path, exc):
+    """``rmtree`` error hook: clear the read-only bit and retry once."""
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    func(path)
+
+
+def _remove_path(path: Path) -> None:
+    """Remove a plugin directory or symlink, tolerating read-only files."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+    shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+
+
 def _validate_name(name: str, plugins_dir: Path) -> Path:
     """Resolve and validate plugin name, returning the safe destination path.
 
@@ -68,7 +84,8 @@ def _validate_name(name: str, plugins_dir: Path) -> Path:
     dest = (root / name).resolve()
     if dest == root or not dest.is_relative_to(root):
         raise PluginError(f"Invalid plugin name: {name}")
-    return dest
+    # Return the lexical entry so a symlinked plugin is handled as a link.
+    return root / name
 
 
 def install_plugin(
@@ -108,7 +125,7 @@ def install_plugin(
         # directory aside first, then put the staged copy in place, and roll
         # back if the second rename fails.
         backup = None
-        if dest.exists():
+        if dest.exists() or dest.is_symlink():
             backup = dest.with_name(f".{dest.name}.old-{uuid.uuid4().hex[:8]}")
             dest.rename(backup)
         try:
@@ -123,7 +140,10 @@ def install_plugin(
                     ) from swap_err
             raise
         if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+            try:
+                _remove_path(backup)
+            except OSError as exc:
+                logger.warning("Failed to remove plugin backup {path}: {err}", path=backup, err=exc)
     except Exception:
         # On any failure, clean up staging but leave existing install intact
         shutil.rmtree(staging, ignore_errors=True)
@@ -146,6 +166,9 @@ def refresh_plugin_configs(plugins_dir: Path, host_values: dict[str, str]) -> No
         return
 
     for child in sorted(plugins_dir.iterdir()):
+        # Internal staging/backup artifacts are dot-prefixed.
+        if child.name.startswith("."):
+            continue
         plugin_json = child / PLUGIN_JSON
         if not child.is_dir() or not plugin_json.is_file():
             continue
@@ -165,6 +188,9 @@ def list_plugins(plugins_dir: Path) -> list[PluginSpec]:
 
     plugins: list[PluginSpec] = []
     for child in sorted(plugins_dir.iterdir()):
+        # Internal staging/backup artifacts are dot-prefixed.
+        if child.name.startswith("."):
+            continue
         plugin_json = child / PLUGIN_JSON
         if child.is_dir() and plugin_json.is_file():
             try:
@@ -177,6 +203,9 @@ def list_plugins(plugins_dir: Path) -> list[PluginSpec]:
 def remove_plugin(name: str, plugins_dir: Path) -> None:
     """Remove an installed plugin."""
     dest = _validate_name(name, plugins_dir)
-    if not dest.exists():
+    if not dest.exists() and not dest.is_symlink():
         raise PluginError(f"Plugin '{name}' not found in {plugins_dir}")
-    shutil.rmtree(dest)
+    try:
+        _remove_path(dest)
+    except OSError as exc:
+        raise PluginError(f"Failed to remove plugin '{name}': {exc}") from exc

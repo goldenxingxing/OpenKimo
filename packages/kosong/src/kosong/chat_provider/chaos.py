@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from kosong.chat_provider import (
     ChatProvider,
@@ -32,7 +32,7 @@ class ChaosConfig(BaseModel):
     """Configuration for chaos provider."""
 
     error_probability: float = 0.3
-    error_types: list[int] = [429, 500, 502, 503]
+    error_types: list[int] = Field(default=[429, 500, 502, 503], min_length=1)
     retry_after: int = 2
     seed: int | None = None
     corrupt_tool_call_probability: float = 0.1
@@ -41,11 +41,17 @@ class ChaosConfig(BaseModel):
     def from_env(cls) -> "ChaosConfig":
         """Create config from environment variables."""
         seed_str = os.getenv("CHAOS_SEED")
+        error_type_tokens = [
+            token.strip()
+            for token in os.getenv("CHAOS_ERROR_TYPES", "429,500,502,503").split(",")
+            if token.strip()
+        ]
         return cls(
             error_probability=float(os.getenv("CHAOS_ERROR_PROBABILITY", "0.3")),
-            error_types=[
-                int(x.strip()) for x in os.getenv("CHAOS_ERROR_TYPES", "429,500,502,503").split(",")
-            ],
+            # Empty env values fall back to the default list instead of crashing on int("").
+            error_types=[int(token) for token in error_type_tokens]
+            if error_type_tokens
+            else [429, 500, 502, 503],
             retry_after=int(os.getenv("CHAOS_RETRY_AFTER", "2")),
             seed=int(seed_str) if seed_str else None,
             corrupt_tool_call_probability=float(
@@ -57,10 +63,16 @@ class ChaosConfig(BaseModel):
 class ChaosTransport(httpx.AsyncBaseTransport):
     """HTTP transport that randomly injects errors."""
 
-    def __init__(self, wrapped_transport: httpx.AsyncBaseTransport, config: ChaosConfig):
+    def __init__(
+        self,
+        wrapped_transport: httpx.AsyncBaseTransport,
+        config: ChaosConfig,
+        rng: random.Random | None = None,
+    ):
         self._wrapped = wrapped_transport
         self._config = config
-        self._rng = random.Random(config.seed)
+        # Share the owner's RNG when given so recoveries continue the sequence.
+        self._rng = rng if rng is not None else random.Random(config.seed)
 
     async def aclose(self) -> None:
         await self._wrapped.aclose()
@@ -107,9 +119,17 @@ class ChaosTransport(httpx.AsyncBaseTransport):
 class ChaosChatProvider:
     """Wrap a chat provider and inject chaos into its HTTP transport and streamed tool calls."""
 
-    def __init__(self, provider: ChatProvider, chaos_config: ChaosConfig | None = None):
+    def __init__(
+        self,
+        provider: ChatProvider,
+        chaos_config: ChaosConfig | None = None,
+        _rng: random.Random | None = None,
+    ):
         self._provider = provider
         self._chaos_config = chaos_config or ChaosConfig.from_env()
+        # One RNG per provider: transports and streams must not replay the same
+        # seeded sequence after a recovery or on every new stream.
+        self._rng = _rng if _rng is not None else random.Random(self._chaos_config.seed)
         self.name: str = provider.name
         self._monkey_patch_client()
 
@@ -125,7 +145,7 @@ class ChaosChatProvider:
         history: Sequence[Message],
     ) -> "ChaosStreamedMessage":
         base_stream = await self._provider.generate(system_prompt, tools, history)
-        return ChaosStreamedMessage(base_stream, self._chaos_config)
+        return ChaosStreamedMessage(base_stream, self._chaos_config, self._rng)
 
     def _monkey_patch_client(self):
         """
@@ -149,14 +169,14 @@ class ChaosChatProvider:
             # rate (0.3 -> 0.51 -> 0.66), quietly voiding the error budget a
             # chaos test is written against. Re-point it at our config instead.
             transport._config = self._chaos_config  # type: ignore[reportPrivateUsage]
-            transport._rng = random.Random(self._chaos_config.seed)  # type: ignore[reportPrivateUsage]
+            transport._rng = self._rng  # type: ignore[reportPrivateUsage]
             return
         if not isinstance(transport, httpx.AsyncBaseTransport):
             raise ChatProviderError(
                 "ChaosChatProvider only supports providers backed by httpx.AsyncBaseTransport"
             )
 
-        chaos_transport = ChaosTransport(transport, self._chaos_config)
+        chaos_transport = ChaosTransport(transport, self._chaos_config, self._rng)
         transport_owner._transport = chaos_transport  # type: ignore[reportPrivateUsage]
 
     def _find_transport_owner(self) -> Any:
@@ -207,16 +227,24 @@ class ChaosChatProvider:
         return recovered
 
     def with_thinking(self, effort: ThinkingEffort) -> "ChaosChatProvider":
-        return ChaosChatProvider(self._provider.with_thinking(effort), self._chaos_config)
+        return ChaosChatProvider(
+            self._provider.with_thinking(effort), self._chaos_config, self._rng
+        )
 
 
 class ChaosStreamedMessage:
     """Stream wrapper that injects chaos into tool calls."""
 
-    def __init__(self, wrapped: StreamedMessage, config: ChaosConfig):
+    def __init__(
+        self,
+        wrapped: StreamedMessage,
+        config: ChaosConfig,
+        rng: random.Random | None = None,
+    ):
         self._wrapped = wrapped
         self._config = config
-        self._rng = random.Random(config.seed)
+        # Reuse the provider RNG so each stream draws fresh random values.
+        self._rng = rng if rng is not None else random.Random(config.seed)
         self._iterator = wrapped.__aiter__()
 
     async def aclose(self) -> None:
