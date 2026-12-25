@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -201,8 +202,12 @@ async def run_soul(
     """
     wire = Wire(file_backend=wire_file)
     wire_token = _current_wire.set(wire)
-    previous_active_wire = _active_wire
-    _set_active_wire(wire)
+    # Only a root turn is visible through get_active_wire(). A subagent turn
+    # used to overwrite the process-wide handle with its own wire and then
+    # silently clear it on exit (the restore was skipped because the handle no
+    # longer matched), leaving no active wire while the root turn was still
+    # streaming.
+    _register_active_wire(wire, root=runtime is None or runtime.role == "root")
 
     logger.debug("Starting UI loop with function: {ui_loop_fn}", ui_loop_fn=ui_loop_fn)
     ui_task = asyncio.create_task(ui_loop_fn(wire))
@@ -221,8 +226,10 @@ async def run_soul(
     # cancel-watch tasks were left running as orphans, the wire was never shut
     # down or joined, and the _current_wire token was never reset.
     try:
-        await asyncio.wait(
-            [soul_task, cancel_event_task],
+        # The UI loop is part of the wait: a consumer that dies mid-turn used to
+        # leave the soul running with nobody reading its wire.
+        done, _ = await asyncio.wait(
+            [soul_task, cancel_event_task, ui_task],
             return_when=asyncio.FIRST_COMPLETED,
         )
 
@@ -232,7 +239,20 @@ async def run_soul(
             try:
                 await soul_task
             except asyncio.CancelledError:
+                # We cancelled the soul on purpose; that is the requested
+                # outcome. A CancelledError on *us* instead means the caller is
+                # tearing run_soul down and must see its own cancellation.
+                if _current_task_is_being_cancelled():
+                    raise
                 raise RunCancelled from None
+            raise RunCancelled from None
+        elif ui_task in done and not soul_task.done():
+            # The UI loop stopped while the soul was still working.
+            ui_exc = None if ui_task.cancelled() else ui_task.exception()
+            logger.error("UI loop stopped before the soul run finished")
+            if ui_exc is not None:
+                raise ui_exc
+            raise RuntimeError("UI loop stopped before the soul run finished")
         else:
             assert soul_task.done()  # either stop event is set or the run task is done
             cancel_event_task.cancel()
@@ -240,65 +260,113 @@ async def run_soul(
                 await cancel_event_task
             soul_task.result()  # this will raise if any exception was raised in the run task
     finally:
-        # Anything still running is running because we are leaving early —
-        # an outer cancellation, or an exception from the branch above.
-        for task in (soul_task, cancel_event_task):
-            if not task.done():
-                task.cancel()
+        ui_failure: BaseException | None = None
+        try:
+            # Anything still running is running because we are leaving early —
+            # an outer cancellation, or an exception from the branch above.
+            for task in (soul_task, cancel_event_task):
+                if not task.done():
+                    task.cancel()
+            # Await both even when one of them fails: a single CancelledError
+            # escaping here used to skip wire shutdown and leave the other task
+            # running as an orphan.
+            await asyncio.gather(soul_task, cancel_event_task, return_exceptions=True)
+            notification_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await notification_task
+            try:
+                await _deliver_notifications_to_wire_once(runtime, wire)
+            except Exception:
+                logger.exception("Failed to flush notifications to wire during shutdown")
+            logger.debug("Shutting down the UI loop")
+            # shutting down the wire should break the UI loop
+            wire.shutdown()
+            await wire.join()
+            try:
+                await asyncio.wait_for(ui_task, timeout=0.5)
+            except QueueShutDown:
+                logger.debug("UI loop shut down")
+            except TimeoutError:
+                # wait_for cancels ui_task internally on timeout, but the
+                # cancellation handlers haven't been drained yet. Explicitly
+                # cancel and await to avoid 'Task was destroyed but it is
+                # pending!' warnings and to let cleanup complete.
+                ui_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        notification_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await notification_task
-        try:
-            await _deliver_notifications_to_wire_once(runtime, wire)
-        except Exception:
-            logger.exception("Failed to flush notifications to wire during shutdown")
-        logger.debug("Shutting down the UI loop")
-        # shutting down the wire should break the UI loop
-        wire.shutdown()
-        await wire.join()
-        try:
-            await asyncio.wait_for(ui_task, timeout=0.5)
-        except QueueShutDown:
-            logger.debug("UI loop shut down")
-        except TimeoutError:
-            # wait_for cancels ui_task internally on timeout, but the
-            # cancellation handlers haven't been drained yet. Explicitly
-            # cancel and await to avoid 'Task was destroyed but it is
-            # pending!' warnings and to let cleanup complete.
-            ui_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await ui_task
-            logger.warning("UI loop timed out, cancelled")
-        except Exception:
-            logger.exception("UI loop raised during shutdown")
+                    await ui_task
+                logger.warning("UI loop timed out, cancelled")
+            except asyncio.CancelledError:
+                if _current_task_is_being_cancelled():
+                    raise
+                # The UI loop itself was cancelled.
+            except Exception as exc:
+                # Log now and surface it after cleanup: the UI loop failing is a
+                # real failure, not something to swallow in a shutdown handler.
+                logger.exception("UI loop raised during shutdown")
+                ui_failure = exc
         finally:
             _current_wire.reset(wire_token)
-            if _active_wire is wire:
-                _set_active_wire(previous_active_wire)
+            _unregister_active_wire(wire)
+        # Re-raise a UI-loop failure only when we are not already unwinding with
+        # an exception (the same failure may have been raised from the try above).
+        if ui_failure is not None and sys.exc_info()[1] is None:
+            raise ui_failure
 
 
 _current_wire = ContextVar[Wire | None]("current_wire", default=None)
 
-_active_wire: Wire | None = None
-"""Process-wide handle to the wire of the currently running turn.
+_active_wires: list[tuple[Wire, bool]] = []
+"""Process-wide registry of the wires of running turns: ``(wire, is_root)``.
 
 Unlike the `_current_wire` ContextVar — visible only inside the run task's
 own context — this is reachable from sibling tasks such as the wire
 server's message dispatch, which needs the live wire to flush the merge
 buffer before a client replays history (see the `prepare_replay` handler).
+
+A stack/scalar handle cannot model overlapping turns: subagents run their own
+`run_soul` inside a root turn, and registering the second wire used to hide
+the root's wire (and its exit then cleared the handle entirely). Each turn
+registers its own entry and removes exactly that entry on exit.
 """
 
 
-def get_active_wire() -> Wire | None:
-    """The wire of the turn currently running in this process, if any."""
-    return _active_wire
+_active_wire: Wire | None = None
+"""Newest root-turn wire (single-handle view kept in sync with the registry)."""
 
 
-def _set_active_wire(wire: Wire | None) -> None:
+def _register_active_wire(wire: Wire, *, root: bool = True) -> None:
     global _active_wire
-    _active_wire = wire
+    _active_wires.append((wire, root))
+    if root:
+        _active_wire = wire
+
+
+def _unregister_active_wire(wire: Wire) -> None:
+    global _active_wire
+    for index in range(len(_active_wires) - 1, -1, -1):
+        if _active_wires[index][0] is wire:
+            del _active_wires[index]
+            break
+    for active, is_root in reversed(_active_wires):
+        if is_root:
+            _active_wire = active
+            return
+    _active_wire = None
+
+
+def _current_task_is_being_cancelled() -> bool:
+    """True when the calling task has a pending cancellation request."""
+    task = asyncio.current_task()
+    cancelling = getattr(task, "cancelling", None)
+    return bool(cancelling()) if callable(cancelling) else False
+
+
+def get_active_wire() -> Wire | None:
+    """The wire of the root turn currently running in this process, if any."""
+    for wire, is_root in reversed(_active_wires):
+        if is_root:
+            return wire
+    return _active_wire
 
 
 def get_wire_or_none() -> Wire | None:

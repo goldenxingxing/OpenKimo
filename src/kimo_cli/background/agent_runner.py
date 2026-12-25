@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kimo_cli.approval_runtime import (
     ApprovalSource,
@@ -30,6 +30,26 @@ if TYPE_CHECKING:
 
 class _AgentStalledError(Exception):
     """Internal: subagent produced no output/wire progress past the kill threshold."""
+
+
+async def _cancel_and_wait(*tasks: asyncio.Task[Any] | None) -> None:
+    """Cancel and await ``tasks`` without swallowing our own cancellation.
+
+    ``contextlib.suppress(asyncio.CancelledError)`` around ``await task`` also
+    eats a cancellation delivered to *this* task, so a stopped agent runner kept
+    running its cleanup as if nothing happened. Gathering with
+    ``return_exceptions=True`` and re-raising it afterwards keeps the
+    inner tasks from failing the cleanup while preserving our cancellation.
+    """
+    pending = [task for task in tasks if task is not None and not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    current = asyncio.current_task()
+    cancelling = getattr(current, "cancelling", None)
+    if callable(cancelling) and cancelling() > 0:
+        raise asyncio.CancelledError
 
 
 def _file_marker(path: Path) -> tuple[int, int]:
@@ -112,35 +132,41 @@ class BackgroundAgentRunner:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
-                    core_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await core_task
+                    await _cancel_and_wait(core_task)
                     raise TimeoutError(
                         f"Agent task timed out after {self._timeout_s}s"
                     ) from asyncio.CancelledError()
             else:
                 done, _ = await asyncio.wait(supervised, return_when=asyncio.FIRST_COMPLETED)
 
-            if watchdog_task in done:
-                exc = watchdog_task.exception()
-                if not core_task.done():
-                    core_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await core_task
-                if isinstance(exc, _AgentStalledError):
-                    logger.warning(
-                        "Background agent task {id} stalled: {err}",
-                        id=self._task_id,
-                        err=exc,
-                    )
-                    self._runtime.subagent_store.update_instance(self._agent_id, status="failed")
-                    self._manager._mark_task_timed_out(self._task_id, str(exc))
-                    output.error(str(exc))
-                    return
-                if exc is not None:
-                    raise exc
-                raise RuntimeError("Background agent watchdog stopped unexpectedly")
-            await core_task
+            if core_task in done:
+                # The run itself finished (or failed); its own outcome is the
+                # result, even when the watchdog completed in the same tick.
+                await core_task
+            elif watchdog_task in done:
+                if core_task.done() and not core_task.cancelled() and core_task.exception() is None:
+                    # The run completed just before the wait result was assembled.
+                    await core_task
+                else:
+                    exc = watchdog_task.exception()
+                    await _cancel_and_wait(core_task)
+                    if isinstance(exc, _AgentStalledError):
+                        logger.warning(
+                            "Background agent task {id} stalled: {err}",
+                            id=self._task_id,
+                            err=exc,
+                        )
+                        self._runtime.subagent_store.update_instance(
+                            self._agent_id, status="failed"
+                        )
+                        self._manager._mark_task_timed_out(self._task_id, str(exc))
+                        output.error(str(exc))
+                        return
+                    if exc is not None:
+                        raise exc
+                    raise RuntimeError("Background agent watchdog stopped unexpectedly")
+            else:
+                await core_task
         except TimeoutError as exc:
             if isinstance(exc.__cause__, asyncio.CancelledError):
                 # Task-level timeout from wait_for (it raises TimeoutError from CancelledError)
@@ -185,20 +211,16 @@ class BackgroundAgentRunner:
             # finished propagating. If we let an exception in the cleanup
             # block skip the pop, the entry leaks forever.
             try:
-                if not core_task.done():
-                    core_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await core_task
-                watchdog_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await watchdog_task
-                for task in list(self._approval_update_tasks):
-                    task.cancel()
-                for task in list(self._approval_update_tasks):
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
+                # Stop new approval events first: a callback firing during cleanup
+                # would add a task after the drain below has already looked.
                 self._runtime.approval_runtime.unsubscribe(approval_subscription)
+                await _cancel_and_wait(core_task)
+                await _cancel_and_wait(watchdog_task)
                 self._runtime.approval_runtime.cancel_by_source("background_agent", self._task_id)
+                # Update tasks can be spawned while an in-flight callback runs;
+                # drain until the set is really empty.
+                while self._approval_update_tasks:
+                    await asyncio.gather(*list(self._approval_update_tasks), return_exceptions=True)
                 reset_current_approval_source(token)
             finally:
                 self._manager._live_agent_tasks.pop(self._task_id, None)
@@ -311,62 +333,114 @@ class BackgroundAgentRunner:
         warn_s = self._manager._config.agent_stall_warn_s
         kill_s = self._manager._config.agent_stall_kill_s
         prev: tuple[int, int, int, int] | None = None
-        last_progress = time.time()
+        # Idle time is measured on the monotonic clock: wall-clock jumps used to
+        # turn a quiet task into a killed one.
+        last_progress = time.monotonic()
+        last_progress_wall = time.time()
+        # Last ``runtime.last_progress_at`` this loop accounted for. A newer value
+        # was written by someone else (TaskOutput reset_watchdog=true) and must
+        # move the local baseline forward too.
+        persisted_progress: float | None = None
 
         while True:
             await asyncio.sleep(interval_s)
             marker = _file_marker(output_path) + _file_marker(wire_path)
-            now = time.time()
+            now = time.monotonic()
             runtime = self._manager.store.read_runtime(self._task_id)
             if runtime.status in {"completed", "failed", "killed", "lost"}:
                 return
 
             store = self._manager.store
+            current_persisted = runtime.last_progress_at
+            if current_persisted != persisted_progress:
+                if (
+                    persisted_progress is not None
+                    and current_persisted is not None
+                    and current_persisted > persisted_progress
+                ):
+                    logger.debug(
+                        "Stall watchdog adopted external progress reset for task {id}",
+                        id=self._task_id,
+                    )
+                    last_progress = now
+                    last_progress_wall = current_persisted
+                    prev = marker
+                persisted_progress = current_persisted
+
             if prev is None or marker != prev:
                 prev = marker
                 last_progress = now
+                last_progress_wall = time.time()
                 with store._runtime_lock(self._task_id):
                     runtime = store.read_runtime(self._task_id)
+                    if runtime.status in {"completed", "failed", "killed", "lost"}:
+                        return
                     changed = False
-                    if runtime.last_progress_at != now:
-                        runtime.last_progress_at = now
+                    if runtime.last_progress_at != last_progress_wall:
+                        runtime.last_progress_at = last_progress_wall
                         changed = True
                     if runtime.stalled_at is not None:
                         runtime.stalled_at = None
                         runtime.stall_diagnostics = None
                         changed = True
                     if changed:
-                        runtime.updated_at = now
+                        runtime.updated_at = last_progress_wall
                         store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
+                    persisted_progress = runtime.last_progress_at
                 continue
 
             if runtime.status == "awaiting_approval":
                 last_progress = now
+                last_progress_wall = time.time()
+                persisted_progress = current_persisted
                 with store._runtime_lock(self._task_id):
                     runtime = store.read_runtime(self._task_id)
-                    if runtime.stalled_at is not None or runtime.stall_diagnostics is not None:
+                    if runtime.status == "awaiting_approval" and (
+                        runtime.stalled_at is not None or runtime.stall_diagnostics is not None
+                    ):
                         runtime.stalled_at = None
                         runtime.stall_diagnostics = None
-                        runtime.updated_at = now
+                        runtime.updated_at = last_progress_wall
                         store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
                 continue
 
             idle_s = now - last_progress
-            if idle_s >= warn_s:
-                with store._runtime_lock(self._task_id):
-                    runtime = store.read_runtime(self._task_id)
-                    if runtime.stalled_at is None:
-                        runtime.stalled_at = now
-                        runtime.stall_diagnostics = {
-                            "idle_s": round(idle_s, 1),
-                            "elapsed_s": round(now - (runtime.started_at or now), 1),
-                            "last_progress_at": last_progress,
-                            "output_size_bytes": marker[1] + marker[3],
-                            "log_tail": _read_output_tail(output_path),
-                        }
-                        runtime.updated_at = now
+            if idle_s < warn_s:
+                continue
+
+            # Decide under the runtime lock: the status read above may be stale,
+            # and marking a task stalled (or killing it) after it moved to
+            # awaiting_approval/terminal would fight the status writer.
+            kill = False
+            with store._runtime_lock(self._task_id):
+                runtime = store.read_runtime(self._task_id)
+                if runtime.status == "awaiting_approval":
+                    # Waiting for a human is not a stall; pause the idle clock.
+                    last_progress = now
+                    last_progress_wall = time.time()
+                    persisted_progress = runtime.last_progress_at
+                    if runtime.stalled_at is not None or runtime.stall_diagnostics is not None:
+                        runtime.stalled_at = None
+                        runtime.stall_diagnostics = None
+                        runtime.updated_at = last_progress_wall
                         store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
-            if idle_s >= kill_s:
+                    continue
+                if runtime.status in {"completed", "failed", "killed", "lost"}:
+                    return
+                stalled_now = time.time()
+                if runtime.stalled_at is None:
+                    runtime.stalled_at = stalled_now
+                    runtime.stall_diagnostics = {
+                        "idle_s": round(idle_s, 1),
+                        "elapsed_s": round(stalled_now - (runtime.started_at or stalled_now), 1),
+                        "last_progress_at": last_progress_wall,
+                        "output_size_bytes": marker[1] + marker[3],
+                        "log_tail": _read_output_tail(output_path),
+                    }
+                    runtime.updated_at = stalled_now
+                    store.write_runtime(self._task_id, runtime, fsync=False, _lock_held=True)
+                kill = idle_s >= kill_s
+            if kill:
                 raise _AgentStalledError(
                     f"Agent task stalled: no output/wire progress for {int(idle_s)}s; "
                     f"terminated by no-progress watchdog after {kill_s:.0f}s"

@@ -28,6 +28,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type { BundledLanguage, ShikiTransformer } from "shiki";
 
 type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
@@ -44,11 +45,12 @@ const CodeBlockContext = createContext<CodeBlockContextType>({
   code: "",
 });
 
-// Detect and strip prefixed line numbers coming from tools like ReadFile (cat -n style)
+// Detect and strip prefixed line numbers coming from tools like ReadFile (cat -n style).
+// Only tab / multiple-space prefixes count: a single colon ("12: value") is
+// ordinary YAML/text content, not a line-number gutter.
 const LINE_NO_PATTERNS: RegExp[] = [
   /^\s{0,6}(\d+)\t/, // e.g. "     4\timport ..."
   /^\s{0,6}(\d+)\s{2,}/, // e.g. "     4    import ..."
-  /^\s*(\d+):\s/, // e.g. "12: import ..."
 ];
 
 const HIGHLIGHT_CACHE_LIMIT = 50;
@@ -94,7 +96,12 @@ let shikiModulePromise: Promise<ShikiModule> | null = null;
 
 const loadShikiModule = async (): Promise<ShikiModule> => {
   if (!shikiModulePromise) {
-    shikiModulePromise = import("shiki");
+    shikiModulePromise = import("shiki").catch((error: unknown) => {
+      // A failed chunk load must not be cached forever: drop the rejected
+      // promise so the next render can retry the import.
+      shikiModulePromise = null;
+      throw error;
+    });
   }
   return shikiModulePromise;
 };
@@ -108,15 +115,15 @@ const isBundledLanguage = (
 // Cache avoids async highlight reflows that can transiently measure as 0 height.
 const highlightCache = new Map<string, HighlightCacheEntry>();
 
-function getHighlightCacheKey(
+export function getHighlightCacheKey(
   code: string,
   language: string,
   showLineNumbers: boolean,
   lineNumbers?: number[],
 ): string {
-  const lineKey = lineNumbers
-    ? `${lineNumbers[0] ?? 0}:${lineNumbers.length}`
-    : "none";
+  // The whole sequence is part of the key: two different numberings of the
+  // same code produce different HTML.
+  const lineKey = lineNumbers ? lineNumbers.join(",") : "none";
   return `${language}|${showLineNumbers ? "lines" : "plain"}|${lineKey}|${code}`;
 }
 
@@ -182,12 +189,16 @@ export function sanitizeCodeForLineNumbers(raw: string): {
 
   const re = LINE_NO_PATTERNS[bestIdx]!;
 
-  // Numeric prefixes must form a consecutive sequence (+1 per non-empty line),
-  // so tables/YAML like "12: a, 14: b" or "10: x, 20: y" are left untouched.
+  // Numeric prefixes must cover every non-empty line and form a consecutive
+  // sequence (+1 per non-empty line), so tables/YAML like "10: x, 20: y" or a
+  // list with unnumbered continuation lines are left untouched.
   const matchedNumbers: number[] = [];
   for (const { l } of nonEmpty) {
     const m = l.match(re);
-    if (m) matchedNumbers.push(Number.parseInt(m[1]!, 10));
+    if (!m) return { code: text, hadLineNumbers: false };
+    const n = Number.parseInt(m[1]!, 10);
+    if (Number.isNaN(n)) return { code: text, hadLineNumbers: false };
+    matchedNumbers.push(n);
   }
   for (let i = 1; i < matchedNumbers.length; i++) {
     if (matchedNumbers[i] !== matchedNumbers[i - 1]! + 1) {
@@ -197,18 +208,16 @@ export function sanitizeCodeForLineNumbers(raw: string): {
 
   // Find the first matched line to infer the base number
   let firstIdx = -1;
-  let firstNum = 1;
+  let firstNum = matchedNumbers[0]!;
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i]?.match(re);
     if (m) {
       firstIdx = i;
-      firstNum = Number.parseInt(m[1]!, 10) || 1;
+      firstNum = Number.parseInt(m[1]!, 10);
       break;
     }
   }
-  const numbers: number[] = new Array(lines.length)
-    .fill(0)
-    .map((_, i) => Math.max(1, firstIdx >= 0 ? firstNum + (i - firstIdx) : i + 1));
+  const numbers: number[] = lines.map((_, i) => firstNum + (i - firstIdx));
 
   const stripped = lines.map((l) => l.replace(re, "")).join("\n");
   return { code: stripped, hadLineNumbers: true, numbers };
@@ -502,6 +511,16 @@ export const CodeBlockCopyButton = ({
 }: CodeBlockCopyButtonProps) => {
   const [isCopied, setIsCopied] = useState(false);
   const { code } = useContext(CodeBlockContext);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const copyToClipboard = async () => {
     if (typeof window === "undefined" || !navigator?.clipboard?.writeText) {
@@ -513,7 +532,15 @@ export const CodeBlockCopyButton = ({
       await navigator.clipboard.writeText(code);
       setIsCopied(true);
       onCopy?.();
-      setTimeout(() => setIsCopied(false), timeout);
+      // A second click restarts the window instead of letting the first
+      // timer flip the icon back early.
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setIsCopied(false);
+      }, timeout);
     } catch (error) {
       onError?.(error as Error);
     }
@@ -627,6 +654,26 @@ export const CodeBlockPreviewButton = ({
   ...props
 }: CodeBlockPreviewButtonProps) => {
   const { code } = useContext(CodeBlockContext);
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+
+  const closePreview = useCallback(() => {
+    setIsPreviewOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!isPreviewOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closePreview();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [isPreviewOpen, closePreview]);
 
   const handlePreview = () => {
     if (typeof window === "undefined") {
@@ -635,34 +682,7 @@ export const CodeBlockPreviewButton = ({
     }
 
     try {
-      // The previewed document must not share the app's origin. A blob URL is
-      // same-origin with the page that created it, so the previewed HTML —
-      // which came from a model or a fetched file — could read the app's
-      // localStorage and cookies. A frame without `allow-same-origin` runs in
-      // an opaque origin, so scripts inside it cannot reach the app.
-      const frame = document.createElement("iframe");
-      frame.setAttribute("sandbox", "allow-scripts");
-      frame.setAttribute("title", "HTML preview");
-      frame.style.position = "fixed";
-      frame.style.inset = "0";
-      frame.style.width = "100vw";
-      frame.style.height = "100vh";
-      frame.style.border = "0";
-      frame.style.zIndex = "2147483647";
-      frame.style.background = "#fff";
-      frame.srcdoc = code;
-
-      const close = () => {
-        frame.remove();
-        window.removeEventListener("keydown", onKeyDown);
-      };
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          close();
-        }
-      };
-      window.addEventListener("keydown", onKeyDown);
-      document.body.appendChild(frame);
+      setIsPreviewOpen(true);
       onPreview?.();
     } catch (error) {
       const err =
@@ -671,23 +691,62 @@ export const CodeBlockPreviewButton = ({
     }
   };
 
+  // The previewed document must not share the app's origin. A blob URL is
+  // same-origin with the page that created it, so the previewed HTML —
+  // which came from a model or a fetched file — could read the app's
+  // localStorage and cookies. A frame without `allow-same-origin` runs in
+  // an opaque origin, so scripts inside it cannot reach the app.
+  //
+  // Rendered through a portal so it is owned by React: mounted on open, removed
+  // on close or unmount, with an always-clickable Close button on top.
+  const previewOverlay =
+    isPreviewOpen && typeof document !== "undefined"
+      ? createPortal(
+          <div
+            className="fixed inset-0 z-[2147483646] bg-black/40"
+            data-testid="code-block-preview-overlay"
+          >
+            <iframe
+              sandbox="allow-scripts"
+              title="HTML preview"
+              srcDoc={code}
+              className="fixed inset-0 z-[2147483646] h-full w-full border-0 bg-white"
+            />
+            <div className="fixed top-3 right-3 z-[2147483647] flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={closePreview}
+              >
+                Close preview
+              </Button>
+            </div>
+          </div>,
+          document.body,
+        )
+      : null;
+
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button
-          ref={ref}
-          className={cn("shrink-0", className)}
-          onClick={handlePreview}
-          size="icon-xs"
-          variant="ghost"
-          {...props}
-        >
-          {children ?? <ExternalLinkIcon className="size-3.5" />}
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent className="px-1.5 py-0.5">
-        <p className="text-[12px]">{tooltip}</p>
-      </TooltipContent>
-    </Tooltip>
+    <>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            ref={ref}
+            className={cn("shrink-0", className)}
+            onClick={handlePreview}
+            size="icon-xs"
+            variant="ghost"
+            {...props}
+          >
+            {children ?? <ExternalLinkIcon className="size-3.5" />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent className="px-1.5 py-0.5">
+          <p className="text-[12px]">{tooltip}</p>
+        </TooltipContent>
+      </Tooltip>
+      {previewOverlay}
+    </>
   );
 };

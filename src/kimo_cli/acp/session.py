@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from contextvars import ContextVar
+from typing import Any
 
 import acp
 import streamingjson  # type: ignore[reportMissingTypeStubs]
@@ -65,7 +66,9 @@ def get_current_acp_tool_call_id_or_none() -> str | None:
     tool_call = get_current_tool_call_or_none()
     if tool_call is None:
         return None
-    state = turn_state.tool_calls.get(tool_call.id)
+    state = turn_state.first_active(tool_call.id)
+    if state is None:
+        state = turn_state.tool_calls.get(tool_call.id)
     return state.acp_tool_call_id if state is not None else None
 
 
@@ -103,7 +106,14 @@ class _TurnState:
         self.id = str(uuid.uuid4())
         """Unique ID for the turn."""
         self.tool_calls: dict[str, _ToolCallState] = {}
-        """Map of tool call ID (LLM-side ID) to its active tool call state."""
+        """Map of tool call ID (LLM-side ID) to its most recent active state."""
+        self._active_tool_calls: dict[str, list[_ToolCallState]] = {}
+        """Active states per LLM-side ID in creation order.
+
+        Models reuse one tool call ID across steps. Keying state only by the
+        LLM-side ID let a later call overwrite an earlier call that had not
+        produced its result yet, so the earlier result could never be matched.
+        """
         self.tool_call_occurrences: dict[str, int] = {}
         self.last_tool_call: _ToolCallState | None = None
         self.cancel_event = asyncio.Event()
@@ -115,8 +125,35 @@ class _TurnState:
         if occurrence > 1:
             acp_id = f"{acp_id}/{occurrence}"
         state = _ToolCallState(tool_call, acp_id)
+        self._active_tool_calls.setdefault(tool_call.id, []).append(state)
         self.tool_calls[tool_call.id] = state
         self.last_tool_call = state
+        return state
+
+    def first_active(self, llm_tool_call_id: str) -> _ToolCallState | None:
+        """Oldest still-unresolved call with this LLM-side ID (FIFO)."""
+        states = self._active_tool_calls.get(llm_tool_call_id)
+        return states[0] if states else None
+
+    def latest_active(self, llm_tool_call_id: str) -> _ToolCallState | None:
+        """Newest still-unresolved call with this LLM-side ID."""
+        states = self._active_tool_calls.get(llm_tool_call_id)
+        return states[-1] if states else None
+
+    def pop_active(self, llm_tool_call_id: str) -> _ToolCallState | None:
+        """Resolve the oldest still-unresolved call with this LLM-side ID."""
+        states = self._active_tool_calls.get(llm_tool_call_id)
+        if not states:
+            return None
+        state = states.pop(0)
+        if states:
+            self.tool_calls[llm_tool_call_id] = states[-1]
+        else:
+            self._active_tool_calls.pop(llm_tool_call_id, None)
+            if self.tool_calls.get(llm_tool_call_id) is state:
+                self.tool_calls.pop(llm_tool_call_id, None)
+        if self.last_tool_call is state:
+            self.last_tool_call = states[-1] if states else None
         return state
 
 
@@ -145,6 +182,7 @@ class ACPSession:
         self._kaos = kaos
         self._turn_state: _TurnState | None = None
         self._closed = False
+        self._prompt_task: asyncio.Task[Any] | None = None
 
         # Background follow-up: armed only after the user has driven a turn on
         # this session, so loading a session with old notifications pending
@@ -170,6 +208,20 @@ class ACPSession:
         if self._closed:
             return
         self._closed = True
+        # Stop a foreground prompt before releasing the CLI: leaving it awaiting
+        # the model across _cli.close() runs it against a torn-down runtime.
+        if self._turn_state is not None:
+            self._turn_state.cancel_event.set()
+        prompt_task = self._prompt_task
+        self._prompt_task = None
+        if (
+            prompt_task is not None
+            and prompt_task is not asyncio.current_task()
+            and not prompt_task.done()
+        ):
+            prompt_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await prompt_task
         followup_task = self._followup_task
         self._followup_task = None
         if followup_task is not None and not followup_task.done():
@@ -192,6 +244,8 @@ class ACPSession:
             return False
 
     async def prompt(self, prompt: list[ACPContentBlock]) -> acp.PromptResponse:
+        if self._closed:
+            raise acp.RequestError.internal_error({"error": "Session is closed"})
         if self._turn_state is not None:
             # A follow-up turn can be in flight. Overwriting the state would
             # swap the cancel event and turn id out from under it and trip the
@@ -201,6 +255,7 @@ class ACPSession:
             )
         user_input = acp_blocks_to_content_parts(prompt)
         self._turn_state = _TurnState()
+        self._prompt_task = asyncio.current_task()
         token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
         self._followup_armed = True
@@ -209,7 +264,8 @@ class ACPSession:
         self._followup_failures = 0
         self._followup_disabled = False
         try:
-            await self._pump_turn(self._cli.run(user_input, self._turn_state.cancel_event))
+            async with aclosing(self._cli.run(user_input, self._turn_state.cancel_event)) as msgs:
+                await self._pump_turn(msgs)
         except LLMNotSet as e:
             logger.exception("LLM not set:")
             raise acp.RequestError.auth_required() from e
@@ -236,6 +292,8 @@ class ACPSession:
             raise acp.RequestError.internal_error({"error": str(e)}) from e
         finally:
             self._turn_state = None
+            if self._prompt_task is asyncio.current_task():
+                self._prompt_task = None
             if kaos_token is not None:
                 reset_current_kaos(kaos_token)
             _current_turn_state.reset(token)
@@ -245,8 +303,13 @@ class ACPSession:
         """Forward one turn's wire messages to the client.
 
         Shared by `prompt` and the background follow-up turn so both stream
-        exactly the same way.
+        exactly the same way. The generator is always closed — even when the
+        client goes away mid-stream — so the run task does not leak.
         """
+        async with aclosing(msgs):
+            await self._forward_messages(msgs)
+
+    async def _forward_messages(self, msgs: AsyncGenerator[WireMessage, None]) -> None:
         async for msg in msgs:
             match msg:
                 case TurnBegin():
@@ -486,9 +549,10 @@ class ACPSession:
         token = _current_turn_state.set(self._turn_state)
         kaos_token = set_current_kaos(self._kaos) if self._kaos is not None else None
         try:
-            await self._pump_turn(
+            async with aclosing(
                 self._cli.run(self._FOLLOWUP_PROMPT, self._turn_state.cancel_event)
-            )
+            ) as msgs:
+                await self._pump_turn(msgs)
         except RunCancelled:
             logger.info("Background follow-up turn cancelled")
         finally:
@@ -586,9 +650,18 @@ class ACPSession:
     async def _send_tool_call_part(self, part: ToolCallPart):
         """Send tool call part (streaming arguments)."""
         assert self._turn_state is not None
-        state = (
-            self._turn_state.tool_calls.get(part.tool_call_id) if part.tool_call_id else None
-        ) or self._turn_state.last_tool_call
+        if part.tool_call_id:
+            # An explicit ID must match a live call. Falling back to the most
+            # recent call on a miss attributed another call's fragments to it.
+            state = self._turn_state.latest_active(part.tool_call_id)
+            if state is None:
+                logger.warning(
+                    "Dropping streamed arguments for unknown tool call: {id}",
+                    id=part.tool_call_id,
+                )
+                return
+        else:
+            state = self._turn_state.last_tool_call
         if not self._id or not self._conn or not part.arguments_part or state is None:
             return
 
@@ -621,7 +694,7 @@ class ACPSession:
 
         tool_ret = result.return_value
 
-        state = self._turn_state.tool_calls.pop(result.tool_call_id, None)
+        state = self._turn_state.pop_active(result.tool_call_id)
         if state is None:
             logger.warning("Tool call not found: {id}", id=result.tool_call_id)
             return
@@ -651,8 +724,18 @@ class ACPSession:
             request.resolve("reject")
             return
 
-        state = self._turn_state.tool_calls.get(request.tool_call_id, None)
-        if state is None:
+        state = self._turn_state.first_active(request.tool_call_id)
+        if state is not None:
+            acp_tool_call_id = state.acp_tool_call_id
+            title = state.get_title()
+        elif request.source_kind == "background_agent":
+            # Approvals raised by background agents reach the root session's
+            # wire without a local tool call state. Rejecting them here made
+            # every background action fail without ever asking the user.
+            acp_tool_call_id = request.tool_call_id or request.id
+            origin = request.source_description or request.subagent_type or "background agent"
+            title = f"{origin}: {request.action}"
+        else:
             logger.warning("Tool call not found: {id}", id=request.tool_call_id)
             request.resolve("reject")
             return
@@ -679,33 +762,55 @@ class ACPSession:
                     )
                 )
 
-            # Send permission request and wait for response
+            # Send permission request and wait for response. Stop (reject) if
+            # the turn is cancelled while the user is deciding.
             logger.debug("Requesting permission for action: {action}", action=request.action)
-            response = await self._conn.request_permission(
-                [
-                    acp.schema.PermissionOption(
-                        option_id="approve",
-                        name="Approve once",
-                        kind="allow_once",
+            permission_task: asyncio.Task[Any] = asyncio.create_task(
+                self._conn.request_permission(
+                    [
+                        acp.schema.PermissionOption(
+                            option_id="approve",
+                            name="Approve once",
+                            kind="allow_once",
+                        ),
+                        acp.schema.PermissionOption(
+                            option_id="approve_for_session",
+                            name="Approve for this session",
+                            kind="allow_always",
+                        ),
+                        acp.schema.PermissionOption(
+                            option_id="reject",
+                            name="Reject",
+                            kind="reject_once",
+                        ),
+                    ],
+                    self._id,
+                    acp.schema.ToolCallUpdate(
+                        tool_call_id=acp_tool_call_id,
+                        title=title,
+                        content=content,
                     ),
-                    acp.schema.PermissionOption(
-                        option_id="approve_for_session",
-                        name="Approve for this session",
-                        kind="allow_always",
-                    ),
-                    acp.schema.PermissionOption(
-                        option_id="reject",
-                        name="Reject",
-                        kind="reject_once",
-                    ),
-                ],
-                self._id,
-                acp.schema.ToolCallUpdate(
-                    tool_call_id=state.acp_tool_call_id,
-                    title=state.get_title(),
-                    content=content,
-                ),
+                )
             )
+            cancel_task = asyncio.create_task(self._turn_state.cancel_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {permission_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await cancel_task
+                if not permission_task.done():
+                    permission_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await permission_task
+            if permission_task not in done or permission_task.cancelled():
+                logger.debug("Permission request cancelled for: {action}", action=request.action)
+                request.resolve("reject")
+                return
+            response = permission_task.result()
             logger.debug("Received permission response: {response}", response=response)
 
             # Process the outcome

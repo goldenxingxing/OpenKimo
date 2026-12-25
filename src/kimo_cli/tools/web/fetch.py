@@ -6,7 +6,7 @@ import socket
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast, override
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 import trafilatura
@@ -32,6 +32,8 @@ _BLOCKED_HOSTS = {
 # bounding what we accumulate here also bounds gzip inflation.
 MAX_FETCH_BYTES = 5 * 1024 * 1024
 _FETCH_CHUNK_SIZE = 64 * 1024
+_MAX_REDIRECTS = 5
+_ALLOWED_SCHEMES = ("http", "https")
 
 
 # Always blocked, even when KIMO_FETCH_ALLOW_PRIVATE_IPS is enabled.
@@ -99,6 +101,27 @@ def _is_blocked_ip(
     return any(ip in network for network in _BLOCKED_PRIVATE_NETWORKS)
 
 
+def _parse_http_target(url: str) -> tuple[str, str, int] | None:
+    """Validate scheme/port of an http(s) URL and return ``(scheme, host, port)``."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        return None
+    host = parsed.hostname or ""
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        # Out-of-range or non-numeric port.
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    elif not 1 <= port <= 65535:
+        return None
+    return scheme, host, port
+
+
 def _is_safe_url(url: str) -> bool:
     """Check if a URL is safe to fetch (not SSRF-prone).
 
@@ -107,10 +130,10 @@ def _is_safe_url(url: str) -> bool:
     pin addresses onto; the two call sites stay independently patchable.
     """
     try:
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        if not host:
+        target = _parse_http_target(url)
+        if target is None:
             return False
+        _, host, port = target
         # Block localhost and private IPs
         if host.lower() in _BLOCKED_HOSTS:
             return False
@@ -121,7 +144,7 @@ def _is_safe_url(url: str) -> bool:
         except ValueError:
             # Not an IP, check DNS resolution
             try:
-                addr = socket.getaddrinfo(host, parsed.port or 80)
+                addr = socket.getaddrinfo(host, port)
                 if not addr:
                     return False
                 for _, _, _, _, sockaddr in addr:
@@ -153,10 +176,10 @@ def _resolve_safe_addresses(
         ``(hostname, addresses)`` if the URL is safe to fetch, ``None`` otherwise.
     """
     try:
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        if not host:
+        target = _parse_http_target(url)
+        if target is None:
             return None
+        _, host, port = target
         if host.lower() in _BLOCKED_HOSTS:
             return None
         try:
@@ -167,7 +190,7 @@ def _resolve_safe_addresses(
             return host, [str(ip)]
         except ValueError:
             try:
-                addr = socket.getaddrinfo(host, parsed.port or 80)
+                addr = socket.getaddrinfo(host, port)
             except socket.gaierror:
                 # No addresses to pin: the caller reports a clear resolution error
                 # instead of letting the pinned resolver raise an internal OSError.
@@ -280,6 +303,23 @@ async def _read_response_text_bounded(response: Any) -> str:
     return (await response.text())[:MAX_FETCH_BYTES]
 
 
+def _host_resolver_rules(host: str, addresses: list[str]) -> str:
+    """Chromium ``--host-resolver-rules`` value pinning ``host`` to ``addresses``.
+
+    Chromium resolves names itself; passing the validated addresses makes the
+    browser connect to exactly the addresses that were checked, instead of
+    resolving the name again (DNS rebinding).
+    """
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        # An IP literal is already connected to directly.
+        return ""
+    return ", ".join(f"MAP {host} {address}" for address in addresses)
+
+
 async def _playwright_route_handler(route: Any) -> None:
     """Abort unsafe requests before they leave Chromium; continue safe ones."""
     request = getattr(route, "request", None)
@@ -310,62 +350,95 @@ class FetchURL(CallableTool2[Params]):
         # The resolved addresses are pinned onto the connector below so the name is
         # not resolved again at connect time (DNS rebinding).
         allow_private_ips = _allow_private_ips_from_env()
-        resolved = await asyncio.to_thread(
-            _resolve_safe_addresses,
-            params.url,
-            allow_private_ips=allow_private_ips,
-        )
-        if resolved is None:
-            return builder.error(
-                "URL blocked for security reasons (localhost/private IP)",
-                brief="Blocked URL",
-            )
-        host, addresses = resolved
-        if not addresses:
-            return builder.error(
-                f"Failed to resolve host '{host}'. The domain may be misspelled or unreachable.",
-                brief="Host resolution failed",
-            )
         resp_text: str | None = None
+        current_url = params.url
         try:
             # Fetching arbitrary web pages can take a while on large/slow sites.
             fetch_timeout = aiohttp.ClientTimeout(total=180, sock_read=60, sock_connect=15)
-            async with (
-                new_client_session(
-                    timeout=fetch_timeout,
-                    resolver=_PinnedResolver(host, addresses),
-                    trust_env=True,
-                ) as session,
-                session.get(
-                    params.url,
-                    headers=_BROWSER_HEADERS.copy(),
-                    allow_redirects=False,
-                ) as response,
-            ):
-                if response.status >= 400:
-                    logger.warning(
-                        "FetchURL HTTP error: status={status}, url={url}",
-                        status=response.status,
-                        url=params.url,
-                    )
-                    # Fallback to Playwright for 403 (bot detection)
-                    if response.status == 403:
-                        logger.info("FetchURL falling back to Playwright for {url}", url=params.url)
-                        return await FetchURL._fetch_with_playwright(params)
+            for hop in range(_MAX_REDIRECTS + 1):
+                # Re-validate and re-pin every hop: a redirect target is just as
+                # untrusted as the URL the model passed in.
+                resolved = await asyncio.to_thread(
+                    _resolve_safe_addresses,
+                    current_url,
+                    allow_private_ips=allow_private_ips,
+                )
+                if resolved is None:
                     return builder.error(
-                        (
-                            f"Failed to fetch URL. Status: {response.status}. "
-                            f"This may indicate the page is not accessible or the server is down."
-                        ),
-                        brief=f"HTTP {response.status} error",
+                        "URL blocked for security reasons (localhost/private IP)",
+                        brief="Blocked URL",
                     )
+                host, addresses = resolved
+                if not addresses:
+                    return builder.error(
+                        f"Failed to resolve host '{host}'. "
+                        "The domain may be misspelled or unreachable.",
+                        brief="Host resolution failed",
+                    )
+                async with (
+                    new_client_session(
+                        timeout=fetch_timeout,
+                        resolver=_PinnedResolver(host, addresses),
+                        trust_env=True,
+                    ) as session,
+                    session.get(
+                        current_url,
+                        headers=_BROWSER_HEADERS.copy(),
+                        allow_redirects=False,
+                    ) as response,
+                ):
+                    if 300 <= response.status < 400:
+                        location = response.headers.get(aiohttp.hdrs.LOCATION, "").strip()
+                        if not location:
+                            return builder.error(
+                                f"Failed to fetch URL. Status: {response.status} redirect "
+                                "without a Location header.",
+                                brief=f"HTTP {response.status} redirect",
+                            )
+                        if hop >= _MAX_REDIRECTS:
+                            return builder.error(
+                                f"Failed to fetch URL: too many redirects (last status "
+                                f"{response.status}, last target: {current_url}).",
+                                brief="Too many redirects",
+                            )
+                        next_url = urljoin(current_url, location)
+                        logger.info(
+                            "FetchURL following redirect: status={status}, from={src}, to={dst}",
+                            status=response.status,
+                            src=current_url,
+                            dst=next_url,
+                        )
+                        current_url = next_url
+                        continue
 
-                resp_text = await _read_response_text_bounded(response)
+                    if response.status >= 400:
+                        logger.warning(
+                            "FetchURL HTTP error: status={status}, url={url}",
+                            status=response.status,
+                            url=current_url,
+                        )
+                        # Fallback to Playwright for 403 (bot detection)
+                        if response.status == 403:
+                            logger.info(
+                                "FetchURL falling back to Playwright for {url}", url=current_url
+                            )
+                            return await FetchURL._fetch_with_playwright(Params(url=current_url))
+                        return builder.error(
+                            (
+                                f"Failed to fetch URL. Status: {response.status}. "
+                                "This may indicate the page is not accessible or the "
+                                "server is down."
+                            ),
+                            brief=f"HTTP {response.status} error",
+                        )
 
-                content_type = response.headers.get(aiohttp.hdrs.CONTENT_TYPE, "").lower()
-                if content_type.startswith(("text/plain", "text/markdown")):
-                    builder.write(resp_text)
-                    return builder.ok("The returned content is the full content of the page.")
+                    resp_text = await _read_response_text_bounded(response)
+
+                    content_type = response.headers.get(aiohttp.hdrs.CONTENT_TYPE, "").lower()
+                    if content_type.startswith(("text/plain", "text/markdown")):
+                        builder.write(resp_text)
+                        return builder.ok("The returned content is the full content of the page.")
+                    break
         except TimeoutError:
             logger.warning("FetchURL timed out: url={url}", url=params.url)
             return builder.error(
@@ -388,7 +461,8 @@ class FetchURL(CallableTool2[Params]):
                 brief="Empty response body",
             )
 
-        extracted_text = trafilatura.extract(
+        extracted_text = await asyncio.to_thread(
+            trafilatura.extract,
             resp_text,
             include_comments=True,
             include_tables=True,
@@ -419,6 +493,18 @@ class FetchURL(CallableTool2[Params]):
                 "URL blocked for security reasons (localhost/private IP)",
                 brief="Blocked URL",
             )
+        resolved = await asyncio.to_thread(_resolve_safe_addresses, params.url)
+        if resolved is None:
+            return builder.error(
+                "URL blocked for security reasons (localhost/private IP)",
+                brief="Blocked URL",
+            )
+        host, addresses = resolved
+        if not addresses:
+            return builder.error(
+                f"Failed to resolve host '{host}'. The domain may be misspelled or unreachable.",
+                brief="Host resolution failed",
+            )
         try:
             from playwright.async_api import async_playwright
         except ImportError:
@@ -434,14 +520,18 @@ class FetchURL(CallableTool2[Params]):
                 # below caught those without ever closing the browser. Each
                 # failed fetch left a Chromium subprocess behind until the
                 # process exited.
+                launch_args = [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                ]
+                resolver_rules = _host_resolver_rules(host, addresses)
+                if resolver_rules:
+                    launch_args.append(f"--host-resolver-rules={resolver_rules}")
                 browser = await p.chromium.launch(
                     headless=True,
-                    args=[
-                        "--no-sandbox",
-                        "--disable-setuid-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-blink-features=AutomationControlled",
-                    ],
+                    args=launch_args,
                 )
                 try:
                     context = await browser.new_context(
@@ -512,7 +602,8 @@ class FetchURL(CallableTool2[Params]):
                 brief="Empty page content",
             )
 
-        extracted_text = trafilatura.extract(
+        extracted_text = await asyncio.to_thread(
+            trafilatura.extract,
             content,
             include_comments=True,
             include_tables=True,
