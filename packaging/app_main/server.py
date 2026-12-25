@@ -12,6 +12,7 @@ Exit code protocol:
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -257,6 +258,20 @@ def _build_env(p: AppPaths) -> dict[str, str]:
     env["OPENKIMO_APP_DATA_DIR"] = str(p.app_support)
     env["OPENKIMO_WIKI_ROOT"] = str(p.wiki_dir)
 
+    # 6b. A desktop local-owner install has no login page. Binding anything
+    # other than loopback would make every host on the network the owner, so a
+    # server-style .env (or inherited environment) carrying KIMO_WEB_HOST is
+    # overridden — a session token is the only legitimate escape hatch, since
+    # it disables local-owner auth in the server.
+    bad_host = _non_loopback_local_owner_host(env)
+    if bad_host is not None:
+        log.error(
+            "KIMO_WEB_HOST=%r is not loopback and no session token is set; "
+            "desktop local-owner mode refuses non-loopback binds — forcing 127.0.0.1",
+            bad_host,
+        )
+        env["KIMO_WEB_HOST"] = "127.0.0.1"
+
     # 7. HF_HOME from the optional Paths setting.
     hf = user_env.get("HF_CACHE_HOST_PATH") or env.get("HF_CACHE_HOST_PATH", "")
     if hf:
@@ -301,6 +316,35 @@ def request_config_reload(p: AppPaths) -> bool:
         log.exception("could not write the config reload request")
         return False
     return True
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Whether *host* is a loopback bind address (127.0.0.0/8, ::1, localhost)."""
+    candidate = host.strip().lower()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    if candidate == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def _non_loopback_local_owner_host(env: dict[str, str]) -> str | None:
+    """Return the offending host when a local-owner env would bind off-loopback.
+
+    Desktop local-owner mode has no login page: whoever reaches the port is the
+    admin. A configured KIMO_WEB_SESSION_TOKEN disables local-owner auth in the
+    server (see user_auth.user_from_connection), so a token is an explicit
+    escape hatch; without one the bind must stay on loopback.
+    """
+    if env.get("KIMO_WEB_LOCAL_OWNER", "") != "1":
+        return None
+    if env.get("KIMO_WEB_SESSION_TOKEN", "").strip():
+        return None
+    host = env.get("KIMO_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    return None if _is_loopback_host(host) else host
 
 
 def _resolve_port(env: dict[str, str]) -> int:
@@ -714,6 +758,24 @@ class UvicornSupervisor:
         env = _build_env(self.paths)
         self._port = _resolve_port(env)
         host = env.get("KIMO_WEB_HOST", "127.0.0.1")
+        # Defense in depth: _build_env already forces loopback for a local-owner
+        # desktop environment, but a bypass (or a future caller assembling env
+        # itself) must not be able to start an admin-without-login server on a
+        # network interface.
+        bad_host = _non_loopback_local_owner_host({**env, "KIMO_WEB_HOST": host})
+        if bad_host is not None:
+            log.error(
+                "refusing to spawn with KIMO_WEB_HOST=%r: local-owner mode requires "
+                "loopback unless a session token is set",
+                bad_host,
+            )
+            self._set_state(
+                ServerState.CRASHED,
+                exit_code=None,
+                reason="non_loopback_host",
+                host=bad_host,
+            )
+            return
 
         _reap_orphan_listener(self._port)
 

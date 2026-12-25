@@ -461,19 +461,37 @@ def _ensure_config_access(request: Request) -> None:
     that *somebody* is logged in, and none of these routes carried a role
     check, so in a multi-user deployment any account could read the keys.
 
-    Deployments with no user accounts at all — the desktop app, a static-token
-    gateway — have no role to check and are unchanged: the middleware is the
-    gate there. This only narrows the case where a request does arrive as a
-    logged-in user.
+    A request with no resolved user is allowed only when it is provably
+    authenticated in a way that has no user row to check:
+
+    * the static session token was verified by ``AuthMiddleware`` (which marks
+      the request), or
+    * the deployment is explicitly auth-disabled (``--dangerously-omit-auth``).
+
+    Anything else — in particular ``session_token=None`` with local owner off,
+    which used to fall through and let an anonymous caller read the keys — is
+    rejected with 401.
     """
     from kimo_cli.web.user_auth import get_current_user
 
     user = get_current_user(request)
-    if user is not None and user.get("role") != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin access required",
-        )
+    if user is not None:
+        if user.get("role") != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin access required",
+            )
+        return
+
+    if getattr(getattr(request, "state", None), "token_authenticated", False):
+        return
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    if getattr(app_state, "auth_disabled", False):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required",
+    )
 
 
 def _ensure_sensitive_apis_allowed(request: Request) -> None:

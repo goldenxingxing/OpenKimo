@@ -39,13 +39,16 @@ def _config_with_one_model() -> Config:
 
 
 def _http_request() -> SimpleNamespace:
-    """A caller with no cookie and no bearer header: nobody is logged in.
+    """A request already accepted by the static-token gate (no user row).
 
     The handler reads `app.state.restrict_sensitive_apis` and resolves the
-    caller to check their role; with no user, the role check does not apply.
+    caller to check their role; a token-authenticated caller has no user, so
+    the role check does not apply. `token_authenticated` is what
+    AuthMiddleware sets once the bearer token verifies.
     """
     return SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(restrict_sensitive_apis=False)),
+        state=SimpleNamespace(token_authenticated=True),
         cookies={},
         headers={},
     )

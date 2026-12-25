@@ -51,6 +51,7 @@ from kimo_cli.web.api import (
 from kimo_cli.web.auth import (
     DEFAULT_ALLOWED_ORIGIN_REGEX,
     AuthMiddleware,
+    is_loopback_host,
     is_private_ip,
     normalize_allowed_origins,
 )
@@ -104,6 +105,8 @@ ENV_ENFORCE_ORIGIN = "KIMO_WEB_ENFORCE_ORIGIN"
 ENV_RESTRICT_SENSITIVE_APIS = "KIMO_WEB_RESTRICT_SENSITIVE_APIS"
 ENV_MAX_PUBLIC_PATH_DEPTH = "KIMO_WEB_MAX_PUBLIC_PATH_DEPTH"
 ENV_LOCAL_OWNER = "KIMO_WEB_LOCAL_OWNER"
+ENV_BIND_HOST = "KIMO_WEB_HOST"
+ENV_AUTH_DISABLED = "KIMO_WEB_AUTH_DISABLED"
 
 # Cache durations
 _IMMUTABLE_MAX_AGE = 365 * 24 * 3600  # 1 year for content-hashed assets
@@ -275,6 +278,7 @@ def create_app(
     max_public_path_depth: int | None = None,
     lan_only: bool | None = None,
     local_owner: bool | None = None,
+    auth_disabled: bool | None = None,
 ) -> FastAPI:
     """Create the FastAPI application for the OpenKimo web UI."""
 
@@ -288,6 +292,7 @@ def create_app(
     )
     env_lan_only = _load_env_flag(ENV_LAN_ONLY)
     env_local_owner = _load_env_flag(ENV_LOCAL_OWNER)
+    env_auth_disabled = _load_env_flag(ENV_AUTH_DISABLED)
 
     session_token = session_token if session_token is not None else env_token
     allowed_origins = allowed_origins if allowed_origins is not None else env_origins
@@ -300,6 +305,7 @@ def create_app(
     )
     lan_only = lan_only if lan_only is not None else env_lan_only
     local_owner = local_owner if local_owner is not None else env_local_owner
+    auth_disabled = auth_disabled if auth_disabled is not None else env_auth_disabled
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -315,14 +321,32 @@ def create_app(
         # The owner is a real user row so sessions and memory get a stable
         # owner_id instead of the unauthenticated sentinel; see
         # user_auth.user_from_connection.
+        #
+        # The peer check in user_from_connection already refuses non-loopback
+        # clients; this second guard covers a server bound to another
+        # interface by mistake (KIMO_WEB_HOST=0.0.0.0, or a uvicorn --host the
+        # process cannot see) by not enabling local owner in the first place.
         app.state.local_owner = None
         if local_owner:
-            try:
-                from kimo_cli.web.db.database import ensure_local_owner
+            bind_host = (os.environ.get(ENV_BIND_HOST) or "127.0.0.1").strip() or "127.0.0.1"
+            if is_loopback_host(bind_host):
+                try:
+                    from kimo_cli.web.db.database import ensure_local_owner
 
-                app.state.local_owner = await asyncio.to_thread(ensure_local_owner)
-            except Exception as _e:  # pragma: no cover
-                logger.warning("Failed to initialise local owner: {err}", err=_e)
+                    app.state.local_owner = await asyncio.to_thread(ensure_local_owner)
+                except Exception as _e:  # pragma: no cover
+                    logger.warning("Failed to initialise local owner: {err}", err=_e)
+            else:
+                logger.warning(
+                    "KIMO_WEB_LOCAL_OWNER is enabled but KIMO_WEB_HOST={host!r} is not "
+                    "loopback; disabling local-owner auto-login",
+                    host=bind_host,
+                )
+        # Explicit auth-disabled mode (run_web_server --dangerously-omit-auth)
+        # is the only state where a request with no identity may reach the
+        # role-less config routes. It never applies while local-owner is
+        # active, since then a missing user means a refused non-loopback peer.
+        app.state.auth_disabled = bool(auth_disabled) and not local_owner
 
         # Reclaim the raw dual-run trees of old verify runs (evidence.json is
         # kept). The first pass can delete ~1 GB — longer than the supervisor's
@@ -643,6 +667,12 @@ def run_web_server(
     # directly (see below), never copied into the process environment.
     enable_local_owner = local_owner and not public_mode and not session_token
     os.environ[ENV_LOCAL_OWNER] = "1" if enable_local_owner else "0"
+    # Explicit no-auth public mode: the operator typed the confirmation for it,
+    # so the config API must keep treating a user-less request as authenticated.
+    # Never set alongside local owner — there a missing user is a refused peer.
+    os.environ[ENV_AUTH_DISABLED] = (
+        "1" if (dangerously_omit_auth and not enable_local_owner) else "0"
+    )
 
     # Find available port first (needed for auto-populating origins)
     actual_port = find_available_port(host, port)

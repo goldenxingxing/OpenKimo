@@ -10,6 +10,7 @@ from collections.abc import Iterable
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
@@ -98,6 +99,40 @@ def verify_token(provided: str | None, expected: str) -> bool:
     if not provided:
         return False
     return timing_safe_compare(provided, expected)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """Whether *host* names the loopback interface (127.0.0.0/8, ::1, localhost).
+
+    A missing or unparseable host is not loopback: an unknown peer must never
+    be treated as the local machine. Bracketed IPv6 (``[::1]``) and a zone
+    suffix (``::1%lo0``) are accepted because both show up in server configs.
+    """
+    if not host:
+        return False
+    candidate = host.strip().lower()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    if candidate == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_client(connection: HTTPConnection) -> bool:
+    """Whether *connection*'s peer address is loopback.
+
+    ``connection.client`` is Starlette's ``Address(host, port)`` (or ``None``
+    when the transport has no peer, e.g. an in-process ASGI caller). Only the
+    host is judged: the port says nothing about where the request came from.
+    """
+    client = getattr(connection, "client", None)
+    host = getattr(client, "host", None)
+    if host is None and isinstance(client, tuple | list) and client:
+        host = client[0]
+    return is_loopback_host(host if isinstance(host, str) else None)
 
 
 def is_private_ip(ip: str) -> bool:
@@ -202,7 +237,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         if session_token:
             provided = extract_token_from_request(request)
-            if not verify_token(provided, session_token):
+            if verify_token(provided, session_token):
+                # A verified static token resolves no user row, so mark the
+                # request: role-less routes (the config API) must be able to
+                # tell this from an anonymous request when no user is found.
+                request.state.token_authenticated = True
+            else:
                 # Also accept cookie-based user sessions (multi-user auth) —
                 # but the cookie has to *resolve to a session*, not merely be
                 # present. Letting any `kimo_session` value through and leaving
@@ -231,6 +271,8 @@ __all__ = [
     "DEFAULT_ALLOWED_ORIGIN_REGEX",
     "extract_token_from_request",
     "get_client_ip",
+    "is_loopback_client",
+    "is_loopback_host",
     "is_origin_allowed",
     "is_private_ip",
     "normalize_allowed_origins",

@@ -8,7 +8,7 @@ from fastapi import Depends, HTTPException, Request, status
 from starlette.requests import HTTPConnection
 
 from kimo_cli import logger
-from kimo_cli.web.auth import parse_bearer_token
+from kimo_cli.web.auth import is_loopback_client, parse_bearer_token
 from kimo_cli.web.db.crud import get_user_session
 from kimo_cli.web.db.database import get_db
 from kimo_cli.web.session_policy import COOKIE_NAME
@@ -78,7 +78,12 @@ def user_from_connection(connection: HTTPConnection) -> dict[str, Any] | None:
         # rule, so an owner_id is never lost to the sentinel by accident.
         session_token = getattr(app.state, "session_token", None)
         local_owner = getattr(app.state, "local_owner", None) if not session_token else None
-        if local_owner:
+        # Only a loopback peer may become the local owner. The desktop app
+        # never has a login page, so without this check a deployment that was
+        # exposed on another interface (a stray KIMO_WEB_HOST=0.0.0.0) handed
+        # admin to every machine on the network. A non-loopback peer falls
+        # through to the normal cookie/session lookup below.
+        if local_owner and is_loopback_client(connection):
             # Tag the identity so /api/auth/me can tell the frontend this is
             # the no-login local owner (no sign-out entry point makes sense).
             return {**local_owner, "auth_mode": "local"}
