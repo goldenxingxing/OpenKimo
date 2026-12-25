@@ -1,4 +1,5 @@
 import copy
+import logging
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack, cast, get_args
@@ -32,6 +33,7 @@ from openai.types.shared_params.responses_model import ResponsesModel
 
 from kosong.chat_provider import (
     ChatProvider,
+    ChatProviderError,
     FinishReason,
     RetryableChatProvider,
     StreamedMessagePart,
@@ -58,6 +60,8 @@ from kosong.message import (
     ToolCall,
 )
 from kosong.tooling import Tool
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
 
@@ -279,12 +283,18 @@ class OpenAIResponses:
                 if not pending_parts:
                     return
                 if role == "assistant":
+                    output_items = _content_parts_to_output_items(pending_parts)
+                    if not output_items:
+                        # Nothing replayable (e.g. only unsupported parts): never
+                        # send a message item with an empty content list.
+                        pending_parts.clear()
+                        return
                     # the "id" key is missing by purpose
                     result.append(
                         cast(
                             ResponseOutputMessageParam,
                             {
-                                "content": _content_parts_to_output_items(pending_parts),
+                                "content": output_items,
                                 "role": role,
                                 "type": "message",
                             },
@@ -319,16 +329,17 @@ class OpenAIResponses:
                             break
                         summaries.append({"type": "summary_text", "text": next_part.think or ""})
                         i += 1
-                    result.append(
-                        cast(
-                            ResponseReasoningItemParam,
-                            {
-                                "summary": summaries,
-                                "type": "reasoning",
-                                "encrypted_content": encrypted_value,
-                            },
-                        )
-                    )
+                    if encrypted_value is None and not any(s["text"] for s in summaries):
+                        # A reasoning shell with neither text nor an encrypted payload:
+                        # replaying it sends an empty summary with no id and no blob,
+                        # which carries no reasoning state at all.
+                        continue
+                    reasoning: dict[str, Any] = {"summary": summaries, "type": "reasoning"}
+                    if encrypted_value is not None:
+                        # `encrypted_content` is Optional[str]: sending an explicit
+                        # `null` is not the same as omitting the key.
+                        reasoning["encrypted_content"] = encrypted_value
+                    result.append(cast(ResponseReasoningItemParam, reasoning))
                 else:
                     pending_parts.append(part)
                     i += 1
@@ -347,6 +358,13 @@ class OpenAIResponses:
             )
 
         return result
+
+
+# Sent in place of an empty content/output list: the Responses API rejects both.
+_UNSUPPORTED_CONTENT_TEXT = "[unsupported content omitted]"
+
+# Inline audio subtypes the ``input_file`` hand-off can name a file extension for.
+_AUDIO_DATA_URI_EXTENSIONS = {"mp3": "mp3", "mpeg": "mp3", "wav": "wav"}
 
 
 def _convert_tool(tool: Tool) -> ToolParam:
@@ -384,6 +402,10 @@ def _content_parts_to_input_items(parts: list[ContentPart]) -> ResponseInputMess
         else:
             # Unknown content – ignore
             continue
+    if parts and not items:
+        # Every part was unsupported (e.g. an audio format we cannot map). An empty
+        # content list is rejected by the API, so leave a visible marker instead.
+        items.append({"type": "input_text", "text": _UNSUPPORTED_CONTENT_TEXT})
     return items
 
 
@@ -423,8 +445,36 @@ def _message_content_to_function_output_items(
                     items.append(mapped)
             else:
                 continue
-        output = items
+        # An empty output list is rejected by the API: leave a visible marker.
+        output = items if items else _UNSUPPORTED_CONTENT_TEXT
     return output
+
+
+def _parse_audio_data_uri(url: str) -> tuple[str, str] | None:
+    """Return ``(extension, base64_payload)`` for a supported inline audio URI.
+
+    Returns ``None`` — and logs why — for a malformed URI or an audio subtype the
+    ``input_file`` hand-off cannot name. Silently dropping it left an empty content
+    list behind, which the API rejects.
+    """
+    try:
+        header, b64 = url.split(",", 1)
+    except ValueError:
+        logger.warning("Ignoring audio data URI without a payload separator")
+        return None
+    if "/" not in header:
+        logger.warning("Ignoring malformed audio data URI header")
+        return None
+    subtype = header.split("/", 1)[1].split(";", 1)[0].lower()
+    ext = _AUDIO_DATA_URI_EXTENSIONS.get(subtype)
+    if ext is None:
+        logger.warning(
+            "Ignoring inline audio of unsupported subtype %r (supported: %s)",
+            subtype,
+            ", ".join(sorted(set(_AUDIO_DATA_URI_EXTENSIONS.values()))),
+        )
+        return None
+    return ext, b64
 
 
 def _map_audio_url_to_input_item(url: str) -> ResponseInputFileParam | None:
@@ -434,41 +484,46 @@ def _map_audio_url_to_input_item(url: str) -> ResponseInputFileParam | None:
     data and remote URLs are converted to `input_file` items instead.
     """
     if url.startswith("data:audio/"):
-        try:
-            header, b64 = url.split(",", 1)
-            subtype = header.split("/")[1].split(";")[0].lower()
-            ext = "mp3" if subtype in {"mp3", "mpeg"} else ("wav" if subtype == "wav" else None)
-            if ext is None:
-                return None
-            item: ResponseInputFileParam = {"type": "input_file", "file_data": b64}
-            item["filename"] = f"inline.{ext}"
-            return item
-        except Exception:
+        parsed = _parse_audio_data_uri(url)
+        if parsed is None:
             return None
+        ext, b64 = parsed
+        item: ResponseInputFileParam = {"type": "input_file", "file_data": b64}
+        item["filename"] = f"inline.{ext}"
+        return item
     if url.startswith("http://") or url.startswith("https://"):
         return {"type": "input_file", "file_url": url}
+    logger.warning("Ignoring audio URL that is neither inline data nor http(s)")
     return None
 
 
 def _map_audio_url_to_file_content(url: str) -> ResponseInputFileContentParam | None:
-    """Map audio URL/data URI to a file content item for function_call_output."""
+    """Map audio URL/data URI to a file content item for function_call_output.
+
+    Same rules as ``_map_audio_url_to_input_item``: only the subtypes with a known
+    extension are mapped, and the inline payload is always given a filename.
+    """
     if url.startswith("http://") or url.startswith("https://"):
         return {"type": "input_file", "file_url": url}
     if url.startswith("data:audio/"):
-        try:
-            _, b64 = url.split(",", 1)
-            # We can attach filename optionally; Responses accepts file_data only
-            return {"type": "input_file", "file_data": b64}
-        except Exception:
+        parsed = _parse_audio_data_uri(url)
+        if parsed is None:
             return None
+        ext, b64 = parsed
+        return {"type": "input_file", "file_data": b64, "filename": f"inline.{ext}"}
+    logger.warning("Ignoring audio URL that is neither inline data nor http(s)")
     return None
 
 
 class OpenAIResponsesStreamedMessage:
     def __init__(self, response: Response | AsyncStream[ResponseStreamEvent]):
+        self._response: AsyncStream[ResponseStreamEvent] | None = None
         if isinstance(response, Response):
             self._iter = self._convert_non_stream_response(response)
         else:
+            # Kept beyond the generator: an async generator that never started
+            # runs no `finally`, so `aclose()` could not reach the stream to close it.
+            self._response = response
             self._iter = self._convert_stream_response(response)
         self._id: str | None = None
         self._usage: ResponseUsage | None = None
@@ -481,7 +536,11 @@ class OpenAIResponsesStreamedMessage:
         early — otherwise leaves the connection held until the GC finalizes
         this generator. `kosong.generate` calls this in a finally.
         """
-        await self._iter.aclose()
+        try:
+            await self._iter.aclose()
+        finally:
+            if self._response is not None:
+                await close_response_stream(self._response)
 
     def __aiter__(self) -> AsyncIterator[StreamedMessagePart]:
         return self
@@ -503,11 +562,24 @@ class OpenAIResponsesStreamedMessage:
         return self._finish_reason
 
     def _record_finish_reason(self, response: Response) -> None:
-        if response.status == "incomplete":
+        status = getattr(response, "status", None)
+        if status == "failed":
+            # A failed response is not a normal completion: surface the API's error
+            # instead of reporting a `stop`.
+            error = getattr(response, "error", None)
+            message = getattr(error, "message", None) or (
+                str(error) if error is not None else "unknown error"
+            )
+            raise ChatProviderError(f"OpenAI response failed: {message}")
+        if status == "incomplete":
             details = response.incomplete_details
             self._finish_reason = normalize_finish_reason(details.reason if details else None)
-        elif response.status == "completed":
-            self._finish_reason = "stop"
+        elif status == "completed":
+            # A turn that stopped to run tools is `tool_calls`, not `stop`.
+            has_tool_call = any(
+                getattr(item, "type", None) == "function_call" for item in response.output or []
+            )
+            self._finish_reason = "tool_calls" if has_tool_call else "stop"
 
     @property
     def usage(self) -> TokenUsage | None:
@@ -545,11 +617,17 @@ class OpenAIResponsesStreamedMessage:
                     ),
                 )
             elif item.type == "reasoning":
-                for summary in item.summary:
+                emitted = False
+                for summary in item.summary or []:
+                    emitted = True
                     yield ThinkPart(
                         think=summary.text,
                         encrypted=item.encrypted_content,
                     )
+                if not emitted and item.encrypted_content:
+                    # No summary text, but the encrypted blob still carries the
+                    # reasoning state: drop it and the next turn cannot replay it.
+                    yield ThinkPart(think="", encrypted=item.encrypted_content)
 
     async def _convert_stream_response(
         self, response: AsyncStream[ResponseStreamEvent]
@@ -566,6 +644,7 @@ class OpenAIResponsesStreamedMessage:
         """
         pending_fc: dict[str, tuple[str, str, list[str]]] = {}
         emitted_fc: set[str] = set()
+        terminal_seen = False
 
         def emit_fc(item_id: str) -> ToolCall | None:
             if item_id in emitted_fc or item_id not in pending_fc:
@@ -627,11 +706,23 @@ class OpenAIResponsesStreamedMessage:
                     yield ThinkPart(think="")
                 elif chunk.type == "response.reasoning_summary_text.delta":
                     yield ThinkPart(think=chunk.delta)
+                elif chunk.type == "response.failed":
+                    error = getattr(chunk.response, "error", None)
+                    message = getattr(error, "message", None) or (
+                        str(error) if error is not None else "unknown error"
+                    )
+                    raise ChatProviderError(f"OpenAI response failed: {message}")
                 elif chunk.type == "response.completed" or chunk.type == "response.incomplete":
+                    terminal_seen = True
                     self._id = chunk.response.id
                     self._usage = chunk.response.usage
                     self._record_finish_reason(chunk.response)
-            # Stream exhausted: flush any function_call whose done event never
+            if not terminal_seen:
+                # A stream that ends without `response.completed`/`response.incomplete`
+                # was cut off: the buffered function calls are partial, and completing
+                # them on EOF would run a tool with silently truncated arguments.
+                raise ChatProviderError("OpenAI response stream ended before a terminal event")
+            # Stream completed: flush any function_call whose done event never
             # arrived, so a call is never silently dropped.
             for item_id in list(pending_fc):
                 fc = emit_fc(item_id)

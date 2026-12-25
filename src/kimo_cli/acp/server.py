@@ -305,7 +305,13 @@ class ACPServer:
             raise acp.RequestError.internal_error({"reason": "ACP connection not initialized"})
 
         work_dir = KaosPath.unsafe_from_local_path(Path(cwd))
-        session = await Session.find(work_dir, session_id)
+        try:
+            session = await Session.find(work_dir, session_id)
+        except ValueError as exc:
+            # An id that cannot name a session (empty, traversal, ...) is a bad
+            # parameter, not a server fault.
+            logger.error("Invalid session id: {id}", id=session_id)
+            raise acp.RequestError.invalid_params({"session_id": "Invalid session id"}) from exc
         if session is None:
             logger.error(
                 "Session not found: {id} for working directory: {cwd}", id=session_id, cwd=cwd
@@ -454,16 +460,20 @@ class ACPServer:
         self, cursor: str | None = None, cwd: str | None = None, **kwargs: Any
     ) -> acp.schema.ListSessionsResponse:
         logger.info("Listing sessions for working directory: {cwd}", cwd=cwd)
+        work_dir: KaosPath | None = None
         if cwd is None:
-            return acp.schema.ListSessionsResponse(sessions=[], next_cursor=None)
-        work_dir = KaosPath.unsafe_from_local_path(Path(cwd))
-        sessions = {s.id: s for s in await Session.list(work_dir)}
+            # No work-directory filter: list every known directory. Returning an
+            # empty list here made a client without a cwd see no sessions at all.
+            sessions = {s.id: s for s in await Session.list_all()}
+        else:
+            work_dir = KaosPath.unsafe_from_local_path(Path(cwd))
+            sessions = {s.id: s for s in await Session.list(work_dir)}
         # Snapshot before iterating: refresh() below awaits, and a concurrent
         # new/load/resume/pop mutating self.sessions mid-iteration raises
         # `dictionary changed size during iteration`.
         for session_id, (acp_session, _) in list(self.sessions.items()):
             active_session = acp_session.cli.session
-            if active_session.work_dir.canonical() != work_dir.canonical():
+            if work_dir is not None and active_session.work_dir.canonical() != work_dir.canonical():
                 continue
             await active_session.refresh()
             sessions[session_id] = active_session
@@ -529,6 +539,7 @@ class ACPServer:
             raise acp.RequestError.internal_error(
                 {"error": "Cannot switch model while a prompt is in progress for this session"}
             )
+        previous_default = _ModelIDConv(config.default_model, config.default_thinking)
 
         new_provider = config.providers.get(new_model.provider)
         if new_provider is None:
@@ -539,7 +550,10 @@ class ACPServer:
             )
             raise acp.RequestError.invalid_params({"model_id": "Model's provider not found"})
 
-        new_llm = create_llm(
+        # Building the provider does network/client setup that can be slow; keep it
+        # off the event loop every other session shares.
+        new_llm = await asyncio.to_thread(
+            create_llm,
             new_provider,
             new_model,
             session_id=acp_session.id,
@@ -552,6 +566,7 @@ class ACPServer:
             )
         # Persist first so a failed save leaves in-memory state (and the
         # early-return comparison on retry) still pointing at the old model.
+        persisted = False
         if not config.is_from_default_location:
             logger.warning(
                 "Refusing to persist model selection: config is not from the default location"
@@ -564,6 +579,18 @@ class ACPServer:
                 config_for_save.default_model = model_id_conv.model_key
                 config_for_save.default_thinking = model_id_conv.thinking
                 await asyncio.to_thread(save_config, config_for_save)
+            persisted = True
+
+        # The awaits above (provider construction, config persistence) are windows
+        # in which a prompt can start on this session. Re-check synchronously right
+        # before the swap so no turn can begin between the check and the assignment,
+        # and put the disk defaults back if the late check rejects the switch.
+        if getattr(acp_session, "_turn_state", None) is not None:
+            if persisted:
+                await self._restore_default_model(previous_default)
+            raise acp.RequestError.internal_error(
+                {"error": "Cannot switch model while a prompt is in progress for this session"}
+            )
 
         cli_instance.soul.runtime.llm = new_llm
         # Keep the session's recorded model in sync; leaving the old id here
@@ -571,6 +598,17 @@ class ACPServer:
         self.sessions[session_id] = (acp_session, model_id_conv)
         config.default_model = model_id_conv.model_key
         config.default_thinking = model_id_conv.thinking
+
+    async def _restore_default_model(self, previous: _ModelIDConv) -> None:
+        """Best-effort rollback of the persisted default after a late rejection."""
+        try:
+            async with self._config_persist_lock:
+                config_for_save = await asyncio.to_thread(load_config)
+                config_for_save.default_model = previous.model_key
+                config_for_save.default_thinking = previous.thinking
+                await asyncio.to_thread(save_config, config_for_save)
+        except Exception as exc:
+            logger.warning("Failed to restore the previous default model: {error}", error=exc)
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> acp.AuthenticateResponse | None:
         """
@@ -649,15 +687,22 @@ def _normalize_model_id_conv(models: dict[str, LLMModel], conv: _ModelIDConv) ->
     member of the advertised set for its model (unknown models fall back to
     the bare key).
     """
-    model = models.get(conv.model_key)
+    model_key = conv.model_key
+    model = models.get(model_key)
     if model is None:
-        return _ModelIDConv(conv.model_key, False)
+        if model_key or not models:
+            return _ModelIDConv(conv.model_key, False)
+        # No default configured: report the first configured model, which is one
+        # of the advertised ids, instead of an empty id the client cannot select.
+        model_key = next(iter(models))
+        model = models[model_key]
+        conv = _ModelIDConv(model_key, False)
     capabilities = derive_model_capabilities(model)
     if "always_thinking" in capabilities:
-        return _ModelIDConv(conv.model_key, True)
+        return _ModelIDConv(model_key, True)
     if "thinking" in capabilities:
-        return _ModelIDConv(conv.model_key, conv.thinking)
-    return _ModelIDConv(conv.model_key, False)
+        return _ModelIDConv(model_key, conv.thinking)
+    return _ModelIDConv(model_key, False)
 
 
 def _expand_llm_models(models: dict[str, LLMModel]) -> list[acp.schema.ModelInfo]:

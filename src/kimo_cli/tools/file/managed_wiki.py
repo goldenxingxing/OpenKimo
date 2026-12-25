@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import posixpath
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -91,19 +92,12 @@ def _write_verified_local(target: Path, root: Path, content: str, append: bool) 
     resolved = target.resolve(strict=False)
     if resolved.is_relative_to(root):
         raise ManagedWikiMutationBlocked("target resolves inside managed Wiki")
+    # Resolving and then opening by name leaves a window in which an ancestor can
+    # be swapped for a link into the Wiki. The descriptor used for the write comes
+    # from a no-follow walk instead, so that window is closed.
+    parent_fd = _open_parent_dir(target, root)
     try:
-        parent = target.parent.resolve(strict=True)
-    except OSError as exc:
-        raise ManagedWikiMutationBlocked("target parent cannot be verified") from exc
-    if parent.is_relative_to(root):
-        raise ManagedWikiMutationBlocked("target parent resolves inside managed Wiki")
-    parent_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        parent_fd = os.open(parent, parent_flags)
-    except OSError as exc:
-        raise ManagedWikiMutationBlocked("target parent cannot be opened safely") from exc
-    try:
-        fd = _open_verified_target(parent_fd, target.name)
+        fd = _open_verified_target(parent_fd, target.name, append=append)
         try:
             _write_fd(fd, content.encode("utf-8"), append=append)
         finally:
@@ -111,6 +105,43 @@ def _write_verified_local(target: Path, root: Path, content: str, append: bool) 
     finally:
         os.close(parent_fd)
     return len(content)
+
+
+def _open_parent_dir(target: Path, root: Path) -> int:
+    """Open ``target``'s parent by walking every component with ``O_NOFOLLOW``.
+
+    Any symlink (or mount-junction alias) in the chain is refused, and each opened
+    directory is compared with the Wiki root's identity so an ancestor that *is*
+    the managed root cannot slip through between the check and the write.
+    """
+    try:
+        root_info = os.stat(root, follow_symlinks=True)
+    except OSError as exc:
+        raise ManagedWikiMutationBlocked("managed Wiki root cannot be verified") from exc
+    absolute = Path(os.path.normpath(os.path.abspath(str(target))))
+    parts = absolute.parts
+    if not parts or parts[0] != os.sep:
+        raise ManagedWikiMutationBlocked("target parent cannot be verified")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise ManagedWikiMutationBlocked("target parent cannot be opened safely") from exc
+    try:
+        for name in parts[1:-1]:
+            try:
+                child_fd = os.open(name, flags, dir_fd=fd)
+            except OSError as exc:
+                raise ManagedWikiMutationBlocked("target parent cannot be opened safely") from exc
+            os.close(fd)
+            fd = child_fd
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (root_info.st_dev, root_info.st_ino):
+                raise ManagedWikiMutationBlocked("target parent resolves inside managed Wiki")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _write_verified_windows(target: Path, root: Path, content: str, append: bool) -> int:
@@ -135,18 +166,22 @@ def _write_verified_windows(target: Path, root: Path, content: str, append: bool
         raise ManagedWikiMutationBlocked("target parent cannot be verified") from exc
     if parent.is_relative_to(root):
         raise ManagedWikiMutationBlocked("target parent resolves inside managed Wiki")
+    # ``O_BINARY`` is required on Windows: without it the CRT translates ``\n`` to
+    # ``\r\n`` in the written bytes, corrupting every text file.
+    binary = getattr(os, "O_BINARY", 0)
+    append_flag = os.O_APPEND if append else 0
     try:
         before = os.lstat(target)
     except FileNotFoundError:
         try:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary | append_flag, 0o666)
         except OSError as exc:
             raise ManagedWikiMutationBlocked("new target cannot be opened safely") from exc
     else:
         if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_nlink != 1:
             raise ManagedWikiMutationBlocked("target is linked or not a regular file")
         try:
-            fd = os.open(target, os.O_WRONLY)
+            fd = os.open(target, os.O_WRONLY | binary | append_flag)
         except OSError as exc:
             raise ManagedWikiMutationBlocked("target cannot be opened safely") from exc
         after = os.fstat(fd)
@@ -167,9 +202,14 @@ def _write_verified_windows(target: Path, root: Path, content: str, append: bool
     return len(content)
 
 
-def _open_verified_target(parent_fd: int, name: str) -> int:
-    """Open a regular, single-link final inode without following symlinks."""
-    flags = os.O_WRONLY | os.O_NOFOLLOW
+def _open_verified_target(parent_fd: int, name: str, *, append: bool = False) -> int:
+    """Open a regular, single-link final inode without following symlinks.
+
+    An append write opens with ``O_APPEND`` so the kernel positions every write at
+    the current end of the file: a separate ``lseek`` to the end before writing is
+    not atomic against a concurrent writer.
+    """
+    flags = os.O_WRONLY | os.O_NOFOLLOW | (os.O_APPEND if append else 0)
     try:
         before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -196,11 +236,13 @@ def _open_verified_target(parent_fd: int, name: str) -> int:
 
 
 def _write_fd(fd: int, data: bytes, *, append: bool) -> None:
-    if not append:
+    if append:
+        # The descriptor was opened with O_APPEND; seeking to the end here would
+        # just reintroduce the race that flag exists to avoid.
+        pass
+    else:
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
-    else:
-        os.lseek(fd, 0, os.SEEK_END)
     view = memoryview(data)
     while view:
         count = os.write(fd, view)
@@ -239,8 +281,19 @@ def _is_remote_managed_target(path: KaosPath, runtime: Runtime, manager: WikiMan
 
 
 def _is_descendant_text(path: str, root: str) -> bool:
-    normalized_path = path.rstrip("/\\")
-    normalized_root = root.rstrip("/\\")
-    return normalized_path == normalized_root or normalized_path.startswith(
-        (normalized_root + "/", normalized_root + "\\")
-    )
+    """Lexical containment for remote roots, which are POSIX paths.
+
+    Both sides are normalised first, so ``/srv/wiki/.`` and ``/srv/wiki/../wiki``
+    are the same root rather than a bypass. Only ``/`` is a separator; a backslash
+    is an ordinary character in a POSIX path and must not forge a descendant.
+    """
+    try:
+        normalized_path = posixpath.normpath(path)
+        normalized_root = posixpath.normpath(root)
+    except (TypeError, ValueError):
+        return False
+    if not normalized_root.startswith("/"):
+        return False
+    if normalized_root == "/":
+        return normalized_path.startswith("/")
+    return normalized_path == normalized_root or normalized_path.startswith(normalized_root + "/")

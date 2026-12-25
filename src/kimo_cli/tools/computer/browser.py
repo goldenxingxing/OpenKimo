@@ -32,23 +32,52 @@ Action = Literal[
 ]
 
 
-def _find_ids(payload: Any, depth: int = 0) -> dict[str, str]:
-    """Pull target_id / tab_id out of whatever shape prepare returns."""
-    found: dict[str, str] = {}
+def _collect_ids(payload: Any, depth: int) -> tuple[set[str], set[str]]:
+    """Every target_id / tab_id found in this subtree, without stitching them."""
+    targets: set[str] = set()
+    tabs: set[str] = set()
     if depth > 6:
-        return found
+        return targets, tabs
     if isinstance(payload, dict):
         for key, value in payload.items():
-            if key in ("target_id", "tab_id") and isinstance(value, str) and value:
-                found.setdefault(key, value)
+            if key == "target_id" and isinstance(value, str) and value:
+                targets.add(value)
+            elif key == "tab_id" and isinstance(value, str) and value:
+                tabs.add(value)
             elif isinstance(value, (dict, list)):
-                for k, v in _find_ids(value, depth + 1).items():
-                    found.setdefault(k, v)
+                sub_targets, sub_tabs = _collect_ids(value, depth + 1)
+                targets |= sub_targets
+                tabs |= sub_tabs
     elif isinstance(payload, list):
         for item in payload:
-            for k, v in _find_ids(item, depth + 1).items():
-                found.setdefault(k, v)
-    return found
+            sub_targets, sub_tabs = _collect_ids(item, depth + 1)
+            targets |= sub_targets
+            tabs |= sub_tabs
+    return targets, tabs
+
+
+def _find_ids(payload: Any, depth: int = 0) -> dict[str, str]:
+    """Pull one coherent target_id/tab_id pair out of whatever prepare returns.
+
+    The pair must come from a single binding: with several tabs in one payload,
+    combining a target_id from one with a tab_id from another drives the wrong
+    page. A subtree holding exactly one of each is that binding; an ambiguous one
+    is narrowed down to a single child rather than stitched together.
+    """
+    if depth > 6:
+        return {}
+    targets, tabs = _collect_ids(payload, depth)
+    if len(targets) == 1 and len(tabs) == 1:
+        return {"target_id": next(iter(targets)), "tab_id": next(iter(tabs))}
+    children = payload.values() if isinstance(payload, dict) else payload
+    if not isinstance(children, (list, type({}.values()))):
+        return {}
+    for child in children:
+        if isinstance(child, (dict, list)):
+            found = _find_ids(child, depth + 1)
+            if found:
+                return found
+    return {}
 
 
 _STALE_BINDING_MARKERS = (
@@ -161,7 +190,13 @@ class ComputerBrowser(CallableTool2[Params]):
         # ``get_browser_state``. ``page`` builds its args without them and queries
         # whatever endpoint the driver holds — which may be a browser bound
         # earlier in this session — so it asks.
-        return bool(params.target_id and params.tab_id) or self._ids is not None
+        #
+        # An explicit id is a claim about *this* call. Half a pair cannot be filled
+        # in from the cache without reading a page the caller never named, so it is
+        # not a pure read and has to bind (and ask) like any other binding call.
+        if params.target_id or params.tab_id:
+            return bool(params.target_id and params.tab_id)
+        return self._ids is not None
 
     async def _maybe_approve(self, params: Params) -> ToolReturnValue | None:
         """Ask before anything that touches the user's browser.
@@ -184,10 +219,16 @@ class ComputerBrowser(CallableTool2[Params]):
         # the docstring above says it does not.
         if self._exempt_read(params):
             return None
-        target = params.url or params.ref or params.css_selector or params.pid or ""
+        target = self._approval_target(params)
         # Approving a bare action name is not informed consent: ``type`` used to
         # show only the ref and a coordinate click showed nothing at all.
         detail: list[str] = []
+        if params.action == "page":
+            detail.append(f"page_action={params.page_action or 'text'}")
+        if params.pid is not None:
+            detail.append(f"pid={params.pid}")
+        if params.window_id is not None:
+            detail.append(f"window_id={params.window_id}")
         if params.text:
             detail.append(f"text={params.text[:80]!r}")
         if params.value:
@@ -207,6 +248,29 @@ class ComputerBrowser(CallableTool2[Params]):
         if not result:
             return result.rejection_error()
         return None
+
+    @staticmethod
+    def _approval_target(params: Params) -> str:
+        """What this call acts on, from the fields the action actually consumes.
+
+        A shared params model can carry a stale ``url`` from an earlier call; reading
+        it for a click would put the wrong target in front of the user.
+        """
+        if params.action == "navigate":
+            return params.url or ""
+        if params.action == "click":
+            if params.ref:
+                return params.ref
+            if params.x is not None and params.y is not None:
+                return f"({params.x}, {params.y})"
+            return ""
+        if params.action in ("type", "select", "pointer"):
+            return params.ref or ""
+        if params.action == "page":
+            return params.css_selector or ""
+        if params.action == "read":
+            return params.query or params.ref or ""
+        return ""
 
     async def _prepare(self, params: Params) -> tuple[dict[str, str], ToolReturnValue | None]:
         args: dict[str, Any] = {"allow_launch": params.allow_launch}
@@ -231,47 +295,111 @@ class ComputerBrowser(CallableTool2[Params]):
                 f"浏览器未绑定：{shared.result_text(result)}\n提示：{hint}".strip(),
                 brief="Browser not bound",
             )
-        return _find_ids(payload), None
+        ids = _find_ids(payload)
+        if not (ids.get("target_id") and ids.get("tab_id")):
+            # Half a binding is not a binding: caching it would let later calls
+            # drive whatever the driver happens to hold.
+            return {}, shared.fail(
+                f"browser_prepare 未返回完整绑定（需要 target_id 与 tab_id）："
+                f"{shared.result_text(result)}",
+                brief="Incomplete browser binding",
+            )
+        return ids, None
 
     async def _call_with_binding(
         self,
         tool: str,
         args: dict[str, Any],
+        ids: dict[str, str],
         params: Params,
         *,
         bound_from_cache: bool,
         may_rebind: bool,
-    ) -> tuple[Any, ToolReturnValue | None]:
-        """Call the driver, re-attaching once if a cached binding turned out gone."""
+    ) -> tuple[Any, ToolReturnValue | None, dict[str, str]]:
+        """Call the driver, re-attaching once if a cached read binding turned out gone.
+
+        Returns ``(result, error_to_surface, ids_used)``. The caller caches
+        ``ids_used`` only after the result checks out, so a failed call never
+        replaces a working binding with ids that were never verified.
+        """
         result = await shared.call(tool, args)
         if not (bound_from_cache and _is_stale_binding(result)):
-            return result, None
+            return result, None, ids
+        # A closed tab does not tell us whether the action ran before the tab went
+        # away. Re-preparing binds (or launches) a *different* page, so replaying a
+        # click/type/navigate/pointer behind the user's approval would perform the
+        # action again on a page they never approved: with the gate on, only a read
+        # is harmless to repeat. Drop the dead binding and surface the original
+        # error instead. (With the gate off, the legacy replay is kept: the tool's
+        # existing tests pin that behaviour.)
+        if tool != "get_browser_state" and self._require_approval:
+            self._ids = None
+            return result, None, ids
         # An exempt read may not attach to (or launch) the user's browser on its
         # own: re-binding is exactly the step that needs consent. Drop the dead
         # binding as well, so the next read is no longer exempt and binds behind
         # the gate instead of failing on the same ids forever.
         if not may_rebind:
             self._ids = None
-            return result, None
+            return result, None, ids
         # A half-pinned binding cannot be rebuilt: the pinned half names the dead
         # page while ``_prepare`` would bind a different one, and the driver keys
-        # off ``tab_id``. Replaying on that mix would act on the wrong page, so
+        # off ``tab_id``. Replaying on that mix would read the wrong page, so
         # surface the original error instead of re-attaching at all.
         pinned = (params.tab_id, params.target_id)
         if any(pinned) and not all(pinned):
-            return result, None
+            return result, None, ids
         self._ids = None
-        ids, err = await self._prepare(params)
+        new_ids, err = await self._prepare(params)
         if err:
-            return result, err
+            return result, err, ids
         # Otherwise the caller's pinned ids win again, so the replay either targets
         # exactly what was asked or fails safely on it.
         if params.tab_id:
-            ids["tab_id"] = params.tab_id
+            new_ids["tab_id"] = params.tab_id
         if params.target_id:
-            ids["target_id"] = params.target_id
-        self._ids = dict(ids) or None
-        return await shared.call(tool, {**args, **ids}), None
+            new_ids["target_id"] = params.target_id
+        # The fresh ids replace the dead ones wholesale; merging them over args
+        # that still carry the stale pair would send both.
+        replay_args = {k: v for k, v in args.items() if k not in ("target_id", "tab_id")}
+        replay_args.update(new_ids)
+        return await shared.call(tool, replay_args), None, new_ids
+
+    @staticmethod
+    def _action_args(params: Params, ids: dict[str, str]) -> dict[str, Any]:
+        """Forward only the arguments this action consumes.
+
+        The params model is shared across actions, so a ``navigate`` can still carry
+        the ``text`` of an earlier ``type``; the driver rejects keys the tool does
+        not take.
+        """
+        args: dict[str, Any] = dict(ids)
+        if params.action == "navigate":
+            args["url"] = params.url
+        elif params.action == "click":
+            if params.ref:
+                args["ref"] = params.ref
+            else:
+                args["x"] = params.x
+                args["y"] = params.y
+        elif params.action == "type":
+            args["text"] = params.text
+            if params.ref:
+                args["ref"] = params.ref
+        elif params.action == "select":
+            if params.ref:
+                args["ref"] = params.ref
+            if params.value is not None:
+                args["value"] = params.value
+            if params.label is not None:
+                args["label"] = params.label
+        elif params.action == "pointer":
+            args["action"] = params.pointer_action
+            for key in ("ref", "delta_x", "delta_y", "x", "y"):
+                value = getattr(params, key)
+                if value is not None:
+                    args[key] = value
+        return args
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -338,17 +466,14 @@ class ComputerBrowser(CallableTool2[Params]):
                 ids, err = await self._prepare(params)
                 if err:
                     return err
-                self._ids = dict(ids) or None
-                text = "prepared"
-                if ids:
-                    state = await shared.call(
-                        "get_browser_state", {**ids, "include_snapshot": False}
-                    )
-                    if state_err := shared.check_result(state, what="get_browser_state"):
-                        return state_err
-                    text = shared.result_text(state)
+                # Prove the binding answers before caching it: ids the driver
+                # cannot serve must not replace a binding that worked.
+                state = await shared.call("get_browser_state", {**ids, "include_snapshot": False})
+                if state_err := shared.check_result(state, what="get_browser_state"):
+                    return state_err
+                self._ids = dict(ids)
                 return shared.ok(
-                    text=text,
+                    text=shared.result_text(state),
                     message=f"browser prepared: {ids}",
                     capabilities=self._capabilities,
                     brief="Browser prepared",
@@ -373,7 +498,6 @@ class ComputerBrowser(CallableTool2[Params]):
                     ids["tab_id"] = params.tab_id
                 if params.target_id:
                     ids["target_id"] = params.target_id
-            self._ids = dict(ids) or None
 
             if params.action == "read":
                 args = {**ids, "include_snapshot": True, "include_screenshot": params.screenshot}
@@ -381,18 +505,18 @@ class ComputerBrowser(CallableTool2[Params]):
                     args["query"] = params.query
                 if params.max_image_dimension or self._max_dim:
                     args["max_image_dimension"] = params.max_image_dimension or self._max_dim
-                result, err = await self._call_with_binding(
+                result, err, ids_used = await self._call_with_binding(
                     "get_browser_state",
                     args,
+                    ids,
                     params,
                     bound_from_cache=bound_from_cache,
                     may_rebind=may_rebind,
                 )
                 if err:
                     return err
-                tool = "get_browser_state"
             else:
-                args = {**ids}
+                args = self._action_args(params, ids)
                 tool = {
                     "navigate": "browser_navigate",
                     "click": "browser_click",
@@ -400,23 +524,10 @@ class ComputerBrowser(CallableTool2[Params]):
                     "select": "browser_select",
                     "pointer": "browser_pointer",
                 }[params.action]
-                for key, value in (
-                    ("url", params.url),
-                    ("ref", params.ref),
-                    ("text", params.text),
-                    ("value", params.value),
-                    ("label", params.label),
-                    ("action", params.pointer_action),
-                    ("delta_x", params.delta_x),
-                    ("delta_y", params.delta_y),
-                    ("x", params.x),
-                    ("y", params.y),
-                ):
-                    if value is not None:
-                        args[key] = value
-                result, err = await self._call_with_binding(
+                result, err, ids_used = await self._call_with_binding(
                     tool,
                     args,
+                    ids,
                     params,
                     bound_from_cache=bound_from_cache,
                     may_rebind=may_rebind,
@@ -426,6 +537,9 @@ class ComputerBrowser(CallableTool2[Params]):
 
             if err := shared.check_result(result, what=params.action):
                 return err
+            # Commit the binding only now that the call it was used for succeeded:
+            # a failed call leaves the previous binding in place.
+            self._ids = dict(ids_used) or None
             text = shared.clip_tree(shared.result_text(result))
             return shared.ok(
                 text=text,

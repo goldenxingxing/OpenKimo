@@ -32,13 +32,75 @@ export interface InstalledPlugin {
 // Read
 // ---------------------------------------------------------------------------
 
-export function getInstalledPlugins(): InstalledPlugin[] {
+const CORRUPT_BACKUP_KEY = `${STORAGE_KEY}_corrupt_backup`;
+const BUILTIN_ID_PREFIX = "builtin:";
+
+interface StoreRead {
+  kind: "empty" | "ok" | "corrupt";
+  raw: string;
+  plugins: InstalledPlugin[];
+}
+
+function isPluginRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.id === "string" &&
+    rec.id.length > 0 &&
+    typeof rec.name === "string" &&
+    Array.isArray(rec.events)
+  );
+}
+
+function toPlugin(rec: Record<string, unknown>): InstalledPlugin {
+  const rawEvents = rec.events as unknown[];
+  return {
+    id: rec.id as string,
+    name: rec.name as string,
+    description: typeof rec.description === "string" ? rec.description : "",
+    version: typeof rec.version === "string" ? rec.version : "0.0.0",
+    author: typeof rec.author === "string" ? rec.author : undefined,
+    events: rawEvents.filter((e): e is string => typeof e === "string"),
+    enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
+    source: rec.source === "url" ? "url" : "builtin",
+    importUrl: typeof rec.importUrl === "string" ? rec.importUrl : undefined,
+    installedAt: typeof rec.installedAt === "number" ? rec.installedAt : Date.now(),
+  };
+}
+
+/**
+ * Read and validate the stored array. Anything unparseable or malformed is
+ * reported as `corrupt` together with its raw text, so a caller can quarantine
+ * it instead of silently overwriting the user's data on the next write.
+ */
+function readStore(): StoreRead {
+  let raw: string | null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as InstalledPlugin[]).map(localizeBuiltin) : [];
+    raw = localStorage.getItem(STORAGE_KEY);
   } catch {
-    return [];
+    return { kind: "empty", raw: "", plugins: [] };
   }
+  if (!raw) return { kind: "empty", raw: "", plugins: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { kind: "corrupt", raw, plugins: [] };
+  }
+  if (!Array.isArray(parsed)) return { kind: "corrupt", raw, plugins: [] };
+  const plugins = parsed
+    .filter(isPluginRecord)
+    .map(toPlugin)
+    .map(localizeBuiltin);
+  return {
+    kind: plugins.length === parsed.length ? "ok" : "corrupt",
+    raw,
+    plugins,
+  };
+}
+
+export function getInstalledPlugins(): InstalledPlugin[] {
+  return readStore().plugins;
 }
 
 /**
@@ -64,14 +126,33 @@ export function getPlugin(id: string): InstalledPlugin | undefined {
 // Write helpers
 // ---------------------------------------------------------------------------
 
+function saveFailedError(err: unknown): Error {
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    i18n.t("errors:plugin.saveFailed", {
+      error: detail,
+      defaultValue: `Failed to save plugins: ${detail}`,
+    }),
+  );
+}
+
 function saveAll(plugins: InstalledPlugin[]): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(plugins));
+}
+
+/** Persist, turning the storage failure (quota, private mode) into a usable error. */
+function persist(plugins: InstalledPlugin[]): void {
+  try {
+    saveAll(plugins);
+  } catch (err) {
+    throw saveFailedError(err);
+  }
 }
 
 export function addPlugin(plugin: InstalledPlugin): InstalledPlugin[] {
   const existing = getInstalledPlugins().filter((p) => p.id !== plugin.id);
   const updated = [...existing, plugin];
-  saveAll(updated);
+  persist(updated);
   return updated;
 }
 
@@ -79,13 +160,13 @@ export function setPluginEnabled(id: string, enabled: boolean): InstalledPlugin[
   const updated = getInstalledPlugins().map((p) =>
     p.id === id ? { ...p, enabled } : p,
   );
-  saveAll(updated);
+  persist(updated);
   return updated;
 }
 
 export function removePlugin(id: string): InstalledPlugin[] {
   const updated = getInstalledPlugins().filter((p) => p.id !== id);
-  saveAll(updated);
+  persist(updated);
   return updated;
 }
 
@@ -132,26 +213,85 @@ const BUILTINS: BuiltinPluginDef[] = [
   },
 ];
 
-export function seedBuiltins(): InstalledPlugin[] {
-  const current = getInstalledPlugins();
-  const currentIds = new Set(current.map((p) => p.id));
-
-  const toAdd: InstalledPlugin[] = BUILTINS.filter(
-    (b) => !currentIds.has(b.id),
-  ).map(({ nameKey, descriptionKey, ...b }) => ({
-    ...b,
+function buildBuiltin(def: BuiltinPluginDef): InstalledPlugin {
+  const { nameKey, descriptionKey, ...rest } = def;
+  return {
+    ...rest,
     name: i18n.t(nameKey),
     description: i18n.t(descriptionKey),
-    source: "builtin" as PluginSource,
+    source: "builtin",
     enabled: true,
     installedAt: Date.now(),
-  }));
+  };
+}
 
-  if (toAdd.length === 0) return current;
+/** Bring a stored builtin entry back in line with the code's canonical definition. */
+function refreshBuiltin(plugin: InstalledPlugin, def: BuiltinPluginDef): InstalledPlugin {
+  return {
+    id: plugin.id,
+    name: i18n.t(def.nameKey),
+    description: i18n.t(def.descriptionKey),
+    version: def.version,
+    author: def.author,
+    events: [...def.events],
+    enabled: plugin.enabled,
+    source: "builtin",
+    installedAt: plugin.installedAt,
+  };
+}
 
-  const updated = [...current, ...toAdd];
-  saveAll(updated);
-  return updated;
+function builtinIsCurrent(plugin: InstalledPlugin, def: BuiltinPluginDef): boolean {
+  return (
+    plugin.source === "builtin" &&
+    plugin.importUrl === undefined &&
+    plugin.version === def.version &&
+    plugin.author === def.author &&
+    plugin.name === i18n.t(def.nameKey) &&
+    plugin.description === i18n.t(def.descriptionKey) &&
+    plugin.events.length === def.events.length &&
+    plugin.events.every((event, index) => event === def.events[index])
+  );
+}
+
+function mergeBuiltins(current: InstalledPlugin[]): {
+  plugins: InstalledPlugin[];
+  changed: boolean;
+} {
+  let changed = false;
+  const merged = current.map((plugin) => {
+    const def = BUILTINS.find((b) => b.id === plugin.id);
+    if (!def) return plugin;
+    if (builtinIsCurrent(plugin, def)) return plugin;
+    changed = true;
+    return refreshBuiltin(plugin, def);
+  });
+  const present = new Set(merged.map((p) => p.id));
+  const toAdd = BUILTINS.filter((b) => !present.has(b.id)).map(buildBuiltin);
+  if (toAdd.length > 0) changed = true;
+  return { plugins: [...merged, ...toAdd], changed };
+}
+
+export function seedBuiltins(): InstalledPlugin[] {
+  const store = readStore();
+  if (store.kind === "corrupt") {
+    // Keep the unreadable payload aside before anything overwrites it. If even the
+    // backup cannot be written, seed in memory only and leave the raw value alone.
+    try {
+      localStorage.setItem(CORRUPT_BACKUP_KEY, store.raw);
+    } catch (err) {
+      console.warn("Could not back up corrupt plugin store; leaving it untouched", err);
+      return mergeBuiltins(store.plugins).plugins;
+    }
+  }
+  const { plugins, changed } = mergeBuiltins(store.plugins);
+  if (store.kind === "ok" && !changed) return plugins;
+  try {
+    persist(plugins);
+  } catch (err) {
+    // Seeding happens in a mount effect: a full/disabled storage must not crash it.
+    console.warn("Could not persist builtin plugin seeds", err);
+  }
+  return plugins;
 }
 
 // ---------------------------------------------------------------------------
@@ -199,9 +339,27 @@ export async function importPluginFromUrl(url: string): Promise<ImportResult> {
   }
 
   const def = raw as Record<string, unknown>;
+  const plugin = buildUrlPlugin(def, parsed.href);
 
+  const previous = getInstalledPlugins().find((p) => p.id === plugin.id);
+  addPlugin(plugin);
+  return { plugin, warning: replacementWarning(plugin, previous) };
+}
+
+/** Validate an imported module's plugin definition and build its stored record. */
+export function buildUrlPlugin(def: Record<string, unknown>, href: string): InstalledPlugin {
   if (typeof def.id !== "string" || !def.id) {
     throw new Error(i18n.t("errors:plugin.missingField", { field: "id" }));
+  }
+  if (def.id.startsWith(BUILTIN_ID_PREFIX) || BUILTINS.some((b) => b.id === def.id)) {
+    // A remote module must not claim a builtin's identity: that would hijack the
+    // builtin's stored preferences and survive every future seed.
+    throw new Error(
+      i18n.t("errors:plugin.reservedId", {
+        id: def.id,
+        defaultValue: `Plugin id "${def.id}" is reserved for builtin plugins.`,
+      }),
+    );
   }
   if (typeof def.name !== "string" || !def.name) {
     throw new Error(i18n.t("errors:plugin.missingField", { field: "name" }));
@@ -210,21 +368,33 @@ export async function importPluginFromUrl(url: string): Promise<ImportResult> {
     throw new Error(i18n.t("errors:plugin.missingEvents"));
   }
 
-  const plugin: InstalledPlugin = {
-    id: def.id as string,
-    name: def.name as string,
+  return {
+    id: def.id,
+    name: def.name,
     description: typeof def.description === "string" ? def.description : "",
     version: typeof def.version === "string" ? def.version : "0.0.0",
     author: typeof def.author === "string" ? def.author : undefined,
     events: (def.events as unknown[])
-      .filter((e) => typeof e === "string")
-      .map((e) => e as string),
+      .filter((e): e is string => typeof e === "string"),
     enabled: true,
     source: "url",
-    importUrl: url,
+    // Persist the resolved URL: the module was imported from `href`, so a later
+    // reload must load the same module rather than re-resolving the raw input.
+    importUrl: href,
     installedAt: Date.now(),
   };
+}
 
-  addPlugin(plugin);
-  return { plugin };
+/** The user-visible warning when an import replaces an already installed plugin. */
+export function replacementWarning(
+  plugin: InstalledPlugin,
+  previous: InstalledPlugin | undefined,
+): string | undefined {
+  if (!previous) return undefined;
+  return i18n.t("errors:plugin.replaced", {
+    id: plugin.id,
+    previous: previous.version,
+    version: plugin.version,
+    defaultValue: `Replaced installed plugin "${plugin.id}" (was ${previous.version}, now ${plugin.version}).`,
+  });
 }
