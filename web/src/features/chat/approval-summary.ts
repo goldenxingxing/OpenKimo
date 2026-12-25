@@ -123,9 +123,14 @@ export function summarizeApproval(input: {
   const wiki = blocks(display, "wiki")[0];
   if (wiki) {
     const pages = field(wiki, "pages");
+    // The backend truncates the visible page list and reports the rest in
+    // `omitted.pages`; counting only what was sent understates the approval.
+    const omitted = record(field(wiki, "omitted"));
+    const omittedPages =
+      typeof omitted?.pages === "number" && omitted.pages > 0 ? omitted.pages : 0;
     return {
       kind: "wiki",
-      pages: Array.isArray(pages) ? pages.length : 0,
+      pages: (Array.isArray(pages) ? pages.length : 0) + omittedPages,
       summary: text(wiki, "summary"),
     };
   }

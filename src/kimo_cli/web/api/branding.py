@@ -58,14 +58,22 @@ def _check_data_url_size(data_url: str, *, max_kb: int, field: str) -> None:
     # payload, and counting those would reject a file that is within the limit.
     compact = "".join(b64_part.split())
     padding = len(compact) - len(compact.rstrip("="))
+    # A base64 payload is a multiple of 4 characters and ends with at most two
+    # padding chars. Counting more than that as padding made the estimate below
+    # go negative while a lenient decoder ignores the surplus and accepts the
+    # whole string, so reject the malformed shape up front.
+    if not compact or padding > 2 or len(compact) % 4 != 0:
+        raise ValueError(f"{field} contains invalid base64 data")
     if len(compact) // 4 * 3 - padding > limit:
         raise ValueError(f"{field} decoded size exceeds {max_kb} KB")
 
     try:
-        raw = base64.b64decode(b64_part)
+        raw = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as e:
         raise ValueError(f"{field} contains invalid base64 data") from e
 
+    if not raw:
+        raise ValueError(f"{field} contains invalid base64 data")
     if len(raw) > limit:
         raise ValueError(f"{field} decoded size exceeds {max_kb} KB")
 

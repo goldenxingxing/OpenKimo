@@ -111,6 +111,7 @@ export const ToolbarTodoTab = memo(function ToolbarTodoTabComponent({
     <button
       type="button"
       onClick={onToggle}
+      aria-expanded={isActive}
       className={cn(
         "flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium transition-colors cursor-pointer border",
         isActive

@@ -13,15 +13,14 @@ def ensure_new_line() -> None:
     if not sys.stdout.isatty() or not sys.stdin.isatty():
         return
 
-    needs_break = True
     if sys.platform == "win32":
         column = _cursor_column_windows()
-        needs_break = column not in (None, 1)
     else:
         column = _cursor_column_unix()
-        needs_break = column not in (None, 1)
-
-    if needs_break:
+    # Only a positively confirmed column 1 means the cursor is already at the
+    # start of a line. An unknown column (query failed or timed out) breaks the
+    # line, as the docstring promises.
+    if column != 1:
         _write_newline()
 
 

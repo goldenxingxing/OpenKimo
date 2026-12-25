@@ -1,7 +1,10 @@
+import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import overload
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -77,12 +80,31 @@ class SlashCommandRegistry[F: Callable[..., None | Awaitable[None]]]:
                 aliases=alias_list,
             )
 
+            # Overwriting a primary command must drop the replaced command's
+            # aliases, or they keep resolving to the old implementation.
+            previous = self._commands.get(primary)
+            if previous is not None:
+                for old_alias in previous.aliases:
+                    if old_alias == primary:
+                        continue
+                    if self._command_aliases.get(old_alias) is previous:
+                        del self._command_aliases[old_alias]
+
             # Register primary command
             self._commands[primary] = cmd
             self._command_aliases[primary] = cmd
 
             # Register aliases pointing to the same command
             for alias in alias_list:
+                if alias != primary and alias in self._commands:
+                    # Never let an alias shadow another command's primary name:
+                    # lookup and listing would disagree about what it resolves to.
+                    logger.warning(
+                        "Skipping alias %r of slash command %r: it is already a command name",
+                        alias,
+                        primary,
+                    )
+                    continue
                 self._command_aliases[alias] = cmd
 
             return f

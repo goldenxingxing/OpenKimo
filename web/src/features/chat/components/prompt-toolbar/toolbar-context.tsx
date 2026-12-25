@@ -149,7 +149,10 @@ const RawUsageRow = ({
     return (
       <Tooltip>
         <TooltipTrigger asChild>
-          <div className="cursor-help">{content}</div>
+          {/* A button, so keyboard users can focus it to open the tooltip */}
+          <button type="button" className="w-full cursor-help text-left">
+            {content}
+          </button>
         </TooltipTrigger>
         <TooltipContent side="left">
           <p className="text-xs">{description}</p>

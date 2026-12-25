@@ -46,6 +46,9 @@ export function LoginPage({ onLogin }: LoginPageProps) {
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLInputElement>) => {
       if (e.key === "Enter") {
+        // Enter while an IME composition is active confirms the candidate, it
+        // is not a submit request.
+        if (e.nativeEvent.isComposing) return;
         // Without this the keydown handler and the form's implicit submit
         // both fire, logging the user in twice.
         e.preventDefault();
@@ -56,7 +59,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
   );
 
   return (
-    <div className="flex h-[100dvh] items-center justify-center bg-background px-4">
+    <div className="flex min-h-[100dvh] items-center justify-center bg-background px-4 py-8">
       <div className="w-full max-w-sm">
         <div className="mb-8 flex justify-center">
           <KimoCliBrand showVersion={false} />

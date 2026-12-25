@@ -527,7 +527,17 @@ async def test_mcp_server(
         from kimo_cli.mcp_oauth import has_mcp_oauth_tokens
 
         url = config.get("url")
-        if not url or not await has_mcp_oauth_tokens(str(url)):
+        if not isinstance(url, str) or not url:
+            # OAuth only applies to remote servers; `kimo mcp auth` refuses
+            # entries without a URL, so pointing at it would not help.
+            return MCPProbeResponse(
+                ok=False,
+                error=(
+                    f"Server '{name}' is configured with OAuth but has no URL. "
+                    "OAuth is only supported for remote servers."
+                ),
+            )
+        if not await has_mcp_oauth_tokens(url):
             # Probing would start the interactive OAuth login — a browser and a
             # callback listener on the server host, not in front of this user.
             return MCPProbeResponse(

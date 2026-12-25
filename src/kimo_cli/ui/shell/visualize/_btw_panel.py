@@ -69,14 +69,21 @@ def _build_bordered_line(text: str, reference_line: str, columns: int) -> str:
     line and wraps *text* between them, padded to fill the Panel width.
     Falls back to borderless if extraction fails.
     """
+    # render_to_ansi clamps the Rich console to at least 20 columns, so the
+    # panel — and this line — must use the same clamped width.
+    width = max(20, columns)
     left_m = _LEFT_BORDER_RE.match(reference_line)
     right_m = _RIGHT_BORDER_RE.search(reference_line)
     if not left_m or not right_m:
-        return f"  {text}"  # fallback: no border
+        # fallback: no border, still keep within the panel's width
+        inner = max(0, width - 2)
+        trimmed = _truncate_to_width(text, inner)
+        padding = " " * max(0, inner - _visible_width(trimmed))
+        return f"  {trimmed}{padding}"
     left = left_m.group(1)
     right = right_m.group(1)
-    # Inner width = total columns - 2 (border chars) - 2 (padding spaces)
-    inner_width = max(0, columns - 4)
+    # Inner width = total width - 2 (border chars) - 2 (padding spaces)
+    inner_width = max(0, width - 4)
     dim = "\x1b[2m"
     reset = "\x1b[0m"
     # Measure and cut by *visible* columns: ``ljust`` counts escape sequences as
@@ -203,12 +210,12 @@ class _BtwModalDelegate:
         border_bottom = lines[-1]
         content = lines[1:-1]
 
-        # Auto-scroll: during streaming, follow the bottom
+        # Auto-scroll: during streaming, follow the bottom. One row is reserved
+        # for the scroll hint below the content.
+        max_content = _BTW_MAX_VISIBLE_LINES - 3  # -2 borders, -1 hint
         if self._auto_scroll:
-            max_content = _BTW_MAX_VISIBLE_LINES - 2  # -2 for borders
             self._scroll_offset = max(0, len(content) - max_content)
 
-        max_content = _BTW_MAX_VISIBLE_LINES - 2
         max_offset = max(0, len(content) - max_content)
         self._scroll_offset = min(self._scroll_offset, max_offset)
         start = self._scroll_offset
@@ -226,10 +233,11 @@ class _BtwModalDelegate:
         hint_parts.append("↑/↓ scroll · Escape dismiss")
         hint_text = "  ·  ".join(hint_parts)
         hint_line = _build_bordered_line(hint_text, content[0] if content else "", columns)
-        if visible:
-            visible[-1] = hint_line
 
-        result = [border_top, *visible, border_bottom]
+        # The hint gets its own row instead of overwriting the last visible
+        # content row, so no content line (e.g. the streaming spinner) is lost
+        # and the above/below counts stay exact.
+        result = [border_top, *visible, hint_line, border_bottom]
         return ANSI("\n".join(result))
 
     # -- Protocol ------------------------------------------------------------

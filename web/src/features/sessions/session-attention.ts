@@ -53,6 +53,18 @@ export function applySnapshot(
   const last = new Map<string, Seen>();
   let pending = state.pending;
   for (const item of sessions) {
+    const before = state.last.get(item.session_id);
+    if (item.state === "restarting") {
+      // A snapshot that lands mid-restart is as transparent as the event:
+      // keep what was known before it, so the idle that follows is judged
+      // against the interrupted turn rather than against "restarting".
+      last.set(item.session_id, {
+        state: before?.state ?? "idle",
+        awaiting: before?.awaiting ?? false,
+        seq: item.seq,
+      });
+      continue;
+    }
     last.set(item.session_id, {
       state: item.state,
       awaiting: item.awaiting_input,

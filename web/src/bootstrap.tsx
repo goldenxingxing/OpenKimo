@@ -21,11 +21,21 @@ const isDynamicImportFailure = (error: Error): boolean =>
 
 const DYNAMIC_IMPORT_RELOAD_KEY = "kimo:dynamic-import-reload";
 
-const shouldReloadAfterDynamicImportFailure = (): boolean =>
-  sessionStorage.getItem(DYNAMIC_IMPORT_RELOAD_KEY) !== "1";
+const shouldReloadAfterDynamicImportFailure = (): boolean => {
+  try {
+    return sessionStorage.getItem(DYNAMIC_IMPORT_RELOAD_KEY) !== "1";
+  } catch {
+    // Storage blocked (private mode, sandboxed iframe): allow the one reload.
+    return true;
+  }
+};
 
 const markDynamicImportReloaded = (): void => {
-  sessionStorage.setItem(DYNAMIC_IMPORT_RELOAD_KEY, "1");
+  try {
+    sessionStorage.setItem(DYNAMIC_IMPORT_RELOAD_KEY, "1");
+  } catch {
+    // Storage unavailable: the reload still runs, only the loop guard is lost.
+  }
 };
 
 const setupDynamicImportRecovery = (): void => {
@@ -45,8 +55,10 @@ const setupDynamicImportRecovery = (): void => {
     (event: PromiseRejectionEvent) => {
       const { reason } = event;
       if (reason instanceof Error && isDynamicImportFailure(reason)) {
-        event.preventDefault();
         if (shouldReloadAfterDynamicImportFailure()) {
+          // Only claim the rejection when a reload really follows: otherwise
+          // the default reporting is the only trace of a still-broken page.
+          event.preventDefault();
           markDynamicImportReloaded();
           window.location.reload();
         }

@@ -83,10 +83,6 @@ export function GlobalConfigControls({
 
   const [isSelectorOpen, setIsSelectorOpen] = useState(false);
   const [lastBusySkip, setLastBusySkip] = useState<string[] | null>(null);
-  // The model change that was skipped for the busy sessions. The force-restart
-  // retry has to carry it, or the sessions get restarted without ever picking
-  // up the model the user asked for.
-  const [pendingDefaultModel, setPendingDefaultModel] = useState<string | null>(null);
   const [isSwitching, setIsSwitching] = useState(false);
   // Local fallback for the draft selection when the parent does not control it.
   const [localDraftModel, setLocalDraftModel] = useState<string | null>(null);
@@ -168,13 +164,11 @@ export function GlobalConfigControls({
 
       if (skippedBusy.length > 0) {
         setLastBusySkip(skippedBusy);
-        setPendingDefaultModel(effectiveModelName);
         toast.message(t("toasts:globalModel.busyTitle"), {
           description: t("toasts:globalModel.busyDesc", { count: skippedBusy.length }),
         });
       } else {
         setLastBusySkip(null);
-        setPendingDefaultModel(null);
       }
     } catch (err) {
       const message =
@@ -188,30 +182,34 @@ export function GlobalConfigControls({
       return;
     }
     try {
-      // Carry the skipped model change along: restarting the sessions without
-      // it would leave them on the old model, which is the opposite of what
-      // the user asked for when they hit the retry.
-      const resp = await update({
-        forceRestartBusySessions: true,
-        ...(pendingDefaultModel ? { defaultModel: pendingDefaultModel } : {}),
-      });
+      // The model change was already persisted when it was first requested;
+      // the restart picks up whatever the current config is. Resending the
+      // snapshot taken back then would revert a newer default set elsewhere.
+      const resp = await update({ forceRestartBusySessions: true });
       const restarted = resp.restartedSessionIds ?? [];
       const skippedBusy = resp.skippedBusySessionIds ?? [];
 
       setLastBusySkip(skippedBusy.length === 0 ? null : skippedBusy);
 
-      toast.success(t("toasts:restartBusy.successTitle"), {
-        description:
-          restarted.length > 0
-            ? t("toasts:restartBusy.successDesc", { count: restarted.length })
-            : t("toasts:restartBusy.successDescNone"),
-      });
+      if (skippedBusy.length > 0) {
+        // Sessions still busy were left alone: not a success, the retry stays.
+        toast.message(t("toasts:globalModel.busyTitle"), {
+          description: t("toasts:globalModel.busyDesc", { count: skippedBusy.length }),
+        });
+      } else {
+        toast.success(t("toasts:restartBusy.successTitle"), {
+          description:
+            restarted.length > 0
+              ? t("toasts:restartBusy.successDesc", { count: restarted.length })
+              : t("toasts:restartBusy.successDescNone"),
+        });
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : t("toasts:restartBusy.fallbackError");
       toast.error(t("toasts:restartBusy.errorTitle"), { description: message });
     }
-  }, [lastBusySkip, pendingDefaultModel, update, t]);
+  }, [lastBusySkip, update, t]);
 
   const attachments = usePromptInputAttachments();
 
