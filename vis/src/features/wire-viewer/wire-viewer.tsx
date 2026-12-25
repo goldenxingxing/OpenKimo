@@ -37,7 +37,7 @@ interface EventMeta {
 
 /** Build a map from event index -> grouping metadata.
  *  Handles parallel tool calls by tracking all in-flight calls. */
-function buildToolGrouping(events: WireEvent[]): Map<number, EventMeta> {
+export function buildToolGrouping(events: WireEvent[]): Map<number, EventMeta> {
   const meta = new Map<number, EventMeta>();
 
   // Track all active (unresolved) tool calls to handle parallel execution.
@@ -65,12 +65,25 @@ function buildToolGrouping(events: WireEvent[]): Map<number, EventMeta> {
         linkedToolName: name,
       });
     } else if (event.type === "ToolCallPart") {
-      const latest = getLatestActive();
-      meta.set(event.index, {
-        nestLevel: latest ? 1 : 0,
-        linkedToolCallId: latest?.id,
-        linkedToolName: latest?.name,
-      });
+      // A partial can arrive for a call other than the most recent one when
+      // calls run in parallel. Its own tool_call_id names the owner; only a
+      // part without one falls back to the latest active call.
+      const partId = event.payload.tool_call_id as string | undefined;
+      if (partId) {
+        const active = activeToolCalls.find((tc) => tc.id === partId);
+        meta.set(event.index, {
+          nestLevel: 1,
+          linkedToolCallId: partId,
+          linkedToolName: active?.name ?? toolCallNames.get(partId),
+        });
+      } else {
+        const latest = getLatestActive();
+        meta.set(event.index, {
+          nestLevel: latest ? 1 : 0,
+          linkedToolCallId: latest?.id,
+          linkedToolName: latest?.name,
+        });
+      }
     } else if (event.type === "ToolResult") {
       const tcId = event.payload.tool_call_id as string | undefined;
       const toolName = tcId ? toolCallNames.get(tcId) : undefined;
@@ -91,6 +104,60 @@ function buildToolGrouping(events: WireEvent[]): Map<number, EventMeta> {
   return meta;
 }
 
+/** Whether a key event target owns its own text input (window shortcuts must yield). */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null | undefined;
+  if (!element || typeof element !== "object") return false;
+  if (element.isContentEditable) return true;
+  const tag = element.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return typeof element.closest === "function"
+    ? element.closest("input, textarea, select, [contenteditable]") != null
+    : false;
+}
+
+/** Clamp the keyboard focus to the visible list, so it never points past it. */
+export function clampFocusIndex(current: number, length: number): number {
+  if (length <= 0) return 0;
+  return Math.min(Math.max(current, 0), length - 1);
+}
+
+/** Whether a key event may be handled as a wire-viewer shortcut. */
+export function isWireShortcutEvent(
+  event: Pick<
+    KeyboardEvent,
+    "defaultPrevented" | "isComposing" | "metaKey" | "ctrlKey" | "altKey" | "target"
+  >,
+): boolean {
+  // Never steal a shortcut that a dialog already handled, an IME is
+  // composing, a modifier is held, or an editable control owns.
+  if (event.defaultPrevented || event.isComposing) return false;
+  if (event.metaKey || event.ctrlKey || event.altKey) return false;
+  return !isEditableTarget(event.target);
+}
+
+/** Whether *index* exists in the data but is hidden by the active filters. */
+export function isHiddenByFilters(
+  events: WireEvent[],
+  filtered: WireEvent[],
+  index: number,
+): boolean {
+  return (
+    events.some((e) => e.index === index) && !filtered.some((e) => e.index === index)
+  );
+}
+
+/** Position of the next/previous error, wrapping around a list of *length*. */
+export function stepErrorPosition(
+  current: number,
+  length: number,
+  direction: "next" | "prev",
+): number {
+  if (length <= 0) return -1;
+  if (current < 0 || current >= length) return direction === "next" ? 0 : length - 1;
+  return direction === "next" ? (current + 1) % length : (current - 1 + length) % length;
+}
+
 export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scrollToToolCallId, onScrollTargetConsumed, agentScope }: WireViewerProps) {
   const [events, setEvents] = useState<WireEvent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -106,15 +173,31 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
   const [showUsageChart, setShowUsageChart] = useState(false);
   const [showIntegrity, setShowIntegrity] = useState(false);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+  // Declared here because a dataset switch below resets them.
+  const scrollTimerRef = useRef<number | null>(null);
+  const errorNavRef = useRef(-1);
+  const focusIndexRef = useRef(0);
+  const filteredRef = useRef<WireEvent[]>([]);
+  const eventsRef = useRef<WireEvent[]>([]);
+  const datasetRef = useRef(`${sessionId}:${agentScope ?? ""}`);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    if (refreshKey === 0) {
+    const datasetKey = `${sessionId}:${agentScope ?? ""}`;
+    if (datasetRef.current !== datasetKey) {
+      // Another session or sub-agent: indices, filters and selections from the
+      // previous dataset mean nothing here and must not carry over.
+      datasetRef.current = datasetKey;
+      setSelectedTypes(new Set());
       setExpandedSet(new Set());
+      setSelectedToolEvent(null);
       setSearchQuery("");
       setErrorsOnly(false);
+      setVisibleRange([0, 0]);
+      errorNavRef.current = -1;
+      focusIndexRef.current = 0;
     }
     const fetch = agentScope
       ? getSubagentWireEvents(sessionId, agentScope, refreshKey > 0)
@@ -189,6 +272,16 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
     }
     return result;
   }, [events, selectedTypes, errorsOnly, searchQuery, searchMatchSet]);
+  filteredRef.current = filtered;
+  eventsRef.current = events;
+
+  // Cancel a scheduled scroll only when the viewer itself unmounts.
+  useEffect(
+    () => () => {
+      if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
+    },
+    [],
+  );
 
   // Handle incoming scroll-to-tool-call-id from cross-reference navigation
   useEffect(() => {
@@ -198,24 +291,31 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
         (e.type === "ToolCall" && e.payload.id === scrollToToolCallId) ||
         (e.type === "ToolResult" && e.payload.tool_call_id === scrollToToolCallId),
     );
-    if (target) {
-      const pos = filtered.findIndex((e) => e.index === target.index);
-      if (pos >= 0 && virtuosoRef.current) {
-        setTimeout(() => {
-          virtuosoRef.current?.scrollToIndex({
-            index: pos,
-            align: "center",
-            behavior: "smooth",
-          });
-        }, 100);
-        setExpandedSet((prev) => {
-          const next = new Set(prev);
-          next.add(target.index);
-          return next;
+    if (!target) return;
+    // Wait for a filter to clear or the event list view to mount rather than
+    // consuming the request while the row cannot be reached.
+    if (!filtered.some((e) => e.index === target.index)) return;
+    if (!virtuosoRef.current) return;
+    if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = window.setTimeout(() => {
+      scrollTimerRef.current = null;
+      // Resolve the position when the scroll runs: the visible list may have
+      // changed during the delay.
+      const pos = filteredRef.current.findIndex((e) => e.index === target.index);
+      if (pos >= 0) {
+        virtuosoRef.current?.scrollToIndex({
+          index: pos,
+          align: "center",
+          behavior: "smooth",
         });
-        setSelectedToolEvent(target);
       }
-    }
+    }, 100);
+    setExpandedSet((prev) => {
+      const next = new Set(prev);
+      next.add(target.index);
+      return next;
+    });
+    setSelectedToolEvent(target);
     onScrollTargetConsumed?.();
   }, [scrollToToolCallId, events, filtered, onScrollTargetConsumed]);
 
@@ -259,19 +359,36 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
   );
 
   // Scroll to a specific event by its index in the original events array
-  const scrollToEventIndex = useCallback(
-    (eventIndex: number) => {
-      const pos = filtered.findIndex((e) => e.index === eventIndex);
-      if (pos >= 0 && virtuosoRef.current) {
-        virtuosoRef.current.scrollToIndex({
-          index: pos,
-          align: "center",
-          behavior: "smooth",
-        });
-      }
-    },
-    [filtered],
-  );
+  const scrollToEventIndex = useCallback((eventIndex: number) => {
+    const attempt = () => {
+      if (!virtuosoRef.current) return false;
+      const pos = filteredRef.current.findIndex((e) => e.index === eventIndex);
+      if (pos < 0) return false;
+      virtuosoRef.current.scrollToIndex({
+        index: pos,
+        align: "center",
+        behavior: "smooth",
+      });
+      return true;
+    };
+    if (attempt()) return;
+    // A type filter, errors-only or search may hide the clicked event: clear
+    // them so the row exists again, then scroll after it renders.
+    if (!isHiddenByFilters(eventsRef.current, filteredRef.current, eventIndex)) {
+      // Otherwise the list is still mounting (another view is being switched
+      // to); retry once the row has rendered, filters untouched.
+      window.setTimeout(() => {
+        attempt();
+      }, 100);
+      return;
+    }
+    setSelectedTypes(new Set());
+    setErrorsOnly(false);
+    setSearchQuery("");
+    window.setTimeout(() => {
+      attempt();
+    }, 100);
+  }, []);
 
   // Handle click on ToolCall / ToolResult to show detail panel
   const handleEventSelect = useCallback(
@@ -285,75 +402,84 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
     [],
   );
 
-  // Error navigation: track current error position
-  const errorNavRef = useRef(-1);
+  // Error navigation: only positions in the list currently shown are stepped
+  // through, so the counter cannot point past the visible errors or at one
+  // that is filtered out.
+  const visibleErrorIndices = useMemo(
+    () => filtered.filter(isErrorEvent).map((e) => e.index),
+    [filtered],
+  );
+
+  useEffect(() => {
+    errorNavRef.current = -1;
+  }, [visibleErrorIndices]);
 
   const navigateError = useCallback(
     (direction: "next" | "prev") => {
-      if (errorIndices.length === 0) return;
-      if (direction === "next") {
-        errorNavRef.current =
-          (errorNavRef.current + 1) % errorIndices.length;
-      } else {
-        errorNavRef.current =
-          errorNavRef.current <= 0
-            ? errorIndices.length - 1
-            : errorNavRef.current - 1;
-      }
-      const targetIndex = errorIndices[errorNavRef.current];
-      // Find position in filtered list
+      if (visibleErrorIndices.length === 0) return;
+      const position = stepErrorPosition(
+        errorNavRef.current,
+        visibleErrorIndices.length,
+        direction,
+      );
+      errorNavRef.current = position;
+      const targetIndex = visibleErrorIndices[position];
       const pos = filtered.findIndex((e) => e.index === targetIndex);
-      if (pos >= 0 && virtuosoRef.current) {
+      if (pos < 0) return;
+      // Auto-expand the error event
+      setExpandedSet((prev) => {
+        const next = new Set(prev);
+        next.add(targetIndex);
+        return next;
+      });
+      if (virtuosoRef.current) {
         virtuosoRef.current.scrollToIndex({
           index: pos,
           align: "center",
           behavior: "smooth",
         });
-        // Auto-expand the error event
-        setExpandedSet((prev) => {
-          const next = new Set(prev);
-          next.add(targetIndex);
-          return next;
-        });
       }
     },
-    [errorIndices, filtered],
+    [visibleErrorIndices, filtered],
   );
 
   // Keyboard navigation: focused event index in filtered list
-  const focusIndexRef = useRef(0);
+  useEffect(() => {
+    focusIndexRef.current = clampFocusIndex(focusIndexRef.current, filtered.length);
+  }, [filtered]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (!isWireShortcutEvent(e)) return;
       if (viewMode !== "events") return;
+      const lastIndex = filtered.length - 1;
+      const focusedIndex = () => clampFocusIndex(focusIndexRef.current, filtered.length);
 
       if (e.key === "j") {
+        if (lastIndex < 0) return;
         // Move focus down
         e.preventDefault();
-        focusIndexRef.current = Math.min(
-          focusIndexRef.current + 1,
-          filtered.length - 1,
-        );
+        focusIndexRef.current = Math.min(focusedIndex() + 1, lastIndex);
         virtuosoRef.current?.scrollToIndex({
           index: focusIndexRef.current,
           align: "center",
           behavior: "smooth",
         });
       } else if (e.key === "k") {
+        if (lastIndex < 0) return;
         // Move focus up
         e.preventDefault();
-        focusIndexRef.current = Math.max(focusIndexRef.current - 1, 0);
+        focusIndexRef.current = Math.max(focusedIndex() - 1, 0);
         virtuosoRef.current?.scrollToIndex({
           index: focusIndexRef.current,
           align: "center",
           behavior: "smooth",
         });
       } else if (e.key === "Enter") {
+        if (lastIndex < 0) return;
         // Toggle expand on focused event
         e.preventDefault();
-        const event = filtered[focusIndexRef.current];
+        const event = filtered[focusedIndex()];
         if (event) toggleExpand(event.index);
       } else if (e.key === "e") {
         // Jump to next error
@@ -436,7 +562,7 @@ export function WireViewer({ sessionId, refreshKey = 0, onNavigateToContext, scr
       />
 
       {/* Integrity panel (collapsible) */}
-      {showIntegrity && viewMode === "events" && integrityResult.orphans.length > 0 && (
+      {showIntegrity && viewMode === "events" && (
         <IntegrityPanel result={integrityResult} onScrollToIndex={scrollToEventIndex} />
       )}
 

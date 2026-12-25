@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import stat
+import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +34,22 @@ WORKSPACE_REGISTRY_SCHEMA_VERSION = 1
 #: it had shipped — nothing here had ever executed a Windows branch.
 _WINDOWS_LOCKS: dict[Path, threading.Lock] = {}
 _WINDOWS_LOCKS_GUARD = threading.Lock()
+
+#: Bounded retries while another process's marker becomes visible after the
+#: exclusive link reported that the name is taken.
+_MARKER_PUBLISH_ATTEMPTS = 20
+_MARKER_PUBLISH_DELAY_SECONDS = 0.05
+_WINDOWS_LOCK_RETRY_DELAY_SECONDS = 0.01
+_WINDOWS_LOCK_RETRY_LIMIT_SECONDS = 30.0
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    value
+    for value in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if value is not None
+)
 
 
 def _windows_lock(lock_path: Path) -> threading.Lock:
@@ -85,9 +104,16 @@ class WorkspaceRegistry:
                 raise ValueError("workspace identity marker does not match the registry")
             key = existing or requested or uuid4()
             previous = data["workspaces"].get(str(key))
-            if previous is not None and Path(previous["path"]).resolve(strict=False) != canonical:
+            if previous is not None and not _same_directory(previous["path"], canonical):
                 previous_root = Path(previous["path"])
-                if previous_root.is_dir():
+                try:
+                    previous_root.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    # The recorded directory is gone: the workspace was moved.
+                    pass
+                except OSError as exc:
+                    raise ValueError("previous workspace directory cannot be inspected") from exc
+                else:
                     raise ValueError(
                         "workspace identity is already registered at another directory"
                     )
@@ -107,15 +133,19 @@ class WorkspaceRegistry:
             raise ValueError("workspace is not registered or is unavailable")
         try:
             candidate = path.expanduser().resolve(strict=True)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise ValueError("workspace source file must exist") from exc
         if not candidate.is_file() or not candidate.is_relative_to(root):
             raise ValueError("workspace source file must be inside its registered workspace")
+        try:
+            digest = content_hash(candidate.read_bytes())
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("workspace source file cannot be read") from exc
         return SourceRef(
             kind="workspace-file",
             workspace_id=workspace_id,
             path=candidate.relative_to(root).as_posix(),
-            content_hash=content_hash(candidate.read_bytes()),
+            content_hash=digest,
         )
 
     def resolve(self, source: SourceRef) -> Path | None:
@@ -127,7 +157,7 @@ class WorkspaceRegistry:
             return None
         try:
             candidate = (root / source.path).resolve(strict=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             return None
         if not candidate.is_relative_to(root) or not candidate.is_file():
             return None
@@ -141,9 +171,20 @@ class WorkspaceRegistry:
             return None
         try:
             root = Path(record["path"]).resolve(strict=True)
-        except OSError:
+        except (OSError, RuntimeError):
             return None
-        return root if root.is_dir() else None
+        if not root.is_dir():
+            return None
+        # A directory that carries an identity marker must carry this exact
+        # UUID; a copied tree that kept someone else's marker is not that
+        # workspace.  Roots registered without a marker stay valid.
+        try:
+            marker_id = _read_workspace_identity(root)
+        except (OSError, ValueError):
+            return None
+        if marker_id is not None and marker_id != workspace_id:
+            return None
+        return root
 
     def _read(self) -> RegistryData:
         if not self.path.exists():
@@ -162,7 +203,7 @@ class WorkspaceRegistry:
     @staticmethod
     def _id_for_path(data: RegistryData, path: Path) -> UUID | None:
         for raw_id, record in data["workspaces"].items():
-            if Path(record["path"]).resolve(strict=False) == path:
+            if _same_directory(record["path"], path):
                 return UUID(raw_id)
         return None
 
@@ -180,11 +221,11 @@ class WorkspaceRegistry:
                 # thread reach msvcrt.locking while this one still holds the
                 # range, which is the case that fails.
                 with _windows_lock(lock_path):
-                    if lock_file.tell() == 0:
+                    if os.fstat(lock_file.fileno()).st_size == 0:
                         lock_file.write(b"\0")
                         lock_file.flush()
                     lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    _lock_windows_range(msvcrt, lock_file)
                     try:
                         yield
                     finally:
@@ -210,6 +251,36 @@ def _canonical_directory(path: Path) -> Path:
     return canonical
 
 
+def _same_directory(recorded: str, canonical: Path) -> bool:
+    """Whether a recorded root still names *canonical*, without trusting resolve to fail cleanly."""
+    try:
+        return Path(recorded).resolve(strict=False) == canonical
+    except (OSError, RuntimeError):
+        return False
+
+
+def _lock_windows_range(msvcrt_module: Any, lock_file: Any) -> None:
+    """Acquire the byte-range lock without blocking the whole process forever.
+
+    `LK_LOCK` retries for a fixed ten attempts and then raises, and a blocking
+    call also holds the GIL while it waits.  `LK_NBLCK` with a short sleep in
+    between is both cancellable and exact about what failed.
+    """
+    deadline = time.monotonic() + _WINDOWS_LOCK_RETRY_LIMIT_SECONDS
+    while True:
+        lock_file.seek(0)
+        try:
+            msvcrt_module.locking(lock_file.fileno(), msvcrt_module.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            contended = exc.errno in {
+                getattr(errno, name, None) for name in ("EACCES", "EDEADLK", "EAGAIN", "EDEADLOCK")
+            }
+            if not contended or time.monotonic() >= deadline:
+                raise TimeoutError("workspace registry lock could not be acquired") from exc
+            time.sleep(_WINDOWS_LOCK_RETRY_DELAY_SECONDS)
+
+
 def _identity_marker_path(root: Path) -> Path:
     return root / WORKSPACE_IDENTITY_MARKER
 
@@ -222,16 +293,31 @@ def _read_workspace_identity(root: Path) -> UUID | None:
         return None
     if not stat.S_ISREG(marker_stat.st_mode):
         raise ValueError("workspace identity marker must be a regular file")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(marker, flags)
     except OSError as exc:
         raise ValueError("workspace identity marker cannot be opened safely") from exc
     try:
+        opened_stat = os.fstat(fd)
+        if not stat.S_ISREG(opened_stat.st_mode) or (
+            opened_stat.st_dev,
+            opened_stat.st_ino,
+        ) != (marker_stat.st_dev, marker_stat.st_ino):
+            # The name was swapped between lstat and open: a FIFO would make
+            # the read below block forever and a replaced file is not the one
+            # that was checked.
+            raise ValueError("workspace identity marker cannot be opened safely")
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         with os.fdopen(fd, "r", encoding="utf-8") as input_file:
+            fd = -1
             parsed = json.load(input_file)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("workspace identity marker must be valid UTF-8 JSON") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return _validate_workspace_identity(parsed)
 
 
@@ -242,11 +328,58 @@ def _ensure_workspace_identity(root: Path, workspace_id: UUID) -> None:
             raise ValueError("workspace identity marker does not match the registry")
         return
     marker = _identity_marker_path(root)
+    payload = json.dumps(
+        {
+            "schema_version": WORKSPACE_IDENTITY_SCHEMA_VERSION,
+            "workspace_id": str(workspace_id),
+        },
+        separators=(",", ":"),
+    )
+    # Publish by hard-linking a fully written, fsynced temp file: readers see
+    # either no marker or the complete marker, and an existing marker is never
+    # overwritten — it is compared instead.
+    fd, temp_name = tempfile.mkstemp(
+        dir=root, prefix=f"{WORKSPACE_IDENTITY_MARKER}.", suffix=".tmp"
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temp_path, 0o600)
+        for attempt in range(_MARKER_PUBLISH_ATTEMPTS):
+            try:
+                os.link(temp_path, marker)
+                return
+            except FileExistsError:
+                existing = _read_workspace_identity(root)
+                if existing is not None:
+                    if existing != workspace_id:
+                        raise ValueError(
+                            "workspace identity marker does not match the registry"
+                        ) from None
+                    return
+            except OSError as exc:
+                if exc.errno not in _LINK_UNSUPPORTED_ERRNOS:
+                    raise ValueError("workspace identity marker cannot be created safely") from exc
+                _write_identity_marker_exclusively(marker, workspace_id)
+                return
+            if attempt + 1 < _MARKER_PUBLISH_ATTEMPTS:
+                time.sleep(_MARKER_PUBLISH_DELAY_SECONDS * (attempt + 1))
+        raise ValueError("workspace identity marker cannot be created safely")
+    finally:
+        with contextlib.suppress(OSError):
+            temp_path.unlink()
+
+
+def _write_identity_marker_exclusively(marker: Path, workspace_id: UUID) -> None:
+    """Fallback for filesystems without hard links; still never overwrites."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(marker, flags, 0o600)
     except FileExistsError as exc:
-        existing = _read_workspace_identity(root)
+        existing = _read_workspace_identity(marker.parent)
         if existing != workspace_id:
             raise ValueError("workspace identity marker does not match the registry") from exc
         return
@@ -323,13 +456,18 @@ def _validate_registry(parsed: object) -> tuple[RegistryData, bool]:
         raise ValueError("workspace registry has an invalid shape")
     workspaces = cast(dict[object, object], workspaces_value)
     validated: dict[str, WorkspaceRecord] = {}
+    normalized_keys = False
     for raw_id, raw_record in workspaces.items():
         if not isinstance(raw_id, str) or not isinstance(raw_record, dict):
             raise ValueError("workspace registry has an invalid shape")
         try:
-            UUID(raw_id)
+            canonical_id = str(UUID(raw_id))
         except ValueError as exc:
             raise ValueError("workspace registry contains an invalid UUID") from exc
+        if canonical_id in validated:
+            # Two spellings of one UUID would be two records for one workspace.
+            raise ValueError("workspace registry contains a duplicate workspace UUID")
+        normalized_keys = normalized_keys or canonical_id != raw_id
         record = cast(dict[str, Any], raw_record)
         if set(record) != {"path", "last_seen_at"}:
             raise ValueError("workspace registry has an invalid shape")
@@ -346,8 +484,8 @@ def _validate_registry(parsed: object) -> tuple[RegistryData, bool]:
             raise ValueError("workspace registry has an invalid timestamp") from exc
         if timestamp.tzinfo is None:
             raise ValueError("workspace registry timestamps must include a timezone")
-        validated[raw_id] = {"path": path, "last_seen_at": last_seen_at}
+        validated[canonical_id] = {"path": path, "last_seen_at": last_seen_at}
     return (
         {"schema_version": WORKSPACE_REGISTRY_SCHEMA_VERSION, "workspaces": validated},
-        migrated,
+        migrated or normalized_keys,
     )

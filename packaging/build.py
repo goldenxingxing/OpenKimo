@@ -34,12 +34,14 @@ import plistlib
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
@@ -390,12 +392,49 @@ def _unpin_local_wheels(build_dir: Path, wheels_dir: Path) -> None:
     removed = 0
     for info in build_dir.rglob("*.dist-info"):
         if info.name.split("-")[0] in names:
-            shutil.rmtree(info, ignore_errors=True)
+            _remove_installed_distribution(info)
             removed += 1
     if removed:
         print(f"  unpinned {removed} locally built package(s) so they are reinstalled")
 
     _evict_dropped_local_packages(build_dir, names)
+
+
+def _remove_installed_distribution(info: Path) -> None:
+    """Delete a distribution's files as its own RECORD lists them, then its metadata.
+
+    Dropping only ``*.dist-info`` left the package importable with nothing
+    recording where it came from: the stale copy shadowed the reinstalled one,
+    so an edited module could run old code and no manifest showed it.
+    """
+    site = info.parent
+    try:
+        record = (info / "RECORD").read_text(encoding="utf-8")
+    except OSError:
+        record = ""
+    parents: set[Path] = set()
+    for line in record.splitlines():
+        relative = line.split(",", 1)[0].strip()
+        if not relative:
+            continue
+        candidate = (site / relative).resolve(strict=False)
+        # RECORD also lists console scripts outside site-packages; only files
+        # this distribution owns inside it are removed here.
+        if candidate == site or not candidate.is_relative_to(site):
+            continue
+        if candidate.is_file() or candidate.is_symlink():
+            candidate.unlink(missing_ok=True)
+            parents.add(candidate.parent)
+    shutil.rmtree(info, ignore_errors=True)
+    # RECORD names files, not the directories that only held them.
+    for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+        current = parent
+        while current != site and current.is_relative_to(site):
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
 
 
 #: Names this build installed into the layer last time, so the next build can
@@ -1181,30 +1220,151 @@ def create_app_bundle(cfg: BuildConfig, export_dir: Path) -> Path:
     # A freshly built Vite dist always wins over the committed pre-built
     # artefact. Otherwise the version-string baked into the committed copy
     # at last commit would override whatever the current kimo-cli version is.
-    static_src = KIMO_CLI / "web" / "dist"           # fresh Vite build output
-    static_alt = KIMO_CLI / "src" / "kimo_cli" / "web" / "static"  # committed pre-built fallback
+    static_source = _frontend_static_source()
+    if static_source is None:
+        raise RuntimeError(
+            "no web UI to ship: neither web/dist nor src/kimo_cli/web/static has "
+            "files. Run `cd web && npm ci && npm run build` before packaging."
+        )
+    # `--skip-frontend` skips running npm, never the copy: a dist that is
+    # already built still beats the committed copy.
     static_dest = resources / "kimo_cli" / "web" / "static"
-    if not cfg.skip_frontend and static_src.exists() and any(static_src.iterdir()):
-        # Fresh Vite build — replace whatever copy_kimo_cli_source brought over.
-        if static_dest.exists():
-            shutil.rmtree(static_dest)
-        shutil.copytree(static_src, static_dest)
-    elif static_alt.exists() and any(static_alt.iterdir()):
-        # No fresh build; fall back to the committed pre-built artefact already
-        # copied by copy_kimo_cli_source. No-op.
-        pass
-    else:
-        print("  ! frontend not built; KIMO_WEB_STATIC_DIR will be empty.\n"
-              "    Run `cd web && npm ci && npm run build` "
-              "before packaging, or remove --skip-frontend.")
+    if static_dest.exists():
+        shutil.rmtree(static_dest)
+    shutil.copytree(static_source, static_dest)
+    print(f"  shipped web UI from {static_source.relative_to(KIMO_CLI)}")
 
     return bundle
 
 
+def _frontend_static_source() -> Path | None:
+    """The UI directory that ships: the fresh Vite build, else the committed copy."""
+    for candidate in (
+        KIMO_CLI / "web" / "dist",  # fresh Vite build output
+        KIMO_CLI / "src" / "kimo_cli" / "web" / "static",  # committed pre-built copy
+    ):
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return candidate
+    return None
+
+
 # ---- 7. sign + DMG --------------------------------------------------------
 
+#: Thin and universal Mach-O magics, in both byte orders.
+_MACHO_MAGICS = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }
+)
+_THIN_BIG_ENDIAN_MAGICS = frozenset({b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf"})
+_THIN_LITTLE_ENDIAN_MAGICS = frozenset({b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"})
+_FAT_MAGICS = frozenset(
+    {b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+)
+_FAT_WIDE_MAGICS = frozenset({b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"})
+_FAT_BIG_ENDIAN_MAGICS = frozenset({b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"})
+_MAX_FAT_SLICES = 64
+
+# mach-o/loader.h filetype values: what a file *is*, regardless of its name.
+_MH_EXECUTE = 0x2
+_MH_DYLIB = 0x6
+_MH_BUNDLE = 0x8
+_MH_DYLIB_STUB = 0x9
+_MACHO_LIBRARY_TYPES = frozenset({_MH_DYLIB, _MH_BUNDLE, _MH_DYLIB_STUB})
+
+
+def _thin_filetype(handle: BinaryIO) -> int | None:
+    """Filetype of a thin Mach-O at the current position, or None."""
+    magic = handle.read(4)
+    if magic in _THIN_BIG_ENDIAN_MAGICS:
+        order = ">"
+    elif magic in _THIN_LITTLE_ENDIAN_MAGICS:
+        order = "<"
+    else:
+        return None
+    rest = handle.read(12)
+    if len(rest) != 12:
+        return None
+    # magic, cputype, cpusubtype, filetype
+    return struct.unpack(order + "I", rest[8:12])[0]
+
+
+def _fat_filetypes(handle: BinaryIO, magic: bytes) -> tuple[int, ...]:
+    """Filetypes of every slice in a universal binary."""
+    order = ">" if magic in _FAT_BIG_ENDIAN_MAGICS else "<"
+    wide = magic in _FAT_WIDE_MAGICS
+    count_bytes = handle.read(4)
+    if len(count_bytes) != 4:
+        return ()
+    count = struct.unpack(order + "I", count_bytes)[0]
+    if count > _MAX_FAT_SLICES:
+        return ()
+    entry_size = 32 if wide else 20
+    types: list[int] = []
+    for _ in range(count):
+        entry = handle.read(entry_size)
+        if len(entry) != entry_size:
+            break
+        offset = struct.unpack(order + ("Q" if wide else "I"), entry[8 : 16 if wide else 12])[0]
+        next_entry = handle.tell()
+        handle.seek(offset)
+        filetype = _thin_filetype(handle)
+        if filetype is not None:
+            types.append(filetype)
+        handle.seek(next_entry)
+    return tuple(types)
+
+
+def _macho_filetypes(path: Path) -> tuple[int, ...]:
+    """Mach-O filetype of each slice in *path*; empty when it is not Mach-O.
+
+    Signing has to follow this, not the name or the permission bits: a shell
+    wrapper in bin/ is executable but not a process image, while a dylib with
+    an unusual suffix is still a library that has to be signed first.
+    """
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+            if magic in _THIN_LITTLE_ENDIAN_MAGICS or magic in _THIN_BIG_ENDIAN_MAGICS:
+                handle.seek(0)
+                filetype = _thin_filetype(handle)
+                return () if filetype is None else (filetype,)
+            if magic in _FAT_MAGICS:
+                return _fat_filetypes(handle, magic)
+    except OSError:
+        return ()
+    return ()
+
+
+def _require_host_arch(arch: str) -> None:
+    """Refuse a target arch the toolchain here cannot produce."""
+    host = platform.machine()
+    if arch != host:
+        raise SystemExit(
+            f"--arch {arch} cannot be built on this {host} host: uv and "
+            "venvstacks build and export for the host platform only, so the "
+            "bundle would carry host slices under the requested arch's name."
+        )
+
+
 def _macho_min_os(path: Path) -> str | None:
-    """Return the minimum macOS version a Mach-O file declares, if any."""
+    """Return the minimum macOS version a Mach-O file declares.
+
+    ``None`` means "not a Mach-O file" and nothing else.  A Mach-O whose load
+    commands cannot be read, or that carries no deployment-target command at
+    all, raises: swallowing that as "nothing to check" shipped binaries past
+    the floor check that the step announces it performed.
+
+    Both spellings count: current binaries use ``LC_BUILD_VERSION`` (``minos``)
+    while older toolchains emit ``LC_VERSION_MIN_MACOSX`` (``version``).
+    """
     # The comment in verify_min_macos promises a 4-byte magic check; without
     # it every file in the bundle spawned an otool process, which dominates
     # the whole verification step.
@@ -1213,34 +1373,35 @@ def _macho_min_os(path: Path) -> str | None:
             magic = fh.read(4)
     except OSError:
         return None
-    if magic not in (
-        b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",  # 32-bit
-        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",  # 64-bit
-        b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",  # fat
-        b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",  # fat64
-    ):
+    if magic not in _MACHO_MAGICS:
         return None
     try:
         out = subprocess.run(
             ["otool", "-l", str(path)],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout
-    except (subprocess.CalledProcessError, OSError):
-        return None
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise RuntimeError(f"cannot read Mach-O load commands of {path}: {exc}") from exc
     versions: list[str] = []
+    command = ""
     for line in out.splitlines():
         fields = line.split()
         # Universal (fat) binaries print one load-command block per slice;
-        # the bundle's floor must be the MAX across all slices.
-        # LC_BUILD_VERSION carries "minos X.Y" (the deployment floor) and
-        # "version Z.W" (the SDK). Only minos is the deployment target; the
-        # version field is the SDK and must NOT be treated as a minos — an
-        # SDK like 1267.0 would otherwise win the max and fail every build.
-        # Older LC_VERSION_MIN_MACOSX carries "version X.Y", but modern
-        # binaries (and every one this bundle ships) use LC_BUILD_VERSION.
-        if len(fields) == 2 and fields[0] == "minos":
+        # the bundle's floor must be the MAX across all slices.  `cmd` opens
+        # each block, and only the deployment command of that block counts:
+        # LC_BUILD_VERSION carries "minos X.Y" (the floor) next to "version
+        # Z.W" (the SDK), and an SDK like 1267.0 must never win the max.
+        if len(fields) == 2 and fields[0] == "cmd":
+            command = fields[1]
+        elif (len(fields) == 2 and fields[0] == "minos" and command == "LC_BUILD_VERSION") or (
+            len(fields) == 2 and fields[0] == "version" and command == "LC_VERSION_MIN_MACOSX"
+        ):
             versions.append(fields[1])
-    return max(versions, key=_version_tuple) if versions else None
+    if not versions:
+        raise RuntimeError(f"{path} is a Mach-O file with no macOS deployment target load command")
+    return max(versions, key=_version_tuple)
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:
@@ -1299,26 +1460,30 @@ def sign_app(cfg: BuildConfig, bundle: Path) -> None:
     # Hardened runtime and a secure timestamp only make sense for a notarized
     # Developer ID build: a local self-signed identity has no timestamp server to
     # talk to (`--timestamp` fails outright) and nothing to notarize.
-    is_developer_id = cfg.sign_identity.startswith("Developer ID")
-    base = ["codesign", "--force", "--sign", cfg.sign_identity, "--no-strict"]
+    identity = _signing_name(cfg)
+    is_developer_id = identity.startswith("Developer ID")
+    base = ["codesign", "--force", "--sign", identity, "--no-strict"]
     if is_developer_id:
         base += ["--options", "runtime", "--timestamp"]
 
-    lib_targets: list[Path] = []
-    for ext in (".dylib", ".so"):
-        lib_targets.extend(sorted(bundle.rglob(f"*{ext}")))
-    # Mach-O executables in bin/ directories become processes when spawned
-    # (e.g. supervisor → app-layer python wrapper → cpython interpreter), so
-    # they need the entitlement to dlopen ad-hoc-signed extension .so files
-    # without macOS rejecting the load as "different Team IDs".
-    exe_targets: list[Path] = []
-    for bin_dir in bundle.rglob("bin"):
-        if bin_dir.is_dir():
-            for entry in sorted(bin_dir.iterdir()):
-                if entry.is_file() and not entry.is_symlink() and os.access(entry, os.X_OK):
-                    exe_targets.append(entry)
-
     launcher = bundle / "Contents" / "MacOS" / cfg.app_name
+    lib_targets: list[Path] = []
+    # Mach-O executables become processes when spawned (e.g. supervisor →
+    # app-layer python wrapper → cpython interpreter), so they need the
+    # entitlement to dlopen ad-hoc-signed extension .so files without macOS
+    # rejecting the load as "different Team IDs".  Selection is by Mach-O
+    # filetype: a `*.dylib`/`*.so` glob missed unusual suffixes and included
+    # non-Mach-O files, and "executable bit in bin/" signed wrapper scripts as
+    # if they were process images.
+    exe_targets: list[Path] = []
+    for entry in sorted(bundle.rglob("*")):
+        if not entry.is_file() or entry.is_symlink() or entry == launcher:
+            continue
+        filetypes = _macho_filetypes(entry)
+        if any(filetype in _MACHO_LIBRARY_TYPES for filetype in filetypes):
+            lib_targets.append(entry)
+        elif _MH_EXECUTE in filetypes:
+            exe_targets.append(entry)
 
     # Sign libraries first (no entitlements; they're loaded, not run).
     for path in lib_targets:
@@ -1358,6 +1523,49 @@ def sign_app(cfg: BuildConfig, bundle: Path) -> None:
 _LAUNCHER_ENTITLEMENTS_FILE = Path(__file__).resolve().parent / "launcher.entitlements"
 
 
+def _installed_signing_identities() -> list[tuple[str, str]]:
+    """(sha1, common name) of each code-signing identity the keychain offers."""
+    output = subprocess.run(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    identities: list[tuple[str, str]] = []
+    for line in output.splitlines():
+        match = re.match(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.*)"\s*$', line)
+        if match is not None:
+            identities.append((match.group(1).lower(), match.group(2)))
+    return identities
+
+
+def resolve_signing_identity(sign_identity: str) -> str | None:
+    """The installed identity's common name for *sign_identity*, or None.
+
+    ``security find-identity`` lists each identity as ``1) <sha1> "<common
+    name>"`` and codesign reports ``Authority=<common name>``.  A team that
+    pinned the SHA-1 prefix (the form the keychain accepts) therefore used to
+    fail the install check and the post-sign verification even though the
+    identity was present; matching either spelling fixes both.
+    """
+    wanted = sign_identity.strip()
+    if not wanted:
+        return None
+    for digest, name in _installed_signing_identities():
+        if name == wanted:
+            return name
+        if re.fullmatch(r"[0-9a-fA-F]{8,40}", wanted) and digest.startswith(wanted.lower()):
+            return name
+    return None
+
+
+def _signing_name(cfg: BuildConfig) -> str:
+    """The identity name codesign will use and report for *cfg*."""
+    if cfg.sign_identity == "-":
+        return "-"
+    return resolve_signing_identity(cfg.sign_identity) or cfg.sign_identity
+
+
 def require_signing_identity(cfg: BuildConfig) -> None:
     """Fail before the (long) build if the configured identity is not installed.
 
@@ -1373,13 +1581,7 @@ def require_signing_identity(cfg: BuildConfig) -> None:
         print("!! Signing ad-hoc: macOS TCC grants will not survive the next build.")
         print("!! Set [build] sign_identity in packaging/brand.toml, or pass --sign-identity.")
         return
-    installed = subprocess.run(
-        ["security", "find-identity", "-v", "-p", "codesigning"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
-    if f'"{cfg.sign_identity}"' not in installed:
+    if resolve_signing_identity(cfg.sign_identity) is None:
         raise SystemExit(
             f"✘ code-signing identity {cfg.sign_identity!r} is not installed.\n"
             "  Builds must use one stable identity, otherwise macOS drops the app's\n"
@@ -1409,9 +1611,10 @@ def verify_signed(cfg: BuildConfig, bundle: Path) -> None:
     if cfg.sign_identity == "-":
         print("  note: ad-hoc signature — macOS TCC grants will not survive the next build")
         return
-    if f"Authority={cfg.sign_identity}" not in text:
+    identity = _signing_name(cfg)
+    if f"Authority={identity}" not in text:
         raise SystemExit(
-            f"✘ {bundle.name} is not signed by {cfg.sign_identity!r}.\n"
+            f"✘ {bundle.name} is not signed by {identity!r}.\n"
             "  Every build must use the same stable identity, or macOS drops the "
             "app's TCC grants on each update.\n"
             "  Create it once: packaging/make_local_signing_identity.sh\n"
@@ -1430,7 +1633,7 @@ def verify_signed(cfg: BuildConfig, bundle: Path) -> None:
             "macOS TCC grants will not survive the next build.\n"
             f"{req_text.strip()}"
         )
-    print(f"  designated requirement is certificate-based ({cfg.sign_identity})")
+    print(f"  designated requirement is certificate-based ({identity})")
 
 
 def create_dmg(cfg: BuildConfig, bundle: Path) -> Path:
@@ -1494,12 +1697,19 @@ def verify_bundle_matches_source(bundle: Path) -> None:
             if shipped is None:
                 problems.append(f"{package.name}: in the workspace, absent from the bundle")
                 continue
+            source_modules = {path.relative_to(package) for path in package.rglob("*.py")}
             for path in sorted(package.rglob("*.py")):
                 mirror = shipped / path.relative_to(package)
                 if not mirror.is_file():
                     problems.append(f"{package.name}: {path.relative_to(package)} missing")
                 elif mirror.read_bytes() != path.read_bytes():
                     problems.append(f"{package.name}: {path.relative_to(package)} differs")
+            # The other direction too: a module installed here that the
+            # workspace no longer has would keep importing the old code.
+            for extra in sorted(
+                {path.relative_to(shipped) for path in shipped.rglob("*.py")} - source_modules
+            ):
+                problems.append(f"{package.name}: {extra} is installed but not in the workspace")
 
     # The other direction: something built here once, still installed, and no
     # longer in the workspace — how a renamed package survives in the layer.
@@ -1522,28 +1732,40 @@ def verify_bundle_matches_source(bundle: Path) -> None:
 
     # The web UI is not a Python package, so the comparison above never saw
     # it — which is how a frontend from five days earlier shipped inside a
-    # bundle whose Python was current.
+    # bundle whose Python was current.  The comparison runs unconditionally
+    # against whatever create_app_bundle ships: the fresh build when there is
+    # one, else the committed copy.  A bundle without the static directory
+    # used to pass silently, because the whole block was skipped when
+    # static/ was absent in the bundle.
     shipped_static = bundle / "Contents" / "Resources" / "kimo_cli" / "web" / "static"
-    source_static = KIMO_CLI / "src" / "kimo_cli" / "web" / "static"
-    if source_static.is_dir():
-        if not shipped_static.is_dir():
-            problems.append("web/static: built here, absent from the bundle")
-        else:
-            for path in sorted(source_static.rglob("*")):
-                if not path.is_file():
-                    continue
-                mirror = shipped_static / path.relative_to(source_static)
-                if not mirror.is_file():
-                    problems.append(f"web/static: {path.relative_to(source_static)} missing")
-                elif mirror.read_bytes() != path.read_bytes():
-                    problems.append(f"web/static: {path.relative_to(source_static)} differs")
+    source_static = _frontend_static_source()
+    if source_static is None:
+        problems.append(
+            "web/static: nothing to ship (web/dist and src/kimo_cli/web/static are empty)"
+        )
+    elif not shipped_static.is_dir():
+        problems.append("web/static: built here, absent from the bundle")
+    else:
+        shipped_files = {
+            path.relative_to(shipped_static) for path in shipped_static.rglob("*") if path.is_file()
+        }
+        source_files = {
+            path.relative_to(source_static) for path in source_static.rglob("*") if path.is_file()
+        }
+        for relative in sorted(source_files):
+            mirror = shipped_static / relative
+            if not mirror.is_file():
+                problems.append(f"web/static: {relative} missing")
+            elif mirror.read_bytes() != (source_static / relative).read_bytes():
+                problems.append(f"web/static: {relative} differs")
+        for relative in sorted(shipped_files - source_files):
+            problems.append(f"web/static: {relative} shipped but not in the source UI")
 
     if problems:
-        raise RuntimeError(
-            "the bundle does not match the source:\n  " + "\n  ".join(problems[:20])
-        )
+        raise RuntimeError("the bundle does not match the source:\n  " + "\n  ".join(problems[:20]))
     print(f"  {len(built_here)} locally built package(s) match the source byte for byte")
-    print("  web/static matches what npm run build produced")
+    assert source_static is not None  # no problems means a source was found and compared
+    print(f"  web/static matches {source_static.relative_to(KIMO_CLI)} file for file")
 
 
 def main(argv: list[str]) -> int:
@@ -1557,11 +1779,6 @@ def main(argv: list[str]) -> int:
     print(f"Arch:       {cfg.arch}")
     print(f"Output:     {cfg.output_dir}")
 
-    if cfg.arch != platform.machine():
-        print(f"!! Warning: --arch {cfg.arch} differs from host {platform.machine()}; venvstacks layers will follow the host platform and the resulting app likely won't run on the target arch.", file=sys.stderr)
-
-    require_signing_identity(cfg)
-
     if cfg.dmg_only:
         bundle = cfg.output_dir / f"{cfg.app_name}.app"
         if not bundle.exists():
@@ -1569,6 +1786,12 @@ def main(argv: list[str]) -> int:
             return 2
         create_dmg(cfg, bundle)
         return 0
+
+    # venvstacks and uv build for the host platform only.  Asking for another
+    # arch used to print a warning and then ship a bundle carrying host slices
+    # under the requested arch's DMG name.
+    _require_host_arch(cfg.arch)
+    require_signing_identity(cfg)
 
     if not cfg.skip_frontend:
         build_frontend(cfg)

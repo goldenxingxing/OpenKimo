@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shlex
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from kaos.local import local_kaos
 from kosong.tooling import ToolReturnValue
@@ -40,8 +41,8 @@ from kimo_cli.wiki.value_gate import contains_sensitive_text
 
 if TYPE_CHECKING:
     from kimo_cli.soul.agent import Runtime
+    from kimo_cli.wiki.workspaces import WorkspaceRegistry
 
-_MAX_RESULT_BYTES = 128 * 1024
 _MAX_TRACKED_TURNS = 32
 _MAX_TRACKED_EVIDENCE_PER_TURN = 64
 _MAX_IN_FLIGHT_TOOL_CALLS = 128
@@ -69,6 +70,8 @@ class _TrackedEvidence:
     evidence_id: str
     source_class: str
     triggering: bool
+    reliable: bool
+    stable_snapshot: bool
 
 
 class WikiEvidenceReporter:
@@ -155,7 +158,7 @@ class WikiEvidenceReporter:
                 mutation=mutation,
             )
         elif tool_type in {Glob, Grep}:
-            verified_search = _verified_workspace_search(
+            verified_search = await _verified_workspace_search(
                 self._runtime,
                 tool_type,
                 arguments,
@@ -220,6 +223,8 @@ class WikiEvidenceReporter:
                         evidence_id=evidence.evidence_id,
                         source_class=evidence.source_class,
                         triggering=evidence.triggering,
+                        reliable=evidence.reliable,
+                        stable_snapshot=evidence.stable_snapshot,
                     )
                 )
                 del records[_MAX_TRACKED_EVIDENCE_PER_TURN:]
@@ -243,7 +248,7 @@ class WikiEvidenceReporter:
             return None
 
         summary_hash = content_hash(normalized.encode("utf-8"))
-        evidence_ids = tuple(record.evidence_id for record in triggering[:_MAX_CHECKPOINT_EVIDENCE])
+        evidence_ids = _checkpoint_evidence_ids(triggering)
         merged = await self._coordinator.attach_root_evidence_to_equivalent_subagent(
             summary_hash=summary_hash,
             evidence_ids=evidence_ids,
@@ -266,7 +271,12 @@ class WikiEvidenceReporter:
         """
         if self._producer_role != "subagent":
             return ()
-        return tuple(self._sealed_refs[:_MAX_CHECKPOINT_EVIDENCE])
+        # A checkpoint is admitted as a whole: mixing a reliable web document
+        # with an unreliable shell transcript makes every source in it
+        # unreliable.  When a reliable snapshot exists, only those ground it.
+        reliable = tuple(ref for ref in self._sealed_refs if ref.reliable and ref.stable_snapshot)
+        chosen = reliable or tuple(self._sealed_refs)
+        return chosen[:_MAX_CHECKPOINT_EVIDENCE]
 
     def _current_root_turn_id(self) -> str | None:
         if self._producer_role == "subagent":
@@ -310,7 +320,7 @@ class WikiEvidenceReporter:
         raw_path = arguments.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             return None
-        source = _verified_workspace_source(self._runtime, raw_path)
+        source = await _verified_workspace_source(self._runtime, raw_path)
         if source is None:
             return None
         assert source.path is not None
@@ -443,7 +453,7 @@ class WikiEvidenceReporter:
         self._sealed_refs.append(ref)
 
 
-def _verified_workspace_source(runtime: Runtime, raw_path: str) -> SourceRef | None:
+async def _verified_workspace_source(runtime: Runtime, raw_path: str) -> SourceRef | None:
     workspace = Path(str(runtime.session.work_dir)).expanduser().resolve(strict=True)
     workspace_id = runtime.workspace_id
     unresolved = Path(raw_path).expanduser()
@@ -471,8 +481,10 @@ def _verified_workspace_source(runtime: Runtime, raw_path: str) -> SourceRef | N
     assert runtime.wiki is not None
     assert workspace_id is not None
     try:
-        return runtime.wiki.registry.relative_source(workspace_id, candidate)
-    except (OSError, ValueError):
+        return await asyncio.to_thread(
+            runtime.wiki.registry.relative_source, workspace_id, candidate
+        )
+    except (OSError, ValueError, RuntimeError):
         return None
 
 
@@ -499,12 +511,14 @@ def _user_trusted_root_for_search(
         return None
     try:
         resolved = target.resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
-    return trusted.root_for_directory(resolved if resolved.is_dir() else resolved.parent)
+    if resolved.is_file():
+        return trusted.root_for_file(resolved)
+    return trusted.root_for_directory(resolved)
 
 
-def _verified_workspace_search(
+async def _verified_workspace_search(
     runtime: Runtime,
     tool_type: type[object],
     arguments: JsonType,
@@ -523,10 +537,12 @@ def _verified_workspace_search(
     except OSError:
         return None
     raw_search_target = arguments.get("directory" if tool_type is Glob else "path")
+    trusted: TrustedRoot | None = None
     if isinstance(raw_search_target, str) and raw_search_target:
         trusted = _user_trusted_root_for_search(runtime, Path(raw_search_target), workspace)
         if trusted is not None:
             workspace, workspace_id = trusted.root, trusted.workspace_id
+    only_file = trusted.only_file if trusted is not None else None
 
     if tool_type is Glob:
         raw_target = arguments.get("directory")
@@ -551,6 +567,7 @@ def _verified_workspace_search(
         raw_matches = _grep_match_path_candidates(
             _output_text(result),
             arguments.get("output_mode", "files_with_matches"),
+            line_numbers=_grep_line_numbers(arguments),
         )
         if raw_matches is None:
             return None
@@ -558,10 +575,14 @@ def _verified_workspace_search(
     else:
         return None
 
-    if not raw_matches or len(raw_matches) > _MAX_DISCOVERY_MATCHES:
+    if not raw_matches:
         return None
+    # A large search is still evidence for the paths the result actually
+    # showed: dropping it outright threw away the notification for every
+    # project whose grep matched more than the cap.
+    raw_matches = raw_matches[:_MAX_DISCOVERY_MATCHES]
     logical_paths: list[str] = []
-    source_refs: list[SourceRef] = []
+    files: list[Path] = []
     for candidates in raw_matches:
         match = _unambiguous_contained_match(
             workspace,
@@ -571,6 +592,8 @@ def _verified_workspace_search(
         )
         if match is None:
             return None
+        if only_file is not None and match != only_file:
+            return None
         try:
             relative = match.relative_to(workspace).as_posix()
         except ValueError:
@@ -579,14 +602,35 @@ def _verified_workspace_search(
             return None
         if relative not in logical_paths:
             logical_paths.append(relative)
-        if match.is_file():
-            try:
-                source = runtime.wiki.registry.relative_source(workspace_id, match)
-            except (OSError, ValueError):
-                return None
-            if all(existing.path != source.path for existing in source_refs):
-                source_refs.append(source)
-    return tuple(logical_paths), tuple(source_refs)
+        if match.is_file() and match not in files:
+            files.append(match)
+    if files:
+        # Hashing the matched files reads them; keep that off the event loop.
+        source_refs = await asyncio.to_thread(
+            _registry_source_refs, runtime.wiki.registry, workspace_id, tuple(files)
+        )
+        if source_refs is None:
+            return None
+    else:
+        source_refs = ()
+    return tuple(logical_paths), source_refs
+
+
+def _registry_source_refs(
+    registry: WorkspaceRegistry,
+    workspace_id: UUID,
+    files: tuple[Path, ...],
+) -> tuple[SourceRef, ...] | None:
+    """Relative provenance for each matched file, or None when any fails."""
+    refs: list[SourceRef] = []
+    for match in files:
+        try:
+            source = registry.relative_source(workspace_id, match)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if all(existing.path != source.path for existing in refs):
+            refs.append(source)
+    return tuple(refs)
 
 
 def _verified_contained_path(
@@ -636,6 +680,8 @@ def _unambiguous_contained_match(
 def _grep_match_path_candidates(
     output: str,
     output_mode: object,
+    *,
+    line_numbers: bool = True,
 ) -> tuple[tuple[str, ...], ...] | None:
     """Return every path a Grep output line can syntactically denote, per line.
 
@@ -653,7 +699,11 @@ def _grep_match_path_candidates(
         if output_mode == "content":
             if line == "--":
                 continue
-            candidates = _separated_path_candidates(line, separators=":-", trailing=True)
+            candidates = (
+                _separated_path_candidates(line, separators=":-", trailing=True)
+                if line_numbers
+                else _unnumbered_content_path_candidates(line)
+            )
         elif output_mode == "count_matches":
             candidates = _separated_path_candidates(line, separators=":", trailing=False)
         else:
@@ -662,6 +712,24 @@ def _grep_match_path_candidates(
             return None
         lines.append(candidates)
     return tuple(lines)
+
+
+def _grep_line_numbers(arguments: dict[str, JsonType]) -> bool:
+    """Whether ripgrep prefixes content matches with `path:line:` (`-n`, default on)."""
+    for key in ("-n", "line_number"):
+        if key in arguments:
+            return arguments[key] is not False
+    return True
+
+
+def _unnumbered_content_path_candidates(line: str) -> tuple[str, ...]:
+    """Split `path:content` at every colon; the resolver keeps the one that exists.
+
+    With line numbers off there is no `:<digits>:` anchor, and the content may
+    itself contain colons.  Every prefix is offered and an ambiguous split is
+    rejected by the caller.
+    """
+    return tuple(line[:index] for index, char in enumerate(line) if char == ":" and index > 0)
 
 
 def _separated_path_candidates(
@@ -719,9 +787,12 @@ def _normalized_shell_arguments(arguments: JsonType) -> JsonType:
 
 
 def _normalized_shell_result_hash(result: ToolReturnValue) -> str:
+    # The whole output is hashed: a cap made every command that printed more
+    # than 128 KiB share one hash, so unrelated long outputs collapsed into a
+    # single observation and could be mistaken for the same evidence.
     if isinstance(result.output, str):
         normalized = result.output.replace("\r\n", "\n").replace("\r", "\n")
-        return content_hash(normalized.encode("utf-8")[:_MAX_RESULT_BYTES])
+        return content_hash(normalized.encode("utf-8"))
     return _result_hash(result)
 
 
@@ -740,7 +811,7 @@ def _output_bytes(result: ToolReturnValue) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-    return encoded[:_MAX_RESULT_BYTES]
+    return encoded
 
 
 def _output_text(result: ToolReturnValue) -> str:
@@ -789,7 +860,7 @@ def _normalize_web_url(raw_url: str) -> str | None:
                 f"{hostname}{port}",
                 parts.path or "/",
                 parts.query,
-                parts.fragment,
+                "",
             )
         )
     except (UnicodeError, ValueError):
@@ -1079,6 +1150,19 @@ def _transient_brief(block: object) -> bool:
         return False
     normalized = "-".join(text.casefold().replace("_", "-").split())
     return normalized in {"clock", "current-status", "progress"}
+
+
+def _checkpoint_evidence_ids(records: tuple[_TrackedEvidence, ...]) -> tuple[str, ...]:
+    """Pick up to budget evidence ids, stable snapshots first.
+
+    A checkpoint is admitted as one unit.  Filling its budget in arrival order
+    let a transient shell observation take a slot a stable file read needed and
+    made every source in the checkpoint unreliable; stable records therefore
+    win, and the others stand only when there are none.
+    """
+    stable = tuple(record for record in records if record.reliable and record.stable_snapshot)
+    chosen = stable or records
+    return tuple(record.evidence_id for record in chosen[:_MAX_CHECKPOINT_EVIDENCE])
 
 
 def _is_reusable_conclusion(conclusion: str) -> bool:
