@@ -82,7 +82,11 @@ async def test_create_llm_runs_off_the_event_loop() -> None:
         create_threads.append(threading.get_ident())
         return new_llm
 
-    with patch("kimo_cli.acp.server.create_llm", side_effect=create):
+    with (
+        patch("kimo_cli.acp.server.create_llm", side_effect=create),
+        # Do not persist this fake config to the shared test config.toml.
+        patch("kimo_cli.acp.server.save_config"),
+    ):
         await server.set_session_model("new", "session")
 
     assert create_threads and all(tid != main_thread for tid in create_threads)
