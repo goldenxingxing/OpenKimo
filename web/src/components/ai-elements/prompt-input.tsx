@@ -135,7 +135,7 @@ const finishBlobUrlConversions = (urls: Iterable<string>) => {
 
 export type AttachmentsContext = {
   files: (FileUIPart & { id: string })[];
-  add: (files: File[] | FileList) => void;
+  add: (files: File[] | FileList, options?: { maxFiles?: number }) => void;
   remove: (id: string) => void;
   clear: () => void;
   openFileDialog: () => void;
@@ -146,6 +146,14 @@ export type TextInputContext = {
   value: string;
   setInput: (v: string) => void;
   clear: () => void;
+  /** INTERNAL: identity of the draft currently on screen. */
+  draftKey?: string;
+  /**
+   * INTERNAL: drop the draft a message was submitted from, if it still holds
+   * exactly that text. Returns true when the draft on screen was cleared, so
+   * the caller knows to drop its attachments too.
+   */
+  clearSubmitted?: (written: string, submittedKey: string | undefined) => boolean;
 };
 
 /**
@@ -234,9 +242,30 @@ export function PromptInputProvider({
 }: PromptInputProviderProps) {
   // ----- textInput state
   const [textInput, setTextInput] = useState(initialTextInput);
-  const clearInput = useCallback(() => setTextInput(""), []);
+  // Appended, not replaced: a paste store entry is reclaimed when the text is
+  // cleared, so the store is declared before the clear callback. Sending a
+  // message clears the text, which is also when placeholders deleted from this
+  // draft are finally unreachable.
+  const pasteStore = useRef(new Map<number, string>());
   const textRef = useRef(textInput);
   textRef.current = textInput;
+  const drafts = useRef<DraftBook<FileUIPart & { id: string }>>(new Map());
+  const [activeDraftKey, setActiveDraftKey] = useState(draftKey);
+  const activeDraftKeyRef = useRef(activeDraftKey);
+  activeDraftKeyRef.current = activeDraftKey;
+  const clearInput = useCallback(() => {
+    setTextInput("");
+    // Other drafts keep their text and so keep their paste contents; anything
+    // referenced by none of them can never resolve again.
+    const live = new Set<number>();
+    for (const [key, draft] of drafts.current) {
+      if (key === activeDraftKeyRef.current) continue;
+      for (const token of findTokens(draft.text)) live.add(token.id);
+    }
+    for (const id of [...pasteStore.current.keys()]) {
+      if (!live.has(id)) pasteStore.current.delete(id);
+    }
+  }, []);
 
   // ----- file placeholders: token id -> attachment id, shared by every draft
   // so a placeholder resolves after switching sessions and back.
@@ -281,10 +310,13 @@ export function PromptInputProvider({
       }
       // Added from the paperclip or a drop: the caret the person left is
       // still recorded on the textarea, so the file goes where they were.
-      const current = textRef.current;
-      const start = textarea ? Math.min(textarea.selectionStart, current.length) : current.length;
-      const end = textarea ? Math.min(textarea.selectionEnd, current.length) : current.length;
-      setTextInput(current.slice(0, start) + text + current.slice(end));
+      // Functional update: several async adds can commit before the next
+      // render, and each must build on the previous one's text.
+      setTextInput((prev) => {
+        const start = textarea ? Math.min(textarea.selectionStart, prev.length) : prev.length;
+        const end = textarea ? Math.min(textarea.selectionEnd, prev.length) : prev.length;
+        return prev.slice(0, start) + text + prev.slice(end);
+      });
     },
     [buildFileTokens],
   );
@@ -297,10 +329,6 @@ export function PromptInputProvider({
   attachmentsRef.current = attachments;
 
   // ----- per-scope drafts
-  const drafts = useRef<DraftBook<FileUIPart & { id: string }>>(new Map());
-  const [activeDraftKey, setActiveDraftKey] = useState(draftKey);
-  const activeDraftKeyRef = useRef(activeDraftKey);
-  activeDraftKeyRef.current = activeDraftKey;
   if (draftKey !== activeDraftKey) {
     // Adjusted during render, not in an effect, so the composer never paints
     // the previous session's draft for a frame. Attachment object URLs are
@@ -318,7 +346,7 @@ export function PromptInputProvider({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const openRef = useRef<() => void>(() => {});
 
-  const add = useCallback(async (files: File[] | FileList) => {
+  const add = useCallback(async (files: File[] | FileList, options?: { maxFiles?: number }) => {
     const incoming = Array.from(files);
     if (incoming.length === 0) {
       return;
@@ -339,7 +367,7 @@ export function PromptInputProvider({
       return;
     }
 
-    const items = processed.map((file) => ({
+    const made = processed.map((file) => ({
       id: nanoid(),
       type: "file" as const,
       url: URL.createObjectURL(file),
@@ -349,18 +377,38 @@ export function PromptInputProvider({
     if (activeDraftKeyRef.current !== targetKey) {
       // The user switched sessions while transcoding: put the files and their
       // placeholders into the draft they were picked from, not the new one.
-      const tokenText = buildFileTokens(items);
       const stored = drafts.current.get(targetKey) ?? { text: "", files: [] };
+      const limit = options?.maxFiles;
+      const room = limit === undefined ? made.length : Math.max(0, limit - stored.files.length);
+      const accepted = made.slice(0, room);
+      for (const item of made.slice(room)) requestRevokeObjectURL(item.url);
+      if (accepted.length === 0) {
+        return;
+      }
+      const tokenText = buildFileTokens(accepted);
       drafts.current.set(targetKey, {
         text: stored.text ? `${stored.text} ${tokenText}` : tokenText,
-        files: [...stored.files, ...items],
+        files: [...stored.files, ...accepted],
       });
+      return;
+    }
+    // Capacity is enforced here, where the files are committed, not only
+    // against a render-time count: two overlapping adds (two HEIC drops) would
+    // both pass the earlier check and both append.
+    const limit = options?.maxFiles;
+    const current = attachmentsRef.current;
+    const room = limit === undefined ? made.length : Math.max(0, limit - current.length);
+    const items = made.slice(0, room);
+    for (const item of made.slice(room)) requestRevokeObjectURL(item.url);
+    if (items.length === 0) {
       return;
     }
     // Placeholders first, so the text already names each file by the time
     // the attachment exists and the two never look out of step.
     insertFileTokens(items);
-    setAttachments((prev) => prev.concat(items));
+    const next = current.concat(items);
+    attachmentsRef.current = next;
+    setAttachments(next);
   }, [buildFileTokens, insertFileTokens]);
 
   const remove = useCallback((id: string) => {
@@ -458,7 +506,6 @@ export function PromptInputProvider({
     [],
   );
 
-  const pasteStore = useRef(new Map<number, string>());
   const pastes = useMemo<PastesContext>(
     () => ({
       store: (content) => {
@@ -477,6 +524,28 @@ export function PromptInputProvider({
     [],
   );
 
+  const clearSubmitted = useCallback(
+    (written: string, submittedKey: string | undefined): boolean => {
+      if (submittedKey === undefined || submittedKey === activeDraftKeyRef.current) {
+        // The submitted draft is still on screen: clear it only while it holds
+        // exactly what was sent, so later edits survive.
+        if (textRef.current !== written) return false;
+        clearInput();
+        return true;
+      }
+      // The user moved to another draft while the send was in flight: clear the
+      // draft that was submitted instead of the one now on screen.
+      const stored = drafts.current.get(submittedKey);
+      if (!stored || stored.text !== written) return false;
+      for (const file of stored.files) {
+        if (file.url) requestRevokeObjectURL(file.url);
+      }
+      drafts.current.delete(submittedKey);
+      return false;
+    },
+    [clearInput],
+  );
+
   const fileTokens = useMemo<FileTokensContext>(
     () => ({ attachmentOf: (tokenId) => fileTokenMap.current.get(tokenId) }),
     [],
@@ -491,6 +560,8 @@ export function PromptInputProvider({
         value: textInput,
         setInput: setTextInput,
         clear: clearInput,
+        draftKey: activeDraftKey,
+        clearSubmitted,
       },
       attachments: attachmentsContext,
       pastes,
@@ -501,6 +572,8 @@ export function PromptInputProvider({
     [
       textInput,
       clearInput,
+      activeDraftKey,
+      clearSubmitted,
       attachmentsContext,
       pastes,
       fileTokens,
@@ -776,7 +849,7 @@ export type PromptInputProps = Omit<
   onSubmit: (
     message: PromptInputMessage,
     event: FormEvent<HTMLFormElement>,
-  ) => void | Promise<void>;
+  ) => void | boolean | Promise<void | boolean>;
 };
 
 export const PromptInput = ({
@@ -954,6 +1027,21 @@ export const PromptInput = ({
           });
           return [];
         }
+        if (sized.length < validatedFiles.length) {
+          // Some were dropped: say so, or the user believes the whole
+          // selection was attached.
+          const rejected = validatedFiles.length - sized.length;
+          onError?.({
+            code: "max_file_size",
+            message:
+              rejected > 1
+                ? t("upload.manyFailed", {
+                    count: rejected,
+                    error: t("upload.allTooLarge"),
+                  })
+                : t("upload.allTooLarge"),
+          });
+        }
         return sized;
       }
 
@@ -1029,7 +1117,10 @@ export const PromptInput = ({
       }
 
       if (capped.length > 0) {
-        controller?.attachments.add(capped);
+        // The provider caps again when it commits, after the async transcoding:
+        // this count is from render time and two overlapping adds can both
+        // pass it.
+        controller?.attachments.add(capped, { maxFiles: effectiveMaxFiles });
       }
     },
     [controller, maxFiles, onError, validateAndFilterFiles, t],
@@ -1209,10 +1300,39 @@ export const PromptInput = ({
     };
 
     // Reset form immediately after capturing text to avoid race condition
-    // where user input during async blob conversion would be lost
+    // where user input during async blob conversion would be lost. The
+    // snapshot is put back if the send fails, so a retry keeps the message.
     if (!usingProvider) {
       form.reset();
     }
+    const restoreWrittenText = () => {
+      if (usingProvider) return;
+      const field = formRef.current?.elements.namedItem("message");
+      if (field instanceof HTMLTextAreaElement && field.value === "") {
+        field.value = written;
+      }
+    };
+
+    // React nulls `currentTarget` when dispatch ends and onSubmit runs from a
+    // promise continuation, so hand callers a stand-in that still points at the
+    // form they submitted from.
+    const submittedEvent = new Proxy(event, {
+      get(target, prop, receiver) {
+        if (prop === "currentTarget") return form;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const submittedDraftKey = usingProvider ? controller.textInput.draftKey : undefined;
+    const clearSubmittedDraft = (): boolean => {
+      const latest = controllerRef.current ?? controller;
+      if (!latest) return false;
+      if (latest.textInput.clearSubmitted) {
+        return latest.textInput.clearSubmitted(written, submittedDraftKey);
+      }
+      return latest.textInput.value === written;
+    };
 
     // Convert blob URLs to data URLs asynchronously. Keep blob URLs alive until
     // every conversion settles so removing an attachment mid-flight cannot
@@ -1235,31 +1355,27 @@ export const PromptInput = ({
     )
       .then((convertedFiles: FileUIPart[]) => {
         try {
-          const result = onSubmit({ text, files: convertedFiles }, event);
+          const result = onSubmit({ text, files: convertedFiles }, submittedEvent);
 
-          // Handle both sync and async onSubmit
+          // Handle both sync and async onSubmit. `false` is the callback saying
+          // the message was not accepted (still streaming, queued, failed and
+          // reported some other way); only an explicit success clears the draft.
           if (result instanceof Promise) {
             result
-              .then(() => {
+              .then((accepted) => {
+                if (accepted === false) {
+                  return;
+                }
                 if (usingProvider) {
-                  // The user may have typed more or attached new files while
-                  // the async submit was in flight; only clear if the box
-                  // still holds our text (attaching a file inserts its token
-                  // into the text, so the text guard also covers new files).
-                  // Compare against `written` (the raw text the composer held
-                  // at submit time, placeholders intact), not `text` (the
-                  // sent form with placeholders expanded into <pasted_text> /
-                  // <attachment> markers) — the box still shows the raw form,
-                  // so comparing against `text` never matches once the message
-                  // contains a placeholder and the input is never cleared.
-                  // Read the value through controllerRef: the controller in
-                  // this closure is the one from submit time, whose value is
-                  // always `written`; without the ref the guard would clear
-                  // even when the user has since typed more.
-                  const latest = controllerRef.current;
-                  if (latest && latest.textInput.value === written) {
+                  // Clear the draft the message came from, not whichever draft
+                  // is on screen now: a send from session A that resolves while
+                  // session B is open must not wipe B. `written` is the raw text
+                  // the composer held at submit time, placeholders intact, which
+                  // is what the box still shows; the clear callback compares
+                  // against the current value through a ref and leaves later
+                  // edits alone.
+                  if (clearSubmittedDraft()) {
                     clear();
-                    latest.textInput.clear();
                     releasePastes();
                   }
                 } else {
@@ -1274,21 +1390,27 @@ export const PromptInput = ({
               })
               .catch(() => {
                 // Don't clear on error - user may want to retry
+                restoreWrittenText();
               });
+          } else if (result === false) {
+            restoreWrittenText();
           } else {
             // Sync function completed without throwing, clear attachments
-            clear();
             if (usingProvider) {
-              controller.textInput.clear();
+              if (clearSubmittedDraft()) clear();
+            } else {
+              clear();
             }
             releasePastes();
           }
         } catch {
           // Don't clear on error - user may want to retry
+          restoreWrittenText();
         }
       })
       .catch((error) => {
         console.error("[PromptInput] Failed to convert files:", error);
+        restoreWrittenText();
         onError?.({
           code: "max_file_size",
           message: t("upload.processFailed"),
@@ -1324,9 +1446,10 @@ export const PromptInput = ({
     </>
   );
 
-  return usingProvider ? (
-    inner
-  ) : (
+  // The local context is provided in both modes: in provider mode its `add`
+  // is the PromptInput-level validated one, which is what pasted files must
+  // go through too (the provider's own add does no validation).
+  return (
     <LocalAttachmentsContext.Provider value={ctx}>
       {inner}
     </LocalAttachmentsContext.Provider>
@@ -2030,7 +2153,19 @@ export const PromptInputSpeechButton = ({
           const newValue =
             currentValue + (currentValue ? " " : "") + finalTranscript;
 
-          textarea.value = newValue;
+          // Go through the native setter: assigning `.value` directly is
+          // tracked by React, whose input handler then sees an unchanged value
+          // and skips onChange, so a controlled prompt input re-renders the old
+          // text and the transcription is lost.
+          const setter = Object.getOwnPropertyDescriptor(
+            HTMLTextAreaElement.prototype,
+            "value",
+          )?.set;
+          if (setter) {
+            setter.call(textarea, newValue);
+          } else {
+            textarea.value = newValue;
+          }
           textarea.dispatchEvent(new Event("input", { bubbles: true }));
           onTranscriptionChangeRef.current?.(newValue);
         }

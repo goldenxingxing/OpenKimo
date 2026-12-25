@@ -16,6 +16,19 @@ RESOLVE_IDENT = IDENT="$${APPLE_SIGNING_IDENTITY:-$$(security find-identity -v -
 # them. On Linux/Windows there is nothing to sign, so stay quiet there.
 WARN_NO_IDENT = if [ -z "$$IDENT" ] && [ "$$(uname -s)" = Darwin ]; then echo "!! No code-signing identity resolved: signing ad-hoc, so macOS TCC grants will not survive the next rebuild (run packaging/make_local_signing_identity.sh)."; fi;
 
+# `scripts/inject_build_sha.py` rewrites the tracked src/kimo_cli/_build_info.py in
+# place. Build recipes back it up first and restore it on exit, so the checkout
+# stays clean and later local runs keep BUILD_SHA = "".
+BACKUP_BUILD_INFO = cp src/kimo_cli/_build_info.py src/kimo_cli/_build_info.py.bak && \
+	trap 'mv -f src/kimo_cli/_build_info.py.bak src/kimo_cli/_build_info.py' EXIT &&
+
+# build-bin and build-bin-onedir both inject the build SHA and both drove
+# PyInstaller through the default `dist/` (where `kimo` names both the one-file
+# binary and the one-dir COLLECT directory); running them together corrupted
+# each other's output. They each get private dist/work directories, and this
+# keeps them from running at the same time.
+.NOTPARALLEL: build-bin build-bin-onedir
+
 .PHONY: help
 help: ## Show available make targets.
 	@echo "Available make targets:"
@@ -35,8 +48,8 @@ prepare: download-deps ## Sync dependencies for all workspace packages and insta
 	@echo "==> Ensuring Python 3.12 is available (release/CI interpreter for make test-release)"
 	@uv python install 3.12
 	@if command -v npm >/dev/null 2>&1; then \
-		echo "==> Installing web dependencies (npm ci)"; \
-		npm --prefix web ci; \
+		echo "==> Installing web and vis dependencies (npm ci)"; \
+		npm --prefix web ci && npm --prefix vis ci; \
 	else \
 		echo "==> npm not found, skipping web dependencies (install Node.js 24+ for web checks)"; \
 	fi
@@ -46,7 +59,7 @@ prepare: download-deps ## Sync dependencies for all workspace packages and insta
 .PHONY: prepare-build
 prepare-build: download-deps ## Sync dependencies for releases without workspace sources.
 	@echo "==> Syncing dependencies for release builds (no sources)"
-	@uv sync --all-extras --all-packages --no-sources
+	@uv sync --frozen --all-extras --all-packages --no-sources
 
 # for kimo web development
 .PHONY: web-back web-front
@@ -66,8 +79,8 @@ vis-front: ## Start vis frontend (vite dev server).
 format: format-kimo-cli format-kosong format-pykaos format-web ## Auto-format all workspace packages.
 format-kimo-cli: ## Auto-format Kimo Code CLI sources with ruff.
 	@echo "==> Formatting Kimo Code CLI sources"
-	@uv run ruff check --fix
-	@uv run ruff format
+	@uv run ruff check --fix src tests benchmarks
+	@uv run ruff format src tests benchmarks
 format-kosong: ## Auto-format kosong sources with ruff.
 	@echo "==> Formatting kosong sources"
 	@uv run --project packages/kosong --directory packages/kosong ruff check --fix
@@ -100,7 +113,7 @@ check-kimo-cli: ## Run linting and type checks for Kimo Code CLI.
 	@uv run pyright || true
 	@uv run ty check || true
 
-.PHONY: check-windows test-release
+.PHONY: check-windows check-linux test-release
 check-windows: ## Type-check Windows-only code paths without a Windows host.
 	@echo "==> Checking Windows platform branches (pyright --pythonplatform Windows)"
 	@uv run pyright --pythonplatform Windows --pythonversion 3.12 src/kimo_cli/tools/shell src/kimo_cli/background src/kimo_cli/web/api/open_in.py src/kimo_cli/web/config_reload.py src/kimo_cli/utils/shell_quoting.py
@@ -137,7 +150,7 @@ check-web: ## Run linting and type checks for web.
 		exit 1; \
 	fi
 
-.PHONY: test test-kimo-cli test-kosong test-pykaos
+.PHONY: test test-kimo-cli test-kosong test-pykaos test-web
 test: test-kimo-cli test-kosong test-pykaos test-web ## Run all test suites.
 
 test-web: ## Run Web frontend tests.
@@ -176,10 +189,12 @@ bench-cua: ## Benchmark the computer-use layer (frames saved, per-call overhead)
 build: build-web build-vis build-kimo-cli build-kosong build-pykaos ## Build Python packages and UIs for release.
 
 build-kimo-cli: build-web build-vis ## Build the kimo-cli sdist and wheel.
-	@echo "==> Injecting build SHA"
-	@uv run scripts/inject_build_sha.py
-	@echo "==> Building kimo-cli distributions"
-	@uv build --package kimo-cli --no-sources --out-dir dist
+	@$(BACKUP_BUILD_INFO) { \
+		echo "==> Injecting build SHA"; \
+		uv run scripts/inject_build_sha.py || exit 1; \
+		echo "==> Building kimo-cli distributions"; \
+		uv build --package kimo-cli --no-sources --out-dir dist || exit 1; \
+	}
 
 build-kosong: ## Build the kosong sdist and wheel.
 	@echo "==> Building kosong distributions"
@@ -198,25 +213,37 @@ build-vis: ## Build vis UI and sync into kimo-cli package.
 	@uv run scripts/build_vis.py
 
 build-bin: build-web build-vis ## Build the standalone executable with PyInstaller (one-file mode).
-	@echo "==> Injecting build SHA"
-	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py
-	@echo "==> Building PyInstaller binary (one-file)"
-	@$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
-		APPLE_SIGNING_IDENTITY="$$IDENT" uv run pyinstaller kimo.spec && \
-		mkdir -p dist/onefile && \
-		{ if [ -f dist/kimo.exe ]; then mv dist/kimo.exe dist/onefile/; elif [ -f dist/kimo ]; then mv dist/kimo dist/onefile/; fi; } && \
-		{ [ -z "$$IDENT" ] || packaging/sign_app.sh --verify-only "dist/onefile/kimo"; }
+	@$(BACKUP_BUILD_INFO) { \
+		echo "==> Injecting build SHA"; \
+		KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py || exit 1; \
+		echo "==> Building PyInstaller binary (one-file)"; \
+		rm -rf dist/onefile build/onefile; \
+		$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
+			APPLE_SIGNING_IDENTITY="$$IDENT" uv run --frozen --no-sources pyinstaller \
+			--distpath dist/onefile --workpath build/onefile --noconfirm kimo.spec || exit 1; \
+		if [ -f dist/onefile/kimo.exe ] || [ -f dist/onefile/kimo ]; then :; \
+			else echo "!! PyInstaller produced no one-file executable in dist/onefile"; exit 1; fi; \
+		if [ -n "$$IDENT" ]; then \
+			packaging/sign_app.sh --verify-only "dist/onefile/kimo" || exit 1; fi; \
+	}
 
 build-bin-onedir: build-web build-vis ## Build the standalone executable with PyInstaller (one-dir mode).
-	@echo "==> Injecting build SHA"
-	@KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py
-	@echo "==> Building PyInstaller binary (one-dir)"
-	@rm -rf dist/onedir dist/kimo
-	@$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
-		APPLE_SIGNING_IDENTITY="$$IDENT" PYINSTALLER_ONEDIR=1 uv run pyinstaller kimo.spec && \
-		{ if [ -f dist/kimo/kimo-exe.exe ]; then mv dist/kimo/kimo-exe.exe dist/kimo/kimo.exe; elif [ -f dist/kimo/kimo-exe ]; then mv dist/kimo/kimo-exe dist/kimo/kimo; fi; } && \
-		mkdir -p dist/onedir && mv dist/kimo dist/onedir/ && \
-		{ [ -z "$$IDENT" ] || packaging/sign_app.sh --verify-only "dist/onedir/kimo/kimo"; }
+	@$(BACKUP_BUILD_INFO) { \
+		echo "==> Injecting build SHA"; \
+		KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) uv run scripts/inject_build_sha.py || exit 1; \
+		echo "==> Building PyInstaller binary (one-dir)"; \
+		rm -rf dist/onedir build/onedir; \
+		$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
+			APPLE_SIGNING_IDENTITY="$$IDENT" PYINSTALLER_ONEDIR=1 uv run --frozen --no-sources pyinstaller \
+			--distpath dist/onedir --workpath build/onedir --noconfirm kimo.spec || exit 1; \
+		if [ -f dist/onedir/kimo/kimo-exe.exe ]; then mv dist/onedir/kimo/kimo-exe.exe dist/onedir/kimo/kimo.exe; \
+			elif [ -f dist/onedir/kimo/kimo-exe ]; then mv dist/onedir/kimo/kimo-exe dist/onedir/kimo/kimo; \
+			else echo "!! PyInstaller produced no one-dir executable in dist/onedir/kimo"; exit 1; fi; \
+		if [ -f dist/onedir/kimo/kimo.exe ] || [ -f dist/onedir/kimo/kimo ]; then :; \
+			else echo "!! final one-dir executable missing under dist/onedir/kimo"; exit 1; fi; \
+		if [ -n "$$IDENT" ]; then \
+			packaging/sign_app.sh --verify-only "dist/onedir/kimo/kimo" || exit 1; fi; \
+	}
 
 .PHONY: ai-test
 ai-test: ## Run the test suite with Kimo Code CLI.

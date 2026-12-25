@@ -64,15 +64,30 @@ if sys.platform.startswith("win"):
 else:
     import fcntl
 
+    # flock is per open file description, so a nested acquire opens a second
+    # descriptor and deadlocks against the lock this thread already holds.
+    # Track the depth per thread and only touch flock at the outermost level.
+    _generations_lock_depth = threading.local()
+
     @contextlib.contextmanager
     def _generations_lock() -> Iterator[None]:
+        depth = getattr(_generations_lock_depth, "value", 0)
+        if depth > 0:
+            _generations_lock_depth.value = depth + 1
+            try:
+                yield
+            finally:
+                _generations_lock_depth.value = depth
+            return
         lock_path = generations_file().with_suffix(generations_file().suffix + ".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "w", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            _generations_lock_depth.value = 1
             try:
                 yield
             finally:
+                _generations_lock_depth.value = 0
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
@@ -233,17 +248,27 @@ def prune_verify_run_artifacts(
     for run_dir in run_dirs:
         if stop_event is not None and stop_event.is_set():
             break
+        # Hold the mutex per run directory, not for the whole pass: a first
+        # sweep can take minutes, and a verification waiting on the lock must
+        # not wait that long (Windows' msvcrt lock gives up after ~10 s).
+        # Failing to acquire the mutex means someone else is holding it for the
+        # whole pass, so retrying it for every remaining directory would burn
+        # the timeout again and again; defer the pass instead.
         try:
-            # Hold the mutex per run directory, not for the whole pass: a first
-            # sweep can take minutes, and a verification waiting on the lock
-            # must not wait that long (Windows' msvcrt lock gives up after
-            # ~10 s).
-            with verify_runs_lock():
-                pruned += _sweep_one_run(run_dir, keep, keep_days)
+            lock = verify_runs_lock()
+            lock.__enter__()
+        except OSError:
+            logger.warning("verify_runs lock busy; deferring this sweep pass")
+            break
+        try:
+            pruned += _sweep_one_run(run_dir, keep, keep_days)
         except OSError:
             # One unreadable or concurrently deleted run must not abort the
             # sweep; the next pass retries it.
             continue
+        finally:
+            with contextlib.suppress(OSError):
+                lock.__exit__(None, None, None)
     return pruned
 
 
@@ -355,7 +380,9 @@ def _parse_records_file(records_file: Path) -> list[TurnEvidence]:
     """
     session_dir = records_file.parent.parent
     try:
-        lines = records_file.read_text(encoding="utf-8").splitlines()
+        # errors="replace": one torn or invalid byte must cost its own line,
+        # not the whole file (a UnicodeDecodeError is not an OSError).
+        lines = records_file.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         logger.warning("Unreadable evolution records: {path}", path=records_file)
         return []
@@ -366,6 +393,10 @@ def _parse_records_file(records_file: Path) -> list[TurnEvidence]:
             continue
         try:
             d = json.loads(line)
+            if not isinstance(d, dict):
+                # Valid JSON that is not an object (null, number, list, string).
+                continue
+            task = d.get("task")
             out.append(
                 TurnEvidence(
                     session_dir=session_dir,
@@ -374,7 +405,7 @@ def _parse_records_file(records_file: Path) -> list[TurnEvidence]:
                     reasoning_tokens=int(d.get("reasoning_tokens") or 0),
                     steps=int(d.get("steps") or 0),
                     outcome=str(d.get("outcome") or "unknown"),
-                    task=d.get("task"),
+                    task=task if isinstance(task, str) and task else None,
                 )
             )
         except (json.JSONDecodeError, ValueError, TypeError):
@@ -522,7 +553,9 @@ def _load_entry(path: Path) -> Entry:
                 meta = loaded
             else:
                 logger.warning("Bad meta.json in {path}, continuing without it", path=path)
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
+            # ValueError covers both JSONDecodeError and UnicodeDecodeError
+            # (invalid UTF-8 is not an OSError).
             logger.warning("Bad meta.json in {path}, continuing without it", path=path)
     entry_id = str(meta.get("id") or path.name)
     return Entry(id=entry_id, path=path, meta=meta)
@@ -625,6 +658,24 @@ def _is_valid_generation_state(state: object) -> bool:
     )
 
 
+def _read_generation_state(path: Path) -> dict | None:
+    """The parsed state if ``path`` holds a valid one, else None."""
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError.
+        logger.warning("Bad generations.json, rebuilding from adopted entries")
+        return None
+    if not _is_valid_generation_state(state):
+        logger.warning("Bad generations.json, rebuilding from adopted entries")
+        return None
+    state.setdefault("current", len(state["generations"]))
+    state.setdefault("disabled_ids", [])
+    return state
+
+
 def load_generations() -> dict:
     """Generation snapshots + current pointer + disabled overlay.
 
@@ -632,30 +683,30 @@ def load_generations() -> dict:
     adopted entries, so nothing that used to apply stops applying.
     """
     path = generations_file()
-    if path.exists():
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            logger.warning("Bad generations.json, rebuilding from adopted entries")
-        else:
-            if _is_valid_generation_state(state):
-                state.setdefault("current", len(state["generations"]))
-                state.setdefault("disabled_ids", [])
-                return state
-            logger.warning("Bad generations.json, rebuilding from adopted entries")
-    adopted_ids = [e.id for e in list_entries(adopted_dir())]
-    state = {
-        "generations": [
-            {"n": 1, "adopted_ids": adopted_ids, "created_at": time.time(), "note": "migrated"}
-        ]
-        if adopted_ids
-        else [],
-        "current": 1 if adopted_ids else 0,
-        "disabled_ids": [],
-    }
-    if adopted_ids:
-        save_generations(state)
-    return state
+    state = _read_generation_state(path)
+    if state is not None:
+        return state
+    # Rebuilding writes generations.json, so it must happen under the same lock
+    # as every other read-modify-write and re-read the file once the lock is
+    # held: a snapshot taken before a concurrent writer's commit would
+    # otherwise overwrite that newer state through os.replace.
+    with _generations_lock():
+        state = _read_generation_state(path)
+        if state is not None:
+            return state
+        adopted_ids = [e.id for e in list_entries(adopted_dir())]
+        state = {
+            "generations": [
+                {"n": 1, "adopted_ids": adopted_ids, "created_at": time.time(), "note": "migrated"}
+            ]
+            if adopted_ids
+            else [],
+            "current": 1 if adopted_ids else 0,
+            "disabled_ids": [],
+        }
+        if adopted_ids:
+            save_generations(state)
+        return state
 
 
 def save_generations(state: dict) -> None:
@@ -764,7 +815,10 @@ def read_actions(limit: int = 50) -> list[dict]:
     if not path.exists():
         return []
     try:
-        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # errors="replace": one invalid byte must cost its own line, not the
+        # whole audit read (UnicodeDecodeError is not an OSError).
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
     except OSError:
         return []
     out: list[dict] = []
@@ -799,8 +853,11 @@ def applied_system_append(config: Config) -> str | None:
         try:
             text = Path(env_path).read_text(encoding="utf-8").strip()
             return text or None
-        except OSError:
+        except (OSError, UnicodeError):
+            # An explicitly set override wins unconditionally: an unreadable
+            # file must not fall through to the globally adopted prompts.
             logger.warning("Ignoring unreadable {var}={path}", var=PATCH_ENV_VAR, path=env_path)
+            return None
     if not evolution_enabled(config):
         return None
     parts = [f"\n\n<!-- adopted:{pid} -->\n{text}" for pid, text in adopted_system_appends()]
@@ -840,9 +897,24 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
     is moved back to proposals/ and the error re-raised, so a crash never
     leaves a half-adopted directory with no matching metadata.
     """
+    # proposal_id must be a single path segment: no separators, no '.'/'..'
+    # and nothing that would read as a hidden entry.
+    if (
+        not proposal_id
+        or proposal_id in (".", "..")
+        or "/" in proposal_id
+        or "\\" in proposal_id
+        or proposal_id.startswith(".")
+    ):
+        raise ValueError(f"Invalid proposal id: {proposal_id!r}")
     src = proposals_dir() / proposal_id
+    if src.is_symlink():
+        raise ValueError(f"Refusing to adopt a symlink: {src}")
     if not src.is_dir():
         raise FileNotFoundError(f"Proposal not found: {src}")
+    # The source must resolve inside proposals_dir(): a symlinked intermediate
+    # component would otherwise move files in from outside the library.
+    _assert_under_root(proposal_id, src, proposals_dir())
     dst = adopted_dir() / proposal_id
     # Path traversal guard: reject anything that escapes adopted_dir() before
     # any filesystem mutation.
@@ -853,6 +925,8 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
 
     src.rename(dst)
     original_meta: dict | None = None
+    experience_path = experience_file()
+    experience_size: int | None = None
     try:
         entry = _load_entry(dst)
         original_meta = dict(entry.meta)
@@ -872,6 +946,10 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
             if proposal_md.exists()
             else "(no PROPOSAL.md)"
         )
+        try:
+            experience_size = experience_path.stat().st_size
+        except OSError:
+            experience_size = None
         append_experience(
             f"## adopted:{proposal_id} ({time.strftime('%Y-%m-%d')})\n\n"
             f"- Evidence: {evidence_path}\n"
@@ -883,13 +961,23 @@ def adopt_proposal(proposal_id: str, evidence_path: Path | None, actor: str = "c
         log_action("adopt", actor, {"proposal_id": proposal_id, "evidence": str(evidence_path)})
         return entry
     except Exception:
-        # Roll back metadata and the rename so the proposal is back where it
-        # started with its original status.
+        # Roll back the index entry, metadata and the rename so the proposal is
+        # back where it started with its original status.
+        if experience_size is not None:
+            with contextlib.suppress(OSError):
+                if experience_path.stat().st_size > experience_size:
+                    os.truncate(experience_path, experience_size)
         if original_meta is not None:
             with contextlib.suppress(OSError):
                 save_meta(dst, original_meta)
-        with contextlib.suppress(OSError):
+        try:
             dst.rename(src)
+        except OSError:
+            logger.error(
+                "adopt rollback failed: {path} stays in adopted/ without a generation record",
+                path=dst,
+                exc_info=True,
+            )
         raise
 
 
