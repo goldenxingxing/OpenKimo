@@ -529,9 +529,12 @@ def test_im_load_or_create_passes_binding_state_to_workspace_path(
     find = AsyncMock(return_value=candidate)
     monkeypatch.setattr(im_runner.KimoCLISession, "find", find)
 
-    session = asyncio.run(im_runner._load_or_create_session(1, "ext", "name", "label"))  # noqa: SLF001
+    session, created = asyncio.run(  # noqa: SLF001
+        im_runner._load_or_create_session(1, "ext", "name", "label")
+    )
 
     assert session is candidate
+    assert created is False
     assert seen["bound"] is True
 
 

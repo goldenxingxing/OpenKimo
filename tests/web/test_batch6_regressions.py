@@ -19,7 +19,9 @@ question task not masking the turn result.
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +44,10 @@ def _index_entry(tmp_path: Path, name: str, *, age_days: int = 30) -> Any:
     session_dir.mkdir()
     context_file = session_dir / "context.jsonl"
     context_file.write_text("", encoding="utf-8")
+    # The file mtime must agree with the scanned last_updated: run_auto_archive
+    # re-reads activity from disk and would otherwise see a brand-new session.
+    stale = time.time() - age_days * 86400
+    os.utime(context_file, (stale, stale))
     return store.SessionIndexEntry(
         session_id=uuid4(),
         session_dir=session_dir,
@@ -700,7 +706,7 @@ async def test_stale_archive_done_callback_keeps_newer_guard() -> None:
 
 @pytest.mark.asyncio
 async def test_im_question_task_failure_does_not_mask_turn_result(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A QuestionRequest is auto-answered inline and the reply text is kept.
 
@@ -718,7 +724,7 @@ async def test_im_question_task_failure_does_not_mask_turn_result(
 
     class _StubKimo:
         @staticmethod
-        async def create(session: object, *, yolo: bool, ui_mode: str) -> _StubKimo:
+        async def create(session: object, **kwargs: object) -> _StubKimo:
             return _StubKimo()
 
         async def run(self, user_input: object, cancel_event: object) -> Any:
@@ -741,6 +747,7 @@ async def test_im_question_task_failure_does_not_mask_turn_result(
 
     monkeypatch.setattr(im_runner, "KimoCLI", _StubKimo)
 
-    result = await im_runner.ImTurnRunner()._run(object(), [])  # type: ignore[arg-type]
+    session = SimpleNamespace(id="s1", dir=tmp_path, wire_file=SimpleNamespace(lease=None))
+    result = await im_runner.ImTurnRunner()._run(session, [])  # type: ignore[arg-type]
 
     assert result == "answer text"

@@ -215,3 +215,35 @@ def test_c2135_line_reader_joins_the_thread_before_closing_the_stream() -> None:
     reader.close()
 
     assert closed_after_thread_done == [True]
+
+
+def test_c1366_uuids_are_numbered_and_request_response_ids_stay_linked() -> None:
+    """The same UUID keeps the same <uuid:N>; distinct UUIDs get distinct tokens."""
+    request_id = "11111111-1111-4111-8111-111111111111"
+    source_id = "22222222-2222-4222-8222-222222222222"
+    messages = [
+        {
+            "method": "request",
+            "params": {
+                "type": "ApprovalRequest",
+                "payload": {"id": request_id, "source_id": source_id},
+            },
+        },
+        {
+            "method": "event",
+            "params": {
+                "type": "ApprovalResponse",
+                "payload": {"request_id": request_id, "response": "approve"},
+            },
+        },
+    ]
+
+    summary = wh.summarize_messages(messages)
+
+    assert summary[0]["payload"] == {"id": "<uuid:1>", "source_id": "<uuid:2>"}
+    assert summary[1]["payload"] == {"request_id": "<uuid:1>", "response": "approve"}
+    # A bare normalize_value call numbers its own encounter order.
+    assert wh.normalize_value({"id": source_id, "other": request_id}) == {
+        "id": "<uuid:1>",
+        "other": "<uuid:2>",
+    }

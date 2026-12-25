@@ -551,8 +551,13 @@ async def test_the_approval_gate_asks_for_everything_but_a_bound_read(
     await tool(BrowserParams(action="type", ref="#2", text="hunter2"))
     assert "text='hunter2'" in approval.requests[-1], "typed text is shown before consent"
 
-    await tool(BrowserParams(action="page", css_selector="#main"))
+    out = await tool(BrowserParams(action="page", css_selector="#main"))
+    assert out.is_error, "page without pid/window_id cannot be located"
+    assert len(approval.requests) == 2, "an unusable call must not prompt for consent first"
+
+    await tool(BrowserParams(action="page", pid=42, css_selector="#main"))
     assert len(approval.requests) == 3, "a page query carries no ids, so it asks"
+    assert "pid=42" in approval.requests[-1], "the prompt names the window it will read"
 
     await tool(BrowserParams(action="prepare"))
     assert len(approval.requests) == 4, "binding to the user's browser always asks"

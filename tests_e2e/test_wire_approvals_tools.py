@@ -134,13 +134,13 @@ def test_shell_approval_approve(tmp_path) -> None:
                     "method": "request",
                     "type": "ApprovalRequest",
                     "payload": {
-                        "id": "<uuid>",
+                        "id": "<uuid:1>",
                         "tool_call_id": "tc-1",
                         "sender": "Shell",
                         "action": "run command",
                         "description": "Run command `echo ok`",
                         "source_kind": "foreground_turn",
-                        "source_id": "<uuid>",
+                        "source_id": "<uuid:2>",
                         "agent_id": None,
                         "subagent_type": None,
                         "source_description": None,
@@ -150,7 +150,7 @@ def test_shell_approval_approve(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ApprovalResponse",
-                    "payload": {"request_id": "<uuid>", "response": "approve", "feedback": ""},
+                    "payload": {"request_id": "<uuid:1>", "response": "approve", "feedback": ""},
                 },
                 {
                     "method": "event",
@@ -277,13 +277,13 @@ def test_shell_approval_reject(tmp_path) -> None:
                     "method": "request",
                     "type": "ApprovalRequest",
                     "payload": {
-                        "id": "<uuid>",
+                        "id": "<uuid:1>",
                         "tool_call_id": "tc-1",
                         "sender": "Shell",
                         "action": "run command",
                         "description": "Run command `echo ok`",
                         "source_kind": "foreground_turn",
-                        "source_id": "<uuid>",
+                        "source_id": "<uuid:2>",
                         "agent_id": None,
                         "subagent_type": None,
                         "source_description": None,
@@ -293,7 +293,7 @@ def test_shell_approval_reject(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ApprovalResponse",
-                    "payload": {"request_id": "<uuid>", "response": "reject", "feedback": ""},
+                    "payload": {"request_id": "<uuid:1>", "response": "reject", "feedback": ""},
                 },
                 {
                     "method": "event",
@@ -416,13 +416,13 @@ def test_approve_for_session(tmp_path) -> None:
                     "method": "request",
                     "type": "ApprovalRequest",
                     "payload": {
-                        "id": "<uuid>",
+                        "id": "<uuid:1>",
                         "tool_call_id": "tc-1",
                         "sender": "Shell",
                         "action": "run command",
                         "description": "Run command `echo first`",
                         "source_kind": "foreground_turn",
-                        "source_id": "<uuid>",
+                        "source_id": "<uuid:2>",
                         "agent_id": None,
                         "subagent_type": None,
                         "source_description": None,
@@ -433,7 +433,7 @@ def test_approve_for_session(tmp_path) -> None:
                     "method": "event",
                     "type": "ApprovalResponse",
                     "payload": {
-                        "request_id": "<uuid>",
+                        "request_id": "<uuid:1>",
                         "response": "approve_for_session",
                         "feedback": "",
                     },
@@ -717,13 +717,13 @@ def test_display_block_shell(tmp_path) -> None:
         assert "shell" in _display_types(payload)
         assert normalize_value(payload) == snapshot(
             {
-                "id": "<uuid>",
+                "id": "<uuid:1>",
                 "tool_call_id": "tc-1",
                 "sender": "Shell",
                 "action": "run command",
                 "description": "Run command `echo ok`",
                 "source_kind": "foreground_turn",
-                "source_id": "<uuid>",
+                "source_id": "<uuid:2>",
                 "agent_id": None,
                 "subagent_type": None,
                 "source_description": None,
@@ -776,13 +776,13 @@ def test_display_block_diff_write_file(tmp_path) -> None:
         assert "diff" in _display_types(payload)
         assert normalize_value(payload) == snapshot(
             {
-                "id": "<uuid>",
+                "id": "<uuid:1>",
                 "tool_call_id": "tc-1",
                 "sender": "WriteFile",
                 "action": "edit file",
                 "description": "Write file `<work_dir>/file.txt`",
                 "source_kind": "foreground_turn",
-                "source_id": "<uuid>",
+                "source_id": "<uuid:2>",
                 "agent_id": None,
                 "subagent_type": None,
                 "source_description": None,
@@ -849,13 +849,13 @@ def test_display_block_diff_str_replace(tmp_path) -> None:
         assert "diff" in _display_types(payload)
         assert normalize_value(payload) == snapshot(
             {
-                "id": "<uuid>",
+                "id": "<uuid:1>",
                 "tool_call_id": "tc-1",
                 "sender": "StrReplaceFile",
                 "action": "edit file",
                 "description": "Edit file `<work_dir>/file.txt`",
                 "source_kind": "foreground_turn",
-                "source_id": "<uuid>",
+                "source_id": "<uuid:2>",
                 "agent_id": None,
                 "subagent_type": None,
                 "source_description": None,

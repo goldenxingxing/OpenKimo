@@ -625,12 +625,14 @@ def test_im_binding_reused_across_turns(monkeypatch: pytest.MonkeyPatch, tmp_pat
     monkeypatch.setattr(metadata_mod, "get_metadata_file", lambda: tmp_path / "kimo.json")
 
     async def _go() -> tuple:
-        s1 = await im_runner._load_or_create_session(9, "ext1", "测试人", "t")
-        s2 = await im_runner._load_or_create_session(9, "ext1", "测试人", "t")
-        return s1, s2
+        s1, created1 = await im_runner._load_or_create_session(9, "ext1", "测试人", "t")
+        s2, created2 = await im_runner._load_or_create_session(9, "ext1", "测试人", "t")
+        return s1, created1, s2, created2
 
-    s1, s2 = asyncio.run(_go())
+    s1, created1, s2, created2 = asyncio.run(_go())
     assert s1.id == s2.id, "second message landed in a different session"
+    assert created1 is True, "the first message created the session"
+    assert created2 is False, "the second message resumed the bound session"
 
 
 def test_im_turn_answers_questions_automatically(

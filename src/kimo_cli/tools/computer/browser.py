@@ -424,6 +424,13 @@ class ComputerBrowser(CallableTool2[Params]):
             return shared.fail(
                 "action='select' 需要 value 或 label", brief="Missing option value/label"
             )
+        if params.action == "page" and params.pid is None and params.window_id is None:
+            # The driver's ``page`` locates by pid/window_id, not target_id/tab_id.
+            # Checked here so a call that cannot work never prompts for consent.
+            return shared.fail(
+                "action='page' 需要 pid/window_id 定位窗口，不支持按 target_id/tab_id 定位",
+                brief="page needs pid/window_id",
+            )
         exempt_read = self._exempt_read(params)
         # An exempt read skipped the gate, so it must not bind. With the gate off
         # nothing is gated and there is no consent to protect, so recovery stays.
@@ -434,11 +441,6 @@ class ComputerBrowser(CallableTool2[Params]):
             if params.action == "page":
                 # The driver's ``page`` locates by pid/window_id, not target_id/tab_id:
                 # never overwrite the cached tab binding with ids this query never used.
-                if params.pid is None and params.window_id is None:
-                    return shared.fail(
-                        "action='page' 需要 pid/window_id 定位窗口，不支持按 target_id/tab_id 定位",
-                        brief="page needs pid/window_id",
-                    )
                 page_args: dict[str, Any] = {"action": params.page_action or "text"}
                 if params.css_selector:
                     page_args["css_selector"] = params.css_selector

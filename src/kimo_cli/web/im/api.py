@@ -185,8 +185,9 @@ async def patch_channel(channel_id: int, body: ChannelPatch, request: Request) -
 @router.delete("/channels/{channel_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_channel(channel_id: int, request: Request) -> None:
     manager = get_bridge_manager(request)
-    await manager.remove_channel(channel_id)
-    await _run_db(db.delete_channel, channel_id)
+    # The manager stops the adapter and deletes the row under one channel lock,
+    # so a concurrent restart cannot spawn an adapter for a deleted channel.
+    await manager.delete_channel(channel_id)
 
 
 @router.get("/channels/{channel_id}/whitelist")

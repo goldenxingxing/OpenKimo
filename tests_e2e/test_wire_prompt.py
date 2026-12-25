@@ -505,13 +505,13 @@ def test_concurrent_prompt_error(tmp_path) -> None:
                     "method": "request",
                     "type": "ApprovalRequest",
                     "payload": {
-                        "id": "<uuid>",
+                        "id": "<uuid:1>",
                         "tool_call_id": "tc-1",
                         "sender": "Shell",
                         "action": "run command",
                         "description": "Run command `echo hi`",
                         "source_kind": "foreground_turn",
-                        "source_id": "<uuid>",
+                        "source_id": "<uuid:2>",
                         "agent_id": None,
                         "subagent_type": None,
                         "source_description": None,
@@ -521,7 +521,7 @@ def test_concurrent_prompt_error(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ApprovalResponse",
-                    "payload": {"request_id": "<uuid>", "response": "approve", "feedback": ""},
+                    "payload": {"request_id": "<uuid:1>", "response": "approve", "feedback": ""},
                 },
                 {
                     "method": "event",

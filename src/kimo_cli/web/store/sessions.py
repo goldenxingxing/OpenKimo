@@ -432,10 +432,19 @@ def run_auto_archive() -> int:
                 # exists() and stat(), a pathlib error, ...) is recorded and
                 # skipped instead of aborting the whole pass.
                 try:
-                    if not _should_auto_archive(entry.last_updated, entry.state):
-                        continue
                     if not entry.context_file.exists():
                         # Deleted between the index scan and this pass. Never
+                        # resurrect a removed session by writing state for it.
+                        continue
+                    # Re-read activity from disk: the index scan may be stale
+                    # (a cached or throttled list, or a turn that landed since),
+                    # and archiving a session that was just used loses its place
+                    # in the default view. The real file mtime is the truth.
+                    activity = session_last_activity(entry.session_dir, entry.context_file)
+                    if not _should_auto_archive(activity, entry.state):
+                        continue
+                    if not entry.context_file.exists():
+                        # Deleted between the activity read and this point. Never
                         # resurrect a removed session by writing state for it.
                         continue
                     if not entry.session_dir.is_dir():
@@ -456,7 +465,7 @@ def run_auto_archive() -> int:
                             id=entry.session_id,
                         )
                         continue
-                    if not _should_auto_archive(entry.last_updated, fresh_state):
+                    if not _should_auto_archive(activity, fresh_state):
                         continue
                     fresh_state.archived = True
                     fresh_state.archived_at = time.time()

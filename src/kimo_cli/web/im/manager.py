@@ -173,6 +173,26 @@ class ImBridgeManager:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await runtime.task
 
+    async def delete_channel(self, channel_id: int) -> None:
+        """Stop the adapter and delete the channel row under one channel lock.
+
+        Deleting in the API as two separate calls left a window between the
+        adapter stop and the DB delete: a concurrent restart (PATCH, or any
+        caller that re-read the row) could spawn a fresh adapter for the row
+        that was about to disappear, and that adapter kept running untracked
+        after the row was gone. Holding the channel lock across both steps
+        makes a restart either land before the delete (and be stopped here)
+        or after it (and see no row to restart).
+        """
+        async with self._channel_lock(channel_id):
+            runtime = self._runtimes.pop(channel_id, None)
+            self._last.pop(channel_id, None)
+            if runtime is not None:
+                runtime.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await runtime.task
+            await asyncio.to_thread(db.delete_channel, channel_id)
+
     def status(self, channel_id: int) -> dict:
         runtime = self._runtimes.get(channel_id)
         if runtime is not None:

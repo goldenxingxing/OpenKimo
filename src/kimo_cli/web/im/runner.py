@@ -15,20 +15,29 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from kaos.path import KaosPath
 from kosong.message import ContentPart, TextPart
 
 from kimo_cli import share
 from kimo_cli.app import KimoCLI
+from kimo_cli.cli.mcp import get_global_mcp_config_file
+from kimo_cli.exception import MCPConfigError
 from kimo_cli.session import Session
 from kimo_cli.session import Session as KimoCLISession
+from kimo_cli.session_lease import LeaseLostError, SessionLease, claim_session_lease
 from kimo_cli.session_state import load_session_state, save_session_state
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.im import db
+from kimo_cli.web.runner.worker import (
+    read_session_overrides,
+    resolve_session_agent_file,
+    resolve_session_model_override,
+)
 from kimo_cli.wire.types import (
     QuestionRequest,
     StepBegin,
@@ -96,13 +105,18 @@ def workspace_path(channel_id: int, external_id: str, *, bound: bool = False) ->
 
 async def _load_or_create_session(
     channel_id: int, external_id: str, display_name: str, channel_label: str
-) -> Session:
-    """Return the session bound to this sender, creating and binding one if needed."""
+) -> tuple[Session, bool]:
+    """Return the session bound to this sender and whether it was just created.
+
+    ``created`` tells the turn whether to resume: a brand-new session must start
+    fresh (default plan mode, no prior history), while a bound one continues.
+    """
     bound_id = await asyncio.to_thread(db.get_binding, channel_id, external_id)
     work_dir_path = workspace_path(channel_id, external_id, bound=bound_id is not None)
     work_dir = KaosPath.unsafe_from_local_path(work_dir_path)
 
     session: Session | None = None
+    created = False
     if bound_id is not None:
         # Load the bound session directly. Session.continue_() is unusable
         # here: it resolves the session via the global metadata's
@@ -152,13 +166,14 @@ async def _load_or_create_session(
         state.custom_title = f"[IM] {label}"[:120]
         save_session_state(state, session.dir)
         await asyncio.to_thread(db.set_binding, channel_id, external_id, session.id, display_name)
+        created = True
         logger.info(
             "IM session created: channel={channel} external={external} session={sid}",
             channel=channel_id,
             external=external_id,
             sid=session.id,
         )
-    return session
+    return session, created
 
 
 # ``KimoCLI.run`` chdirs the *process* into the session workspace. IM turns
@@ -168,6 +183,23 @@ async def _load_or_create_session(
 # this removes; a handler reading the cwd while a turn runs can still observe
 # it — fully removing that needs driving the soul directly instead of via cwd).
 _CHDIR_SERIALIZE_LOCK = asyncio.Lock()
+
+
+class LeaseLostToAnotherRunnerError(RuntimeError):
+    """The session was taken over by another runner; this turn's reply is void."""
+
+
+def _global_mcp_configs() -> list[dict[str, Any]]:
+    """Load the user's global MCP config the way the web worker does."""
+    default_mcp_file = get_global_mcp_config_file()
+    if not default_mcp_file.exists():
+        return []
+    try:
+        raw = default_mcp_file.read_text(encoding="utf-8")
+        return [json.loads(raw)]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning("Invalid or unreadable MCP config file: {path}", path=default_mcp_file)
+        return []
 
 
 class ImTurnRunner:
@@ -196,30 +228,95 @@ class ImTurnRunner:
     ) -> str:
         """Run one turn; returns the assistant's reply text (may be empty)."""
         async with self._lock_for(channel_id, external_id), _CHDIR_SERIALIZE_LOCK:
-            session = await _load_or_create_session(
+            session, created = await _load_or_create_session(
                 channel_id, external_id, display_name, channel_label
             )
-            return await asyncio.wait_for(self._run(session, user_input), timeout=timeout_seconds)
+            return await asyncio.wait_for(
+                self._run(session, user_input, resumed=not created), timeout=timeout_seconds
+            )
 
-    async def _run(self, session: Session, user_input: list[dict]) -> str:
+    async def _create_kimo(
+        self,
+        session: Session,
+        *,
+        resumed: bool,
+        model_name: str | None,
+        thinking: bool | None,
+        agent_file: Path | None,
+        lease: SessionLease,
+    ) -> KimoCLI:
+        """Create the turn's KimoCLI with the session's own overrides and lease.
+
+        Mirrors the web worker: per-session model/thinking/agent overrides and
+        the global MCP config are honoured (IM is not a reduced runtime), and
+        every turn claims the session epoch lease so two runners can never
+        write the same session at once.
+        """
+        mcp_configs = _global_mcp_configs()
+        kwargs: dict[str, Any] = {
+            "resumed": resumed,
+            "yolo": True,
+            "ui_mode": "wire",
+            "model_name": model_name,
+            "thinking": thinking,
+            "agent_file": agent_file,
+            "session_lease": lease,
+        }
+        try:
+            return await KimoCLI.create(session, mcp_configs=mcp_configs or None, **kwargs)
+        except MCPConfigError as exc:
+            logger.warning("Invalid MCP config for IM turn; starting without MCP: {err}", err=exc)
+            return await KimoCLI.create(session, mcp_configs=None, **kwargs)
+
+    async def _run(self, session: Session, user_input: list[dict], *, resumed: bool = False) -> str:
         texts: list[str] = []
         cancel_event = asyncio.Event()
-        kimo = await KimoCLI.create(session, yolo=True, ui_mode="wire")
+        # Claim the session epoch lease for this turn. A previous IM runner (a
+        # restarted server, or an overlapping web worker) holding an older epoch
+        # fails its next session write and stops, so only one runner writes the
+        # session. Epoch takeovers are cheap: one small file read per write.
+        lease = await asyncio.to_thread(claim_session_lease, session.dir)
+        session.wire_file.lease = lease
+        overrides = read_session_overrides(session.dir)
+        model_name = resolve_session_model_override(overrides)
+        thinking: bool | None = overrides.get("thinking")
+        agent_file = resolve_session_agent_file(overrides)
         try:
-            async for msg in kimo.run(cast("list[ContentPart]", user_input), cancel_event):
-                if _auto_answer_question(msg):
-                    continue
-                # Only the final step's assistant text is the reply. A
-                # multi-step turn (tool use, retries, interruptions) yields the
-                # text of every step; concatenating them returns intermediate
-                # "Let me check …" narration and repeated final answers.
-                if isinstance(msg, StepBegin | StepInterrupted | StepRetry):
-                    texts.clear()
-                    continue
-                if isinstance(msg, TextPart):
-                    texts.append(msg.text)
+            kimo = await self._create_kimo(
+                session,
+                resumed=resumed,
+                model_name=model_name,
+                thinking=thinking,
+                agent_file=agent_file,
+                lease=lease,
+            )
+            try:
+                async for msg in kimo.run(cast("list[ContentPart]", user_input), cancel_event):
+                    if _auto_answer_question(msg):
+                        continue
+                    # Only the final step's assistant text is the reply. A
+                    # multi-step turn (tool use, retries, interruptions) yields the
+                    # text of every step; concatenating them returns intermediate
+                    # "Let me check …" narration and repeated final answers.
+                    if isinstance(msg, StepBegin | StepInterrupted | StepRetry):
+                        texts.clear()
+                        continue
+                    if isinstance(msg, TextPart):
+                        texts.append(msg.text)
+            except LeaseLostError as exc:
+                # Another runner took the session over mid-turn. Its in-memory
+                # view is stale and the write was refused; do not present a
+                # half-recorded reply as if it had been saved.
+                logger.warning(
+                    "IM turn lost the session lease for {sid}: {err}", sid=session.id, err=exc
+                )
+                raise LeaseLostToAnotherRunnerError(
+                    "该会话已被另一个运行实例接管，本次回复未保存；请重试。"
+                ) from exc
+            finally:
+                await kimo.close()
         finally:
-            await kimo.close()
+            session.wire_file.lease = None
         return "".join(texts).strip()
 
     async def drop_session(self, channel_id: int, external_id: str) -> None:

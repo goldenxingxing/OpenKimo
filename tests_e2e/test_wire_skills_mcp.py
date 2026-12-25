@@ -393,13 +393,13 @@ def test_mcp_tool_call(tmp_path) -> None:
                     "method": "request",
                     "type": "ApprovalRequest",
                     "payload": {
-                        "id": "<uuid>",
+                        "id": "<uuid:1>",
                         "tool_call_id": "tc-1",
                         "sender": "ping",
                         "action": "mcp:ping",
                         "description": "Call MCP tool `ping`.",
                         "source_kind": "foreground_turn",
-                        "source_id": "<uuid>",
+                        "source_id": "<uuid:2>",
                         "agent_id": None,
                         "subagent_type": None,
                         "source_description": None,
@@ -409,7 +409,7 @@ def test_mcp_tool_call(tmp_path) -> None:
                 {
                     "method": "event",
                     "type": "ApprovalResponse",
-                    "payload": {"request_id": "<uuid>", "response": "approve", "feedback": ""},
+                    "payload": {"request_id": "<uuid:1>", "response": "approve", "feedback": ""},
                 },
                 {
                     "method": "event",

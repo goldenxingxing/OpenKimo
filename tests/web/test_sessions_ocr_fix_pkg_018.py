@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,10 @@ def _index_entry(tmp_path: Path, name: str, *, age_days: int = 30) -> Any:
     session_dir.mkdir()
     context_file = session_dir / "context.jsonl"
     context_file.write_text("", encoding="utf-8")
+    # Keep the file mtime in line with the scanned last_updated: auto-archive
+    # re-reads activity from disk and would otherwise see a fresh session.
+    stale = time.time() - age_days * 86400
+    os.utime(context_file, (stale, stale))
     return store.SessionIndexEntry(
         session_id=uuid4(),
         session_dir=session_dir,

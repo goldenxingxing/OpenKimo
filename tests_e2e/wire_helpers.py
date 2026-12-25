@@ -418,18 +418,36 @@ def build_tool_result_response(
     }
 
 
-def normalize_value(value: Any, *, replacements: Mapping[str, str] | None = None) -> Any:
+def normalize_value(
+    value: Any,
+    *,
+    replacements: Mapping[str, str] | None = None,
+    uuid_map: dict[str, str] | None = None,
+) -> Any:
+    """Normalize one protocol value for snapshot comparison.
+
+    UUIDs become ``<uuid:N>`` placeholders numbered by first appearance, not a
+    single ``<uuid>``: collapsing every id to the same token erased the link
+    between an ``ApprovalRequest``'s ``id`` and the ``request_id`` echoed back in
+    its ``ApprovalResponse``. Pass a shared ``uuid_map`` (``summarize_messages``
+    does) so the numbering holds across messages; a bare call numbers its own.
+    """
     active_replacements = _PATH_REPLACEMENTS if replacements is None else replacements
+    if uuid_map is None:
+        uuid_map = {}
     if isinstance(value, dict):
         normalized = {
-            k: normalize_value(v, replacements=active_replacements) for k, v in value.items()
+            k: normalize_value(v, replacements=active_replacements, uuid_map=uuid_map)
+            for k, v in value.items()
         }
         normalized = _normalize_shell_display(normalized)
         normalized = _normalize_error_data(normalized)
         normalized = _normalize_tool_result_extras(normalized)
         return normalized
     if isinstance(value, list):
-        return [normalize_value(v, replacements=active_replacements) for v in value]
+        return [
+            normalize_value(v, replacements=active_replacements, uuid_map=uuid_map) for v in value
+        ]
     if isinstance(value, float):
         return round(value, 6)
     if isinstance(value, str):
@@ -440,7 +458,11 @@ def normalize_value(value: Any, *, replacements: Mapping[str, str] | None = None
             uuid.UUID(value)
         except (ValueError, AttributeError, TypeError):
             return value
-        return "<uuid>"
+        placeholder = uuid_map.get(value)
+        if placeholder is None:
+            placeholder = f"<uuid:{len(uuid_map) + 1}>"
+            uuid_map[value] = placeholder
+        return placeholder
     return value
 
 
@@ -547,6 +569,9 @@ def summarize_messages(
     messages: list[dict[str, Any]], *, replacements: Mapping[str, str] | None = None
 ) -> list[dict[str, Any]]:
     summary: list[dict[str, Any]] = []
+    # One UUID map for the whole transcript: the request id and the response's
+    # request_id resolve to the same <uuid:N>.
+    uuid_map: dict[str, str] = {}
     for msg in messages:
         method = msg.get("method")
         if method not in {"event", "request"}:
@@ -562,7 +587,9 @@ def summarize_messages(
         entry = {
             "method": method,
             "type": params.get("type"),
-            "payload": normalize_value(params.get("payload"), replacements=replacements),
+            "payload": normalize_value(
+                params.get("payload"), replacements=replacements, uuid_map=uuid_map
+            ),
         }
         # Token counts depend on the tokenizer available on the host (and its
         # cache state), so the same transcript yields 86 tokens on a CI runner
