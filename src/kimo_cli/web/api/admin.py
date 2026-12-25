@@ -14,6 +14,7 @@ from kimo_cli.web.db.crud import (
     PasswordTooLongError,
     create_user,
     delete_user,
+    get_user_by_id,
     list_users,
     update_user,
 )
@@ -39,6 +40,41 @@ _MAX_SKILL_UPLOAD_BYTES = 20 * 1024 * 1024
 
 def _skill_manager() -> SkillManager:
     return SkillManager()
+
+
+_LAST_ADMIN_DETAIL = "Cannot remove the last active admin"
+
+
+def _is_active_admin(user: dict[str, Any] | None) -> bool:
+    return user is not None and user["role"] == "admin" and bool(user["is_active"])
+
+
+def _guard_last_active_admin(db: Any, user_id: str) -> None:
+    """Refuse a write that would leave the deployment with no active admin.
+
+    The self-checks in the endpoints only stop an admin from demoting,
+    deactivating or deleting their *own* account. Two admins doing that to each
+    other at the same time both pass those checks, and the writes used to
+    commit unconditionally — leaving zero active admins and no way back into
+    ``/api/admin/*`` (``init_db`` only seeds an admin when ``users`` is empty).
+    ``BEGIN IMMEDIATE`` takes the write lock before the count is read, so
+    concurrent removals are serialized: the second one sees the first one's
+    result and is refused. Must be called inside the write transaction, before
+    the update/delete that it guards.
+    """
+    db.execute("BEGIN IMMEDIATE")
+    if not _is_active_admin(get_user_by_id(db, user_id)):
+        return
+    row = db.execute(
+        "SELECT COUNT(*) FROM users WHERE id != ? AND role = 'admin' AND is_active = 1",
+        (user_id,),
+    ).fetchone()
+    if row is not None and int(row[0]) > 0:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=_LAST_ADMIN_DETAIL,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -225,9 +261,12 @@ async def update_user_endpoint(
         kwargs["role"] = body.role
     if body.is_active is not None:
         kwargs["is_active"] = body.is_active
+    removes_admin = body.role == "user" or body.is_active is False
 
     def _update() -> UserDetail | None:
         with db_session() as db:
+            if removes_admin:
+                _guard_last_active_admin(db, user_id)
             user = update_user(db, user_id, **kwargs)
             if user is None:
                 return None
@@ -268,6 +307,10 @@ async def delete_user_endpoint(
 
     def _delete() -> bool:
         with db_session() as db:
+            # Deleting another (last) active admin is the same lock-out as
+            # demoting them, and the same concurrent pair of deletes gets past
+            # the self-delete check above: guard it inside the transaction.
+            _guard_last_active_admin(db, user_id)
             return delete_user(db, user_id)
 
     deleted = await asyncio.to_thread(_delete)
@@ -417,12 +460,41 @@ async def bulk_managed_skills(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _state_writing_skill_action(manager: SkillManager, name: str, action: str) -> ManagedSkill:
+    """Check, act and re-read while holding the skill's own lock.
+
+    ``enable``/``disable`` write skill-state.json unconditionally, so an
+    unknown name must 404 here, not after the state file has already been
+    changed. A plain check-then-act does not hold: a concurrent delete (which
+    removes the directory under the skill lock, then writes the state) can drop
+    the skill between the check and the write, and the state then records a
+    skill that no longer exists before the trailing ``get`` answers 404.
+    Holding the skill lock across all three steps serializes with delete and
+    bulk delete; the state lock that ``enable``/``disable`` take inside is
+    acquired after it, the same order SkillManager itself uses.
+    """
+    try:
+        lock_key: str | None = manager._resolve_directory_key(name)
+    except ValueError:
+        lock_key = None
+    if lock_key is None:
+        manager.get(name)
+        getattr(manager, action)(name)
+        return manager.get(name)
+    with manager._mutation_lock(lock_key):
+        manager.get(name)
+        getattr(manager, action)(name)
+        return manager.get(name)
+
+
 def _managed_skill_action(name: str, action: str) -> ManagedSkill:
     manager = _skill_manager()
     try:
         # Resolve the skill before acting: enable/disable/restore write
         # skill-state.json unconditionally, so an unknown name must 404 here,
         # not after the state file has already been changed.
+        if action in {"enable", "disable"}:
+            return _state_writing_skill_action(manager, name, action)
         manager.get(name)
         getattr(manager, action)(name)
         return manager.get(name)

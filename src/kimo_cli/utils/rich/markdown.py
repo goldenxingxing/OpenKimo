@@ -563,13 +563,20 @@ class ImageItem(TextElement):
         self.text = Text(justify="left")
         super().on_enter(context)
 
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+    def inline_text(self) -> Text:
+        """The placeholder as inline text.
+
+        Used both for standalone rendering and when an enclosing text container
+        (paragraph, heading, table cell) takes the image in as its own text.
+        """
         link_style = Style(link=self.link or self.destination or None)
         title = self.text or Text(self.destination.strip("/").rsplit("/", 1)[-1])
         if self.hyperlinks:
             title.stylize(link_style)
-        text = Text.assemble("🌆 ", title, " ", end="")
-        yield text
+        return Text.assemble("🌆 ", title, " ", end="")
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield self.inline_text()
 
 
 class MarkdownContext:
@@ -818,6 +825,19 @@ class Markdown(JupyterMixin):
                     text = token.content
                     if text is not None:
                         element.on_text(context, text)
+
+                    parent = context.stack.top if context.stack else None
+                    # An inline image is text, not a block: hand it to the
+                    # enclosing text container so it keeps its place in the
+                    # reading order. Rendering it right here emitted the
+                    # placeholder before the paragraph's own text, and outside
+                    # the table cell that owns it.
+                    if isinstance(element, ImageItem) and isinstance(
+                        parent, (TextElement, TableDataElement)
+                    ):
+                        parent.on_text(context, element.inline_text())
+                        element.on_leave(context)
+                        continue
 
                     should_render = (
                         not context.stack
