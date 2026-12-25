@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kaos.path import KaosPath
+from rich.markup import escape
 
 from kimo_cli.ui.shell.console import console
 from kimo_cli.ui.shell.slash import ensure_kimo_soul, registry, shell_mode_registry
@@ -40,7 +41,7 @@ async def export(app: Shell, args: str):
         default_dir=Path(str(session.work_dir)),
     )
     if isinstance(result, str):
-        console.print(f"[yellow]{result}[/yellow]")
+        console.print(f"[yellow]{escape(result)}[/yellow]")
         return
 
     output, count = result
@@ -48,7 +49,7 @@ async def export(app: Shell, args: str):
 
     track("export")
     display = shorten_home(KaosPath(str(output)))
-    console.print(f"[green]Exported {count} messages to {display}[/green]")
+    console.print(f"[green]Exported {count} messages to {escape(str(display))}[/green]")
     console.print(
         "[yellow]Note: The exported file may contain sensitive information. "
         "Please be cautious when sharing it externally.[/yellow]"
@@ -58,6 +59,27 @@ async def export(app: Shell, args: str):
 # ---------------------------------------------------------------------------
 # /import command
 # ---------------------------------------------------------------------------
+
+
+def _imported_user_text(context: object, source_desc: str) -> str:
+    """Return the user text of the import message just appended to *context*.
+
+    Matches how session fork/undo extracts text from a context record: the
+    ``text`` fields of all content parts joined by a single space.
+    """
+    fallback = f"[Imported context from {source_desc}]"
+    history = getattr(context, "history", None)
+    if not history:
+        return fallback
+    message = history[-1]
+    if getattr(message, "role", None) != "user":
+        return fallback
+    texts = [
+        part.text
+        for part in getattr(message, "content", ())
+        if isinstance(getattr(part, "text", None), str)
+    ]
+    return " ".join(texts) or fallback
 
 
 def _take_confirmation_flag(args: str) -> tuple[str, bool]:
@@ -93,11 +115,13 @@ async def import_context(app: Shell, args: str):
     # nothing left for the reader to decide.
     if not confirmed and is_sensitive_file(Path(target).name):
         console.print(
-            f"[yellow]{shorten_home(Path(target))} looks like it may contain secrets "
-            "(API keys, tokens, credentials). Importing puts its contents into this "
+            f"[yellow]{escape(str(shorten_home(Path(target))))} looks like it may contain "
+            "secrets (API keys, tokens, credentials). Importing puts its contents into this "
             "session's context permanently.[/yellow]"
         )
-        console.print(f"[yellow]Re-run as [bold]/import --yes {args}[/bold] to go ahead.[/yellow]")
+        console.print(
+            f"[yellow]Re-run as [bold]/import --yes {escape(args)}[/bold] to go ahead.[/yellow]"
+        )
         return
 
     session = soul.runtime.session
@@ -117,7 +141,7 @@ async def import_context(app: Shell, args: str):
         max_context_size=max_context_size,
     )
     if isinstance(result, str):
-        console.print(f"[red]{result}[/red]")
+        console.print(f"[red]{escape(result)}[/red]")
         return
 
     source_desc, content_len = result
@@ -125,13 +149,16 @@ async def import_context(app: Shell, args: str):
 
     track("import")
 
-    # Write to wire file so the import appears in session replay
+    # Write to wire file so the import appears in session replay. The turn's
+    # user_input must be the exact text stored in the context record: session
+    # undo/fork align wire turns with context messages by exact equality, so an
+    # unrelated marker leaves the boundary unfindable across an import.
     await soul.wire_file.append_message(
-        TurnBegin(user_input=f"[Imported context from {source_desc}]")
+        TurnBegin(user_input=_imported_user_text(soul.context, source_desc))
     )
     await soul.wire_file.append_message(TurnEnd())
 
     console.print(
-        f"[green]Imported context from {source_desc} "
+        f"[green]Imported context from {escape(source_desc)} "
         f"({content_len} chars) into current session.[/green]"
     )

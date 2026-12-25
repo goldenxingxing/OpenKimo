@@ -78,27 +78,24 @@ download-ripgrep:
 		echo "Error: RG_SHA256 is unset for $(RG_TARGET); refusing to download an unverified archive" >&2; \
 		exit 1; \
 	fi
-	@if [ -f "$(BIN_DIR)/rg$(RG_BIN_SUFFIX)" ]; then \
+	@set -e; \
+	if [ -f "$(BIN_DIR)/rg$(RG_BIN_SUFFIX)" ]; then \
 		echo "rg already installed at $(BIN_DIR)/rg$(RG_BIN_SUFFIX)"; \
 	else \
 		echo "Downloading ripgrep $(RG_VERSION) from: $(RG_URL)"; \
 		mkdir -p "$(BIN_DIR)" "$(TMP_DIR)"; \
 		ARCHIVE_PATH="$(TMP_DIR)/$(RG_ARCHIVE)"; \
+		rm -f "$$ARCHIVE_PATH"; \
 		if command -v curl >/dev/null 2>&1; then \
 			curl -L --fail -o "$$ARCHIVE_PATH" "$(RG_URL)"; \
+		elif command -v wget >/dev/null 2>&1; then \
+			wget -O "$$ARCHIVE_PATH" "$(RG_URL)"; \
 		else \
-			if command -v wget >/dev/null 2>&1; then \
-				wget --content-on-error -O "$$ARCHIVE_PATH" "$(RG_URL)"; \
-			else \
-				echo "Error: neither curl nor wget is available" && exit 1; \
-			fi; \
+			echo "Error: neither curl nor wget is available" >&2; \
+			exit 1; \
 		fi; \
-		if [ -n "$(RG_SHA256)" ]; then \
-			echo "Verifying ripgrep archive checksum"; \
-			RG_SHA256_EXPECT="$(RG_SHA256)" RG_ARCHIVE="$$ARCHIVE_PATH" python3 -c 'import hashlib,os,sys; got=hashlib.sha256(open(os.environ["RG_ARCHIVE"],"rb").read()).hexdigest(); sys.exit(0) if got==os.environ["RG_SHA256_EXPECT"] else sys.exit("checksum mismatch: "+got)' || exit 1; \
-		else \
-			echo "Error: RG_SHA256 is unset; refusing unverified archive" >&2 && exit 1; \
-		fi; \
+		echo "Verifying ripgrep archive checksum"; \
+		RG_SHA256_EXPECT="$(RG_SHA256)" RG_ARCHIVE="$$ARCHIVE_PATH" python3 -c 'import hashlib,os,sys; got=hashlib.sha256(open(os.environ["RG_ARCHIVE"],"rb").read()).hexdigest(); sys.exit(0) if got==os.environ["RG_SHA256_EXPECT"] else sys.exit("checksum mismatch: "+got)'; \
 		if [ "$(RG_ARCHIVE_EXT)" = "zip" ]; then \
 			ARCHIVE_PATH="$$ARCHIVE_PATH" TMP_DIR="$(TMP_DIR)" python3 -c "import os, zipfile; zipfile.ZipFile(os.environ['ARCHIVE_PATH']).extractall(os.environ['TMP_DIR'])"; \
 		else \
@@ -106,8 +103,11 @@ download-ripgrep:
 		fi; \
 		SRC_PATH="$(TMP_DIR)/ripgrep-$(RG_VERSION)-$(RG_TARGET)/$(RG_ARCHIVE_BIN)"; \
 		DST_PATH="$(BIN_DIR)/rg$(RG_BIN_SUFFIX)"; \
-		cp "$$SRC_PATH" "$$DST_PATH"; \
-		chmod +x "$$DST_PATH"; \
+		STAGED_PATH="$(BIN_DIR)/.rg$(RG_BIN_SUFFIX).staged"; \
+		rm -f "$$STAGED_PATH"; \
+		cp "$$SRC_PATH" "$$STAGED_PATH"; \
+		chmod +x "$$STAGED_PATH"; \
+		mv -f "$$STAGED_PATH" "$$DST_PATH"; \
 		echo "rg installed at $$DST_PATH"; \
 	fi
 
@@ -146,25 +146,30 @@ BUSYBOX_URL ?= https://frippery.org/files/busybox/$(BUSYBOX_FILE)
 .PHONY: download-busybox
 download-busybox:
 	@echo "==> Ensuring portable shell (busybox) is installed"
-	@if [ -f "$(BIN_DIR)/sh.exe" ]; then \
-		echo "sh.exe already installed at $(BIN_DIR)/sh.exe"; \
+	@set -e; \
+	DST_PATH="$(BIN_DIR)/sh.exe"; \
+	if [ -f "$$DST_PATH" ] && DOWNLOAD_PATH="$$DST_PATH" EXPECTED="$(BUSYBOX_SHA256)" python3 -c "import hashlib, os, sys; d=hashlib.sha256(open(os.environ['DOWNLOAD_PATH'],'rb').read()).hexdigest(); sys.exit(0) if d==os.environ['EXPECTED'] else sys.exit(1)"; then \
+		echo "sh.exe already installed at $$DST_PATH"; \
 	else \
 		echo "Downloading busybox $(BUSYBOX_VERSION) ($(BUSYBOX_ARCH)) from: $(BUSYBOX_URL)"; \
 		mkdir -p "$(BIN_DIR)" "$(TMP_DIR)"; \
 		DOWNLOAD_PATH="$(TMP_DIR)/$(BUSYBOX_FILE)"; \
+		rm -f "$$DOWNLOAD_PATH"; \
 		if command -v curl >/dev/null 2>&1; then \
 			curl -L --fail -o "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
+		elif command -v wget >/dev/null 2>&1; then \
+			wget -O "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
 		else \
-			if command -v wget >/dev/null 2>&1; then \
-				wget --content-on-error -O "$$DOWNLOAD_PATH" "$(BUSYBOX_URL)"; \
-			else \
-				echo "Error: neither curl nor wget is available" && exit 1; \
-			fi; \
+			echo "Error: neither curl nor wget is available" >&2; \
+			exit 1; \
 		fi; \
-		DOWNLOAD_PATH="$$DOWNLOAD_PATH" EXPECTED="$(BUSYBOX_SHA256)" python3 -c "import hashlib, os, sys; d=hashlib.sha256(open(os.environ['DOWNLOAD_PATH'],'rb').read()).hexdigest(); sys.exit(0) if d==os.environ['EXPECTED'] else sys.exit('sha256 mismatch: got %s' % d)"; \
-		cp "$$DOWNLOAD_PATH" "$(BIN_DIR)/sh.exe"; \
-		chmod +x "$(BIN_DIR)/sh.exe"; \
-		echo "sh.exe installed at $(BIN_DIR)/sh.exe"; \
+		DOWNLOAD_PATH="$$DOWNLOAD_PATH" EXPECTED="$(BUSYBOX_SHA256)" python3 -c "import hashlib, os, sys; d=hashlib.sha256(open(os.environ['DOWNLOAD_PATH'],'rb').read()).hexdigest(); sys.exit(0) if d==os.environ['EXPECTED'] else sys.exit('sha256 mismatch: got %s' % d)" || exit 1; \
+		STAGED_PATH="$(BIN_DIR)/.sh.exe.staged"; \
+		rm -f "$$STAGED_PATH"; \
+		cp "$$DOWNLOAD_PATH" "$$STAGED_PATH"; \
+		chmod +x "$$STAGED_PATH"; \
+		mv -f "$$STAGED_PATH" "$$DST_PATH"; \
+		echo "sh.exe installed at $$DST_PATH"; \
 	fi
 
 

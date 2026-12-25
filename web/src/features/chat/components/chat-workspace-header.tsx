@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
@@ -62,11 +62,28 @@ export function ChatWorkspaceHeader({
   const computerSessionBusy = currentSession?.status?.state === "busy";
   const searchShortcutModifier = isMacOS() ? "Cmd" : "Ctrl";
 
-  // Editing state
+  // Editing state. The edit is bound to the session it started on, so switching
+  // sessions can never show (or save) session A's draft as session B's title.
   const [isEditing, setIsEditing] = useState(false);
   const [editingTitle, setEditingTitle] = useState("");
+  const [editingSessionId, setEditingSessionId] = useState<string | undefined>(undefined);
+  const [isSaving, setIsSaving] = useState(false);
+  // Synchronous in-flight lock: React state can lag between events in one tick.
+  const saveInFlightRef = useRef(false);
+  // Generation token: only the still-active edit is closed by a save's finally.
+  const editGenerationRef = useRef(0);
+  const editingThisSession = isEditing && editingSessionId === selectedSessionId;
 
-  const handleDoubleClick = useCallback(() => {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: selectedSessionId is the reset trigger, not a value the effect reads
+  useEffect(() => {
+    // A programmatic selection change must not leave an editor behind.
+    editGenerationRef.current += 1;
+    setIsEditing(false);
+    setEditingTitle("");
+    setEditingSessionId(undefined);
+  }, [selectedSessionId]);
+
+  const handleStartEdit = useCallback(() => {
     if (!(onRenameSession && selectedSessionId && sessionDescription)) return;
     // Validate before entering edit mode: the backend rejects edits to a busy
     // session, and a save that fails must not leave the title input stuck.
@@ -74,17 +91,22 @@ export function ChatWorkspaceHeader({
       toast.error(t("header.rename_busy"));
       return;
     }
+    editGenerationRef.current += 1;
     setIsEditing(true);
     setEditingTitle(sessionDescription);
+    setEditingSessionId(selectedSessionId);
   }, [onRenameSession, selectedSessionId, sessionDescription, currentSession, t]);
 
   const handleCancelEdit = useCallback(() => {
+    editGenerationRef.current += 1;
     setIsEditing(false);
     setEditingTitle("");
+    setEditingSessionId(undefined);
   }, []);
 
   const handleSaveEdit = useCallback(async () => {
-    if (!(selectedSessionId && onRenameSession)) {
+    if (saveInFlightRef.current) return;
+    if (!(selectedSessionId && onRenameSession && editingSessionId === selectedSessionId)) {
       handleCancelEdit();
       return;
     }
@@ -95,17 +117,25 @@ export function ChatWorkspaceHeader({
       return;
     }
 
+    const generation = editGenerationRef.current;
+    saveInFlightRef.current = true;
+    setIsSaving(true);
     try {
       await onRenameSession(selectedSessionId, trimmedTitle);
     } catch (error) {
       console.error("Failed to rename session:", error);
     } finally {
+      saveInFlightRef.current = false;
+      setIsSaving(false);
       // End the edit either way: a rejected save (e.g. the session became
       // busy between entering edit mode and saving) reverts to the original
-      // title instead of pinning the unsaved one.
-      handleCancelEdit();
+      // title instead of pinning the unsaved one. Only close the edit that
+      // owns this request; a newer edit must survive a slow older save.
+      if (editGenerationRef.current === generation) {
+        handleCancelEdit();
+      }
     }
-  }, [selectedSessionId, editingTitle, onRenameSession, handleCancelEdit]);
+  }, [selectedSessionId, editingSessionId, editingTitle, onRenameSession, handleCancelEdit]);
 
   return (
     <div className="flex min-w-0 flex-col gap-2 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-3 lg:pl-8">
@@ -121,10 +151,12 @@ export function ChatWorkspaceHeader({
           </button>
         ) : null}
         <div className="min-w-0 flex-1">
-          {isEditing ? (
+          {editingThisSession ? (
             <Input
               autoFocus
               value={editingTitle}
+              readOnly={isSaving}
+              aria-busy={isSaving}
               onChange={(e) => setEditingTitle(e.target.value)}
               onBlur={handleSaveEdit}
               onKeyDown={(e) => {
@@ -134,7 +166,12 @@ export function ChatWorkspaceHeader({
                 }
                 if (e.key === "Escape") {
                   e.preventDefault();
-                  handleCancelEdit();
+                  // While a save is in flight Escape is not a cancellation: the
+                  // request keeps running, so closing would claim a cancel that
+                  // never happened.
+                  if (!isSaving) {
+                    handleCancelEdit();
+                  }
                 }
               }}
               className="h-7 text-xs font-bold"
@@ -145,7 +182,15 @@ export function ChatWorkspaceHeader({
                 <button
                   type="button"
                   className="truncate text-xs font-bold cursor-pointer hover:text-primary text-left bg-transparent border-none p-0"
-                  onDoubleClick={handleDoubleClick}
+                  onDoubleClick={handleStartEdit}
+                  onKeyDown={(e) => {
+                    // Keyboard users reach the rename via Enter or F2: a native
+                    // button only fires click on Enter/Space, not double-click.
+                    if (e.key === "Enter" || e.key === "F2") {
+                      e.preventDefault();
+                      handleStartEdit();
+                    }
+                  }}
                 >
                   {shortenTitle(sessionDescription, 60)}
                 </button>

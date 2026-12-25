@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import tempfile
+import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
@@ -149,6 +150,11 @@ class WikiTransaction:
         ]
         if len(logical_paths) != len(set(logical_paths)):
             raise ValueError("a Wiki transaction cannot change the same page twice")
+        folded_paths = [unicodedata.normalize("NFC", path).casefold() for path in logical_paths]
+        if len(folded_paths) != len(set(folded_paths)):
+            # Case-insensitive filesystems (APFS, NTFS) map both spellings to one
+            # file, so the second write would silently overwrite the first.
+            raise ValueError("a Wiki transaction cannot change case-colliding pages")
         for name, data in (("index", index_bytes), ("log", log_bytes)):
             if type(data) is not bytes:
                 raise TypeError(f"{name} content must be bytes")
@@ -395,7 +401,7 @@ def _capture_targets(
                 raise ValueError("new Wiki pages must start at revision one")
         elif change.page.revision != change.expected_revision + 1:
             raise ValueError("updated Wiki pages must increment revision exactly once")
-        target = layout.root / logical_path
+        target = _managed_target(layout.root, logical_path)
         old_hash = _target_hash(target)
         unparseable_old = False
         if change.expected_revision is None:
@@ -428,7 +434,7 @@ def _capture_targets(
         )
     for deletion in deletions:
         logical_path = deletion.logical_path
-        target = layout.root / logical_path
+        target = _managed_target(layout.root, logical_path)
         old_hash = _target_hash(target)
         if old_hash is None:
             raise WikiConflictError(f"page is missing: {logical_path}")
@@ -452,27 +458,66 @@ def _capture_targets(
     # The journal records pages in path order, whether they are written or removed.
     targets.sort(key=lambda item: item.relative_target)
 
+    current_revision = _read_global_revision(layout)
     for kind, relative_target, target, new_bytes in (
         ("index", "index.md", layout.index, index_bytes),
         ("log", "log.md", layout.log, log_bytes),
         ("revision", ".openkimo/revision", layout.revision, b""),
     ):
-        data = (
-            f"{_read_global_revision(layout) + 1}\n".encode("ascii")
-            if kind == "revision"
-            else new_bytes
-        )
+        data = f"{current_revision + 1}\n".encode("ascii") if kind == "revision" else new_bytes
+        old_bytes = _read_optional_regular(target)
+        if old_bytes is not None:
+            # The journal records these bytes and its reader validates them, so a
+            # base the reader would reject must fail here, before any journal exists.
+            try:
+                _validate_one_target_version(
+                    _TargetPlan(
+                        kind=cast(Literal["index", "log", "revision"], kind),
+                        relative_target=relative_target,
+                        target=target,
+                        old_hash=content_hash(old_bytes),
+                        new_hash=None,
+                        new_bytes=None,
+                    ),
+                    old_bytes,
+                    new=False,
+                    expected_global_revision=current_revision,
+                    new_global_revision=current_revision + 1,
+                )
+            except ValueError as exc:
+                raise WikiConflictError(
+                    f"{relative_target} cannot be used as a transaction base: {exc}"
+                ) from exc
         targets.append(
             _TargetPlan(
                 kind=cast(Literal["index", "log", "revision"], kind),
                 relative_target=relative_target,
                 target=target,
-                old_hash=_target_hash(target),
+                old_hash=content_hash(old_bytes) if old_bytes is not None else None,
                 new_hash=content_hash(data),
                 new_bytes=data,
             )
         )
     return tuple(targets)
+
+
+def _managed_target(root: Path, logical_path: str) -> Path:
+    """Return the authoritative target for *logical_path*, refusing escapes.
+
+    A category directory (or the page itself) that is a symlink could point
+    outside the Wiki root, so every component is checked and the resolved target
+    must stay inside the managed root.
+    """
+    relative = validate_logical_page(logical_path)
+    managed_root = root.resolve(strict=False)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Wiki page path must not use a symlinked component: {logical_path}")
+    if not current.resolve(strict=False).is_relative_to(managed_root):
+        raise ValueError(f"Wiki page path resolves outside the Wiki root: {logical_path}")
+    return current
 
 
 def _recover_transactions_locked(layout: WikiLayout) -> RecoveryResult:
@@ -511,11 +556,13 @@ def _recover_transactions_locked(layout: WikiLayout) -> RecoveryResult:
         required_revision = _read_global_revision(layout)
         with suppress(OSError):
             _write_reindex_marker(layout, required_revision)
-    if required_revision is not None:
+    if required_revision is not None or result.required_reindex_revision is not None:
         result = replace(
             result,
             needs_reindex=True,
-            required_reindex_revision=required_revision,
+            required_reindex_revision=max(
+                result.required_reindex_revision or 0, required_revision or 0
+            ),
         )
     return result
 
@@ -806,7 +853,7 @@ def _write_journal_record(journal: _Journal, *, boundary: str) -> None:
 
 def _resolve_recorded_target(layout: WikiLayout, kind: str, relative_target: str) -> Path:
     if kind == "page":
-        return layout.root / validate_logical_page(relative_target)
+        return _managed_target(layout.root, relative_target)
     special = {
         ("index", "index.md"): layout.index,
         ("log", "log.md"): layout.log,
@@ -1152,6 +1199,8 @@ def _durable_remove(path: Path, *, boundary: str | None = None) -> None:
         return
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Wiki transaction removal target must be a regular file: {path.name}")
+    if path.parent.is_symlink() or not path.parent.is_dir():
+        raise ValueError(f"Wiki transaction parent must be a real directory: {path.parent.name}")
     path.unlink()
     if boundary is not None:
         _hit_failpoint(f"{boundary}_remove")

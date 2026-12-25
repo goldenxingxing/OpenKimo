@@ -90,7 +90,9 @@ function getSaveFilePicker(): SaveFilePicker | null {
   const picker = (
     window as Window & { showSaveFilePicker?: SaveFilePicker }
   ).showSaveFilePicker;
-  return typeof picker === "function" ? picker : null;
+  // `Window` methods brand-check `this`: calling the detached function throws
+  // "Illegal invocation" in real Chromium (tests using vi.fn() never notice).
+  return typeof picker === "function" ? picker.bind(window) : null;
 }
 
 function isPickerCancel(error: unknown): boolean {
@@ -139,6 +141,10 @@ export function SessionFilesPanel({
     loadError?.sessionId === sessionId && loadError.path === currentPath
       ? loadError.message
       : null;
+  // A failed refresh keeps the listing already on screen: the error replaces the
+  // panel only when there is no current directory data to show.
+  const errorReplacesList = Boolean(error) && !entriesAreCurrent;
+  const refreshError = error && entriesAreCurrent ? error : null;
   // currentPath changes a frame before loadDirectory's effect sets isLoading;
   // until entries match currentPath we are effectively loading.
   const effectiveLoading =
@@ -147,13 +153,21 @@ export function SessionFilesPanel({
   const [downloadError, setDownloadError] = useState<{
     sessionId: string;
     path: string;
+    filename: string;
     message: string;
   } | null>(null);
   const visibleDownloadError =
     downloadError?.sessionId === sessionId && downloadError.path === currentPath
-      ? downloadError.message
+      ? downloadError
       : null;
   const requestIdRef = useRef(0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId/currentPath are reset triggers, not values the effect reads
+  useEffect(() => {
+    // A failure belongs to the directory it happened in: navigating away hides
+    // it, and navigating back must not resurrect a stale banner.
+    setDownloadError(null);
+  }, [sessionId, currentPath]);
 
   const loadDirectory = useCallback(
     async (path: string, refresh = false) => {
@@ -289,6 +303,7 @@ export function SessionFilesPanel({
         setDownloadError({
           sessionId,
           path: currentPath,
+          filename,
           message:
             error instanceof Error ? error.message : t("files.downloadFailed"),
         });
@@ -435,7 +450,7 @@ export function SessionFilesPanel({
             </div>
           ) : null}
 
-          {!effectiveLoading && error ? (
+          {!effectiveLoading && errorReplacesList ? (
             <div className="rounded-xl border border-destructive/20 bg-destructive/5 p-4 text-sm">
               <div className="flex items-start gap-2">
                 <AlertTriangleIcon className="mt-0.5 size-4 text-destructive" />
@@ -460,21 +475,49 @@ export function SessionFilesPanel({
             </div>
           ) : null}
 
+          {refreshError ? (
+            <div
+              className="flex items-start gap-2 rounded-xl border border-destructive/20 bg-destructive/5 p-2.5 text-xs"
+              role="alert"
+            >
+              <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+              <div className="min-w-0 flex-1 break-words">
+                <span className="font-medium text-foreground">
+                  {t("files.loadDirFailed")}
+                </span>{" "}
+                <span className="text-muted-foreground">{refreshError}</span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={handleRefresh}
+              >
+                {t("files.tryAgain")}
+              </Button>
+            </div>
+          ) : null}
+
           {visibleDownloadError ? (
             <p className="break-words text-sm text-destructive" role="alert">
-              {visibleDownloadError}
+              <span className="font-medium">
+                {visibleDownloadError.filename}
+              </span>
+              {": "}
+              <span>{visibleDownloadError.message}</span>
             </p>
           ) : null}
 
-          {!(effectiveLoading || error) && entriesAreCurrent && entries.length === 0 ? (
+          {!(effectiveLoading || errorReplacesList || refreshError) &&
+          entriesAreCurrent &&
+          entries.length === 0 ? (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed text-sm text-muted-foreground">
               <FolderIcon className="size-5" />
               <span>{t("files.emptyDir")}</span>
             </div>
           ) : null}
 
-          {!error
-            ? visibleEntries.map((entry) => {
+          {visibleEntries.map((entry) => {
                 const itemPath = joinSessionPath(currentPath, entry.name);
                 const sizeLabel = formatFileSize(entry.size);
                 const isDirectory = entry.type === "directory";
@@ -511,8 +554,7 @@ export function SessionFilesPanel({
                     {renderEntryAction(entry, itemPath)}
                   </div>
                 );
-              })
-            : null}
+              })}
         </div>
       </ScrollArea>
     </aside>

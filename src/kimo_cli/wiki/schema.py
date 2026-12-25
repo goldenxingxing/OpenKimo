@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 from urllib.parse import unquote
@@ -40,10 +41,13 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 )
 _SECRET_HEADER_RE = re.compile(r"(?i)(?<![\w?&-])(?:authorization|cookie|set-cookie)\s*:\s*\S+")
 _FILE_URI_RE = re.compile(r"(?i)(?<![\w:/-])file:(?://|[\\/])")
-_ROOT_RELATIVE_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*/(?!/)[^\s)]+\s*\)")
+_ROOT_RELATIVE_MARKDOWN_LINK_RE = re.compile(
+    r"!?\[[^\]]*\]\(\s*(?:</(?!/)[^>\n]*>|/(?!/)[^\s)]+)"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+)
 _API_ENDPOINT_RE = re.compile(r"(?<![\w:/])/api(?:/[^\s\])}>,;!?]+)*")
-_BODY_HTTP_URL_RE = re.compile(r"https?://[^\s\])}>]+", flags=re.IGNORECASE)
-_MARKDOWN_URL_TARGET_RE = re.compile(r"!?\[[^\]]*\]\(\s*([^\s)]+)")
+_BODY_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"]+", flags=re.IGNORECASE)
+_MARKDOWN_URL_TARGET_RE = re.compile(r"!?\[[^\]]*\]\(\s*<?([^\s<>]+)")
 #: Top-level directories a POSIX or macOS machine actually has. A lone segment
 #: outside this set is not a root, whatever it looks like.
 _POSIX_ROOTS = (
@@ -112,6 +116,7 @@ def validate_logical_page(page: str) -> PurePosixPath:
     path = PurePosixPath(page)
     if (
         not page
+        or unicodedata.normalize("NFC", page) != page
         or "\\" in page
         or path.is_absolute()
         or len(path.parts) != 2
@@ -146,7 +151,7 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             body = "".join(lines[index + 1 :])
             try:
                 parsed = yaml.safe_load(raw)
-            except (yaml.YAMLError, RecursionError) as exc:
+            except (yaml.YAMLError, ValueError, RecursionError) as exc:
                 raise UnsafeWikiPage("invalid Wiki YAML frontmatter") from exc
             if not isinstance(parsed, dict):
                 raise UnsafeWikiPage("Wiki frontmatter must be a mapping")

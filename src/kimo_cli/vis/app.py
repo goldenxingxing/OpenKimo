@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from kimo_cli.utils.server import (
@@ -66,6 +67,25 @@ def create_app() -> FastAPI:
 
     application.state.restrict_open_in = restrict_open_in
 
+    @application.middleware("http")
+    async def reject_cross_site_writes(request: Request, call_next: Any) -> Any:
+        # CORS only hides cross-origin responses from scripts; a "simple"
+        # cross-site POST (multipart/form-data, e.g. session import) is still
+        # delivered and executed.  Reject state-changing cross-site requests
+        # before they reach any route.  Non-browser clients send neither
+        # header and keep working.
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            origin = request.headers.get("origin")
+            if fetch_site == "cross-site" or (
+                origin is not None and DEFAULT_ALLOWED_ORIGIN_REGEX.match(origin) is None
+            ):
+                return JSONResponse(
+                    {"detail": "Cross-origin requests are not allowed"},
+                    status_code=403,
+                )
+        return await call_next(request)
+
     application.include_router(sessions_router)
     application.include_router(statistics_router)
     application.include_router(system_router)
@@ -101,8 +121,10 @@ def run_vis_server(
 
     public_mode = not is_local_host(host)
 
-    # Disable open-in API when exposed to the network (security)
-    os.environ[_ENV_RESTRICT_OPEN_IN] = "1" if public_mode else "0"
+    # Disable open-in API when exposed to the network (security).  Local mode
+    # leaves an explicit user opt-out intact instead of overwriting it with "0".
+    if public_mode:
+        os.environ[_ENV_RESTRICT_OPEN_IN] = "1"
 
     # Build display hosts (same logic as kimo web)
     display_hosts: list[tuple[str, str]] = []

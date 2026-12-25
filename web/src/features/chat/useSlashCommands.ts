@@ -80,8 +80,14 @@ const detectSlash = (text: string, caret: number | null): SlashRange | null => {
   // otherwise inserting a command leaves the tail of the word behind.
   // Stop at punctuation/symbols so trailing content like ", note" is kept.
   let end = safeCaret;
-  while (end < text.length && SLASH_WORD_CHAR_REGEX.test(text[end])) {
-    end += 1;
+  // Iterate by code point: indexing UTF-16 code units splits a non-BMP
+  // character (e.g. an emoji) into lone surrogates, which the regex classifies
+  // as word characters and would then swallow into the replaced range.
+  for (const char of text.slice(safeCaret)) {
+    if (!SLASH_WORD_CHAR_REGEX.test(char)) {
+      break;
+    }
+    end += char.length;
   }
 
   return {
@@ -237,8 +243,17 @@ export const useSlashCommands = ({
       const needsSpace =
         after.length === 0 || NON_WHITESPACE_START.test(after) ? " " : "";
       const nextValue = `${before}${target.insertValue}${needsSpace}${after}`;
+      // When `after` already starts with whitespace the caret would sit right
+      // after `/cmd`, where detectSlash still sees an active command and the
+      // next caret event would reopen the menu. Skip that existing whitespace.
+      const skippedWhitespace = needsSpace
+        ? 0
+        : after.length - after.trimStart().length;
       const nextCaret =
-        before.length + target.insertValue.length + needsSpace.length;
+        before.length +
+        target.insertValue.length +
+        needsSpace.length +
+        skippedWhitespace;
 
       // Mark as selecting to prevent useEffect from reopening the menu
       // due to stale caret position before requestAnimationFrame runs
@@ -284,6 +299,14 @@ export const useSlashCommands = ({
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
       if (!range) {
+        return;
+      }
+
+      // Let an IME keep its keys while composing: Enter confirms a candidate,
+      // arrows move in the candidate window, Escape cancels the composition.
+      // Safari reports keyCode 229 for the confirming Enter with isComposing
+      // still false.
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
         return;
       }
 

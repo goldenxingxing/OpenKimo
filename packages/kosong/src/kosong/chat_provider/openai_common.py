@@ -74,9 +74,15 @@ def close_replaced_openai_client(client: AsyncOpenAI, *, client_kwargs: Mapping[
     break the new wrapper immediately.
     """
     shared_http_client = client_kwargs.get("http_client")
-    if isinstance(shared_http_client, httpx.AsyncClient) and getattr(client, "_client", None) is (
-        shared_http_client
-    ):
+    if shared_http_client is None:
+        close_openai_client(client)
+        return
+    # The SDK's native http_client may be ``httpx2.AsyncClient`` (openai v3) or
+    # ``httpx.AsyncClient``, so recognise a shared client by identity against
+    # the wrapper's transport rather than by class. When the transport cannot be
+    # read, treat the client as shared: never close an externally owned pool.
+    underlying = getattr(client, "_client", None)
+    if underlying is None or underlying is shared_http_client:
         return
     close_openai_client(client)
 
@@ -202,13 +208,18 @@ async def close_response_stream(response: object) -> None:
     early — leaves the pooled connection held until the GC gets to it, which
     on a Ctrl-C-heavy session adds up.
     """
-    close = getattr(response, "close", None)
-    if close is None or not callable(close):
-        return
-    try:
-        result = close()
-        if inspect.isawaitable(result):
-            await result
-    except Exception:
-        # A teardown failure must never mask the primary stream error in finally.
+    # Async generators expose ``aclose`` only; an object with both (an async
+    # httpx response) should still try ``aclose`` first. Fall back to ``close``
+    # for streams that only provide the sync-named method.
+    for name in ("aclose", "close"):
+        closer = getattr(response, name, None)
+        if not callable(closer):
+            continue
+        try:
+            result = closer()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            # A teardown failure must never mask the primary stream error in finally.
+            continue
         return
