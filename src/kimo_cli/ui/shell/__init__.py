@@ -270,7 +270,12 @@ class Shell:
 
     @staticmethod
     def _should_exit_input(user_input: UserInput) -> bool:
-        return user_input.command.strip() in {"exit", "quit", "/exit", "/quit"}
+        command = user_input.command.strip()
+        if not command:
+            return False
+        # Match by command name so inputs like "/exit now" or "quit please" exit
+        # cleanly instead of reaching the slash handler that raises.
+        return command.split(maxsplit=1)[0] in {"exit", "quit", "/exit", "/quit"}
 
     @staticmethod
     def _agent_slash_command_call(user_input: UserInput) -> SlashCommandCall | None:

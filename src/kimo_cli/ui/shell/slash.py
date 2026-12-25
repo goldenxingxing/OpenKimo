@@ -99,9 +99,11 @@ def help(app: Shell, args: str):
     def section(title: str, items: list[tuple[str, str]], color: str) -> BulletColumns:
         lines: list[RenderableType] = [Text.from_markup(f"[bold]{title}:[/bold]")]
         for name, desc in items:
+            # Build the line from literal Text segments: names and descriptions are
+            # user-controlled (skill files) and must not be parsed as Rich markup.
             lines.append(
                 BulletColumns(
-                    Text.from_markup(f"[{color}]{name}[/{color}]: [grey50]{desc}[/grey50]"),
+                    Text.assemble((name, color), ": ", (desc, "grey50")),
                     bullet_style=color,
                 )
             )
@@ -465,9 +467,11 @@ async def _do_new_session(app: Shell, args: str) -> None:
     # Clean up the current session if it has no content, so that chaining
     # /new commands (or switching away before the first message) does not
     # leave orphan empty session directories on disk.
+    # Create the replacement first: if creation fails the current empty
+    # session is left intact and the runtime keeps pointing at a live session.
+    session = await Session.create(work_dir)
     if current_session.is_empty():
         await current_session.delete()
-    session = await Session.create(work_dir)
     from kimo_cli.telemetry import track
 
     track("session_new")
@@ -493,9 +497,11 @@ async def title(app: Shell, args: str):
     soul = ensure_kimo_soul(app)
     if soul is None:
         return
+    from rich.markup import escape
+
     session = soul.runtime.session
     if not args.strip():
-        console.print(f"Session title: [bold]{session.title}[/bold]")
+        console.print(f"Session title: [bold]{escape(str(session.title))}[/bold]")
         return
 
     from kimo_cli.session_state import load_session_state, save_session_state
@@ -509,7 +515,7 @@ async def title(app: Shell, args: str):
     session.state.custom_title = new_title
     session.state.title_generated = True
     session.title = new_title
-    console.print(f"[green]Session title set to: {new_title}[/green]")
+    console.print(f"[green]Session title set to: {escape(new_title)}[/green]")
 
 
 @registry.command(name="sessions", aliases=["resume"])
@@ -596,10 +602,9 @@ def theme(app: Shell, args: str):
 
     had_custom = False
     if arg.lower() in ("dark", "light"):
-        from kimo_cli.ui.theme import clear_custom_theme, get_custom_theme
+        from kimo_cli.ui.theme import get_custom_theme
 
         had_custom = get_custom_theme() is not None
-        clear_custom_theme()
 
     arg = arg.lower()
 
@@ -632,6 +637,13 @@ def theme(app: Shell, args: str):
     except (ConfigError, OSError) as exc:
         console.print(f"[red]Failed to save config: {exc}[/red]")
         return
+
+    if had_custom:
+        # Drop the custom theme only after the switch is persisted, so a failed
+        # or unavailable config file leaves the active theme untouched.
+        from kimo_cli.ui.theme import clear_custom_theme
+
+        clear_custom_theme()
 
     from kimo_cli.telemetry import track
 
@@ -686,22 +698,24 @@ def image(app: Shell, args: str):
         )
         return
 
+    from rich.markup import escape
+
     target = args.strip()
     if not target:
         console.print("[grey50]Usage: /image <path-to-image>[/grey50]")
         return
     path = Path(target).expanduser()
     if not path.is_file():
-        console.print(f"[red]No such file: {path}[/red]")
+        console.print(f"[red]No such file: {escape(str(path))}[/red]")
         return
 
     if display_image(path):
-        console.print(f"[green]Displayed {path.name} inline.[/green]")
+        console.print(f"[green]Displayed {escape(path.name)} inline.[/green]")
     else:
         console.print(
             "[yellow]This terminal cannot display images inline (need iTerm2/Kitty).[/yellow]"
         )
-        console.print(f"[grey50]{path}[/grey50]")
+        console.print(f"[grey50]{escape(str(path))}[/grey50]")
 
 
 @registry.command
@@ -736,12 +750,15 @@ def mermaid(app: Shell, args: str):
         try:
             code = candidate.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
-            console.print(f"[red]Could not read {candidate}: {exc}[/red]")
+            from rich.markup import escape
+
+            console.print(f"[red]Could not read {escape(str(candidate))}: {escape(str(exc))}[/red]")
             return
 
     if not mmdc_available():
         console.print(f"[yellow]{MMDC_INSTALL_HINT}[/yellow]")
-        console.print(code)
+        # Mermaid source is full of bracket syntax; print it literally.
+        console.print(code, markup=False)
         return
 
     if render_mermaid_inline(code):
@@ -750,7 +767,7 @@ def mermaid(app: Shell, args: str):
         console.print(
             "[yellow]Could not render inline (need mmdc + image-capable terminal).[/yellow]"
         )
-        console.print(code)
+        console.print(code, markup=False)
 
 
 @registry.command
@@ -837,10 +854,19 @@ def hooks(app: Shell, args: str):
     console.print()
 
     for event, entries in engine.details().items():
-        console.print(f"  [cyan]{event}[/cyan]: {len(entries)} hook(s)")
+        from rich.markup import escape
+
+        console.print(f"  [cyan]{escape(str(event))}[/cyan]: {len(entries)} hook(s)")
         for entry in entries:
-            source_tag = f" [dim]({entry['source']})[/dim]" if entry["source"] == "wire" else ""
-            console.print(f"    [dim]{entry['matcher']}[/dim] {entry['command']}{source_tag}")
+            source_tag = (
+                f" [dim]({escape(str(entry['source']))})[/dim]" if entry["source"] == "wire" else ""
+            )
+            # Matchers are regexes and commands are shell text; both routinely
+            # contain brackets, so they must not be parsed as Rich markup.
+            console.print(
+                f"    [dim]{escape(str(entry['matcher']))}[/dim] "
+                f"{escape(str(entry['command']))}{source_tag}"
+            )
 
     console.print()
 
@@ -900,6 +926,9 @@ async def undo(app: Shell, args: str):
         new_state = load_session_state(new_session.dir)
         new_state.custom_title = f"Undo: {session.title}"
         new_state.title_generated = True
+        # Inherit ownership like fork_session does; ownerless sessions vanish
+        # from the owner's web session list.
+        new_state.owner_id = session.state.owner_id
         save_session_state(new_state, new_session.dir)
     else:
         # Fork includes turns 0..turn_index-1

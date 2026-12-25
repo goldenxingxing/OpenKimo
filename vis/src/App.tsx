@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionsExplorer } from "@/features/sessions-explorer/sessions-explorer";
 import { StatisticsView } from "@/features/statistics/statistics-view";
 import { WireViewer } from "@/features/wire-viewer/wire-viewer";
@@ -50,7 +50,17 @@ interface SessionStatsData {
   cacheRate: number;
 }
 
-function computeStats(events: WireEvent[]): SessionStatsData {
+function toFiniteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+export function computeStats(events: WireEvent[]): SessionStatsData {
   let turns = 0;
   let steps = 0;
   let toolCalls = 0;
@@ -62,42 +72,45 @@ function computeStats(events: WireEvent[]): SessionStatsData {
   let totalInputOther = 0;
   let totalCacheCreation = 0;
 
-  for (const e of events) {
-    if (e.type === "TurnBegin") turns++;
-    if (e.type === "StepBegin") steps++;
-    if (e.type === "ToolCall") toolCalls++;
-    if (e.type === "CompactionBegin") compactions++;
-    if (isErrorEvent(e)) errors++;
-    if (e.type === "StatusUpdate") {
-      const tu = e.payload.token_usage as Record<string, number> | undefined;
+  // SubagentEvent envelopes nest arbitrarily deep; unwrap every level so the
+  // header stats agree with the backend summary endpoint.
+  const visit = (event: WireEvent): void => {
+    if (event.type === "TurnBegin") turns++;
+    if (event.type === "StepBegin") steps++;
+    if (event.type === "ToolCall") toolCalls++;
+    if (event.type === "CompactionBegin") compactions++;
+    if (isErrorEvent(event)) errors++;
+    if (event.type === "StatusUpdate") {
+      // Wire payloads are untyped on disk; only trust finite numbers.
+      const tu = asRecord(asRecord(event.payload)?.token_usage);
       if (tu) {
-        inputTokens += (tu.input_other ?? 0) + (tu.input_cache_read ?? 0) + (tu.input_cache_creation ?? 0);
-        outputTokens += tu.output ?? 0;
-        totalCacheRead += tu.input_cache_read ?? 0;
-        totalInputOther += tu.input_other ?? 0;
-        totalCacheCreation += tu.input_cache_creation ?? 0;
+        const inputOther = toFiniteNumber(tu.input_other);
+        const cacheRead = toFiniteNumber(tu.input_cache_read);
+        const cacheCreation = toFiniteNumber(tu.input_cache_creation);
+        inputTokens += inputOther + cacheRead + cacheCreation;
+        outputTokens += toFiniteNumber(tu.output);
+        totalCacheRead += cacheRead;
+        totalInputOther += inputOther;
+        totalCacheCreation += cacheCreation;
       }
     }
-    // Count tokens from SubagentEvent-wrapped StatusUpdate
-    if (e.type === "SubagentEvent") {
-      const inner = e.payload.event as Record<string, unknown> | undefined;
-      if (inner?.type === "StatusUpdate") {
-        const innerPayload = inner.payload as Record<string, unknown> | undefined;
-        const tu = innerPayload?.token_usage as Record<string, number> | undefined;
-        if (tu) {
-          inputTokens += (tu.input_other ?? 0) + (tu.input_cache_read ?? 0) + (tu.input_cache_creation ?? 0);
-          outputTokens += tu.output ?? 0;
-          totalCacheRead += tu.input_cache_read ?? 0;
-          totalInputOther += tu.input_other ?? 0;
-          totalCacheCreation += tu.input_cache_creation ?? 0;
-        }
-      }
+    if (event.type === "SubagentEvent") {
+      const inner = asRecord(asRecord(event.payload)?.event);
+      if (inner) visit(inner as unknown as WireEvent);
     }
-  }
+  };
+  for (const e of events) visit(e);
 
+  const first = events[0]?.timestamp;
+  const last = events[events.length - 1]?.timestamp;
   const durationSec =
-    events.length >= 2
-      ? events[events.length - 1].timestamp - events[0].timestamp
+    events.length >= 2 &&
+    typeof first === "number" &&
+    typeof last === "number" &&
+    Number.isFinite(first) &&
+    Number.isFinite(last) &&
+    last > first
+      ? last - first
       : 0;
 
   const totalInput = totalCacheRead + totalInputOther + totalCacheCreation;
@@ -107,6 +120,7 @@ function computeStats(events: WireEvent[]): SessionStatsData {
 }
 
 function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "0ms";
   if (sec < 1) return `${(sec * 1000).toFixed(0)}ms`;
   if (sec < 60) return `${sec.toFixed(1)}s`;
   return `${(sec / 60).toFixed(1)}min`;
@@ -201,38 +215,91 @@ function SessionDirectoryActions({
 
 function SessionStats({ sessionId, refreshKey }: { sessionId: string; refreshKey: number }) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [events, setEvents] = useState<WireEvent[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [agentCount, setAgentCount] = useState(0);
+  const [wireError, setWireError] = useState(false);
+  const [agentsError, setAgentsError] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     setLoaded(false);
-    getWireEvents(sessionId, refreshKey > 0)
-      .then((res) => {
-        if (!cancelled) setEvents(res.events);
-      })
-      .catch(() => {
-        if (!cancelled) setEvents([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoaded(true);
-      });
-    getSubagents(sessionId, refreshKey > 0)
-      .then((agents) => {
-        if (!cancelled) setAgentCount(agents.length);
-      })
-      .catch(() => {
-        if (!cancelled) setAgentCount(0);
-      });
+    setEvents([]);
+    setAgentCount(0);
+    setWireError(false);
+    setAgentsError(false);
+    const forceRefresh = refreshKey > 0;
+    // Wait for both requests so the bar never mixes one session's stats with
+    // another session's agent count.
+    void Promise.allSettled([
+      getWireEvents(sessionId, forceRefresh)
+        .then((res) => {
+          if (!cancelled) setEvents(res.events);
+        })
+        .catch((error: unknown) => {
+          console.error("Failed to load wire events:", error);
+          if (!cancelled) {
+            setEvents([]);
+            setWireError(true);
+          }
+        }),
+      getSubagents(sessionId, forceRefresh)
+        .then((agents) => {
+          if (!cancelled) setAgentCount(agents.length);
+        })
+        .catch((error: unknown) => {
+          console.error("Failed to load subagents:", error);
+          if (!cancelled) {
+            setAgentCount(0);
+            setAgentsError(true);
+          }
+        }),
+    ]).finally(() => {
+      if (!cancelled) setLoaded(true);
+    });
     return () => {
       cancelled = true;
     };
-  }, [sessionId, refreshKey]);
+  }, [sessionId, refreshKey, retryKey]);
+
+  const handleCopyId = useCallback(async () => {
+    const fullId = sessionId.split("/").pop() ?? sessionId;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API is not available");
+      }
+      await navigator.clipboard.writeText(fullId);
+      setCopyFailed(false);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch (error) {
+      console.error("Failed to copy session ID:", error);
+      setCopied(false);
+      setCopyFailed(true);
+    }
+  }, [sessionId]);
 
   const stats = useMemo(() => computeStats(events), [events]);
 
-  if (!loaded || events.length === 0) return null;
+  if (!loaded) return null;
+
+  if (wireError) {
+    return (
+      <div className="min-w-0 flex flex-1 items-center gap-2 overflow-x-auto px-4 py-1.5 text-xs text-muted-foreground">
+        <span className="shrink-0 text-red-500">Failed to load session stats</span>
+        <button
+          onClick={() => setRetryKey((k) => k + 1)}
+          className="shrink-0 rounded-md px-2 py-0.5 hover:bg-accent hover:text-foreground"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (events.length === 0) return null;
 
   const parts: string[] = [
     `${stats.turns} turn${stats.turns !== 1 ? "s" : ""}`,
@@ -249,22 +316,29 @@ function SessionStats({ sessionId, refreshKey }: { sessionId: string; refreshKey
         <TooltipTrigger asChild>
           <span
             className="font-mono shrink-0 cursor-pointer hover:text-foreground transition-colors"
-            onClick={() => {
-              const fullId = sessionId.split("/").pop() ?? sessionId;
-              navigator.clipboard.writeText(fullId).catch(() => {});
-              setCopied(true);
-              setTimeout(() => setCopied(false), 2000);
-            }}
+            onClick={() => void handleCopyId()}
           >
             {sessionId.split("/").pop() ?? sessionId}
           </span>
         </TooltipTrigger>
         <TooltipContent>
-          {copied ? "Copied!" : "Click to copy"}
+          {copied ? "Copied!" : copyFailed ? "Copy failed" : "Click to copy"}
         </TooltipContent>
       </Tooltip>
       <span className="text-border">|</span>
       <span className="shrink-0">{parts.join(" · ")}</span>
+      {agentsError && (
+        <>
+          <span className="text-border">|</span>
+          <span className="shrink-0 text-red-500">Failed to load agents</span>
+          <button
+            onClick={() => setRetryKey((k) => k + 1)}
+            className="shrink-0 rounded-md px-1.5 py-0.5 hover:bg-accent hover:text-foreground"
+          >
+            Retry
+          </button>
+        </>
+      )}
       <span className="text-border">|</span>
       <span className="shrink-0">{formatDuration(stats.durationSec)}</span>
       {(stats.inputTokens > 0 || stats.outputTokens > 0) && (
@@ -352,11 +426,19 @@ export function App() {
 
   // Dynamic page title
   const [sessions, setSessions] = useState<Awaited<ReturnType<typeof listSessions>>>([]);
+  // Refetch on mount and whenever the selected session changes, so sessions
+  // created or imported after mount still resolve to a SessionInfo entry.
   useEffect(() => {
-    listSessions()
-      .then(setSessions)
+    let cancelled = false;
+    listSessions(true)
+      .then((list) => {
+        if (!cancelled) setSessions(list);
+      })
       .catch((err) => console.error("Failed to load sessions:", err));
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId]);
   useEffect(() => {
     getVisCapabilities()
       .then((capabilities) => setOpenInSupported(capabilities.open_in_supported))
@@ -380,22 +462,24 @@ export function App() {
     document.title = `${label} — Kimo Agent Tracing`;
   }, [currentSession, sessionId]);
 
-  // Global keyboard shortcuts: 1/2/3 to switch tabs
+  // Global keyboard shortcuts: 1-5 to switch tabs
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      // Don't intercept when focused on input elements
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-
-      if (e.key === "Escape" && showShortcutHelp) {
-        setShowShortcutHelp(false);
-        return;
-      }
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      // Don't intercept when focused on editable elements
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      // The shortcut help overlay owns every key while it is open.
+      if (showShortcutHelp) return;
 
       if (e.key === "?") {
-        setShowShortcutHelp((prev) => !prev);
+        setShowShortcutHelp(true);
         return;
       }
+
+      // Tab shortcuts only apply when a session (and its tabs) is shown.
+      if (!sessionId) return;
 
       if (e.key === "1") setActiveTab("wire");
       else if (e.key === "2") setActiveTab("context");
@@ -405,6 +489,28 @@ export function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
+  }, [sessionId, showShortcutHelp]);
+
+  // While the shortcut help dialog is open, swallow keys in the capture phase
+  // so background viewers' window-level shortcuts stay inactive.
+  const shortcutHelpRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!showShortcutHelp) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    shortcutHelpRef.current?.focus();
+    const handler = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" || e.key === "?") {
+        e.stopImmediatePropagation();
+        setShowShortcutHelp(false);
+      }
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => {
+      window.removeEventListener("keydown", handler, true);
+      previouslyFocused?.focus();
+    };
   }, [showShortcutHelp]);
 
   return (
@@ -433,7 +539,7 @@ export function App() {
       {/* Session Stats */}
       {sessionId && (
         <div className="flex items-center border-b">
-          <SessionStats sessionId={sessionId} refreshKey={refreshKey} />
+          <SessionStats key={sessionId} sessionId={sessionId} refreshKey={refreshKey} />
           {currentSession && (
             <SessionDirectoryActions
               session={currentSession}
@@ -590,6 +696,11 @@ export function App() {
           onClick={() => setShowShortcutHelp(false)}
         >
           <div
+            ref={shortcutHelpRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+            tabIndex={-1}
             className="relative w-full max-w-lg rounded-lg border bg-popover p-6 shadow-lg"
             onClick={(e) => e.stopPropagation()}
           >
@@ -597,6 +708,7 @@ export function App() {
               <h2 className="text-lg font-semibold">Keyboard Shortcuts</h2>
               <button
                 onClick={() => setShowShortcutHelp(false)}
+                aria-label="Close keyboard shortcuts"
                 className="rounded-md p-1 hover:bg-accent"
               >
                 <X size={16} />

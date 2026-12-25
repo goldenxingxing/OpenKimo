@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import errno
 import posixpath
 import shlex
@@ -58,6 +59,47 @@ _SFTP_TO_ERRNO = {
 }
 
 
+_READLINE_CHUNK_SIZE = 64 * 1024
+
+
+def _sftp_error_to_oserror(exc: asyncssh.SFTPError) -> OSError:
+    """Translate an SFTP status failure into the matching errno-based OSError."""
+
+    # SFTP status codes (SSH_FX_*) are not OS errno values.
+    return OSError(_SFTP_TO_ERRNO.get(exc.code, errno.EIO), exc.reason)
+
+
+class _sftp_errors:
+    """Context manager translating asyncssh.SFTPError into errno-based OSError."""
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, exc_type: object, exc: BaseException | None, tb: object) -> bool:
+        if isinstance(exc, asyncssh.SFTPError):
+            raise _sftp_error_to_oserror(exc) from exc
+        return False
+
+
+def _escape_glob_literal(text: str) -> str:
+    """Escape glob metacharacters so a literal path segment is not matched as a pattern."""
+
+    return "".join(f"[{ch}]" if ch in "*?[]" else ch for ch in text)
+
+
+def _env_assignments(env: Mapping[str, str]) -> str:
+    """Render an environment mapping as quoted `env` utility assignments."""
+
+    parts: list[str] = []
+    for key, value in env.items():
+        if not key or not (key[0].isalpha() or key[0] == "_"):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        if not all(ch.isalnum() or ch == "_" for ch in key):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        parts.append(f"{key}={shlex.quote(value)}")
+    return " ".join(parts)
+
+
 def _build_st_mode(attrs: asyncssh.SFTPAttrs) -> int:
     """Combine SFTP permissions and type information into st_mode."""
 
@@ -90,6 +132,7 @@ class SSHKaos:
 
         def __init__(self, process: asyncssh.SSHClientProcess[bytes]) -> None:
             self._process = process
+            self._returncode: int | None = None
             self.stdin: AsyncWritable = process.stdin
             self.stdout: AsyncReadable = process.stdout
             self.stderr: AsyncReadable = process.stderr
@@ -101,6 +144,10 @@ class SSHKaos:
 
         @property
         def returncode(self) -> int | None:
+            # Prefer the resolved code cached by wait(): a channel closed without an
+            # exit status still reports a concrete code there instead of None.
+            if self._returncode is not None:
+                return self._returncode
             return self._process.returncode
 
         async def wait(self) -> int:
@@ -108,7 +155,9 @@ class SSHKaos:
             # which clears the internal receive buffers. Use wait_closed() so
             # stdout/stderr remain readable after wait, matching LocalKaos.
             await self._process.wait_closed()
-            return 1 if self._process.returncode is None else self._process.returncode
+            rc = self._process.returncode
+            self._returncode = 1 if rc is None else rc
+            return self._returncode
 
         async def kill(self) -> None:
             self._process.kill()
@@ -153,13 +202,14 @@ class SSHKaos:
         # Everything past the connect can fail — a missing `cwd` is the usual
         # one — and the connection is ours until it reaches the instance.
         try:
-            sftp = await connection.start_sftp_client()
-            home_dir = await sftp.realpath(".")
-            if cwd is not None:
-                await sftp.chdir(cwd)
-                cwd = await sftp.realpath(".")
-            else:
-                cwd = home_dir
+            async with _sftp_errors():
+                sftp = await connection.start_sftp_client()
+                home_dir = await sftp.realpath(".")
+                if cwd is not None:
+                    await sftp.chdir(cwd)
+                    cwd = await sftp.getcwd()
+                else:
+                    cwd = home_dir
         except BaseException:
             connection.close()
             raise
@@ -197,8 +247,12 @@ class SSHKaos:
         return KaosPath(self._cwd)
 
     async def chdir(self, path: StrOrKaosPath) -> None:
-        await self._sftp.chdir(str(path))
-        self._cwd = await self._sftp.realpath(".")
+        async with _sftp_errors():
+            await self._sftp.chdir(str(path))
+            # sftp.chdir() already resolved and cached the target path; asking for it
+            # again avoids a second remote round trip that could fail after the
+            # SFTP working directory has already changed.
+            self._cwd = await self._sftp.getcwd()
 
     async def stat(
         self,
@@ -206,11 +260,8 @@ class SSHKaos:
         *,
         follow_symlinks: bool = True,
     ) -> StatResult:
-        try:
+        async with _sftp_errors():
             st = await self._sftp.stat(str(path), follow_symlinks=follow_symlinks)
-        except asyncssh.SFTPError as e:
-            # SFTP status codes (SSH_FX_*) are not OS errno values.
-            raise OSError(_SFTP_TO_ERRNO.get(e.code, errno.EIO), e.reason) from e
 
         return StatResult(
             st_mode=_build_st_mode(st),
@@ -227,7 +278,9 @@ class SSHKaos:
 
     async def iterdir(self, path: StrOrKaosPath) -> AsyncGenerator[KaosPath]:
         kaos_path = KaosPath(path) if isinstance(path, str) else path
-        for entry in await self._sftp.listdir(str(path)):
+        async with _sftp_errors():
+            entries = await self._sftp.listdir(str(path))
+        for entry in entries:
             # NOTE: sftp listdir gives . and ..
             if entry in {".", ".."}:
                 continue
@@ -242,12 +295,19 @@ class SSHKaos:
     ) -> AsyncGenerator[KaosPath]:
         if not case_sensitive:
             raise ValueError("Case insensitive glob is not supported in current environment")
-        real_path = await self._sftp.realpath(str(path))
-        for entry in await self._sftp.glob(f"{real_path}/{pattern}"):
-            yield KaosPath(await self._sftp.realpath(str(entry)))
+        # Match lexically under the given path: escaping the base keeps literal
+        # bracket-like directory names from being read as glob syntax, and the
+        # matches come back rooted at that same base instead of canonical targets
+        # (like LocalKaos/Path.glob), so symlinks and relative_to() callers work.
+        base = _escape_glob_literal(str(path))
+        full_pattern = posixpath.join(base, pattern) if base else pattern
+        async with _sftp_errors():
+            matches = await self._sftp.glob(full_pattern)
+        for entry in matches:
+            yield KaosPath(str(entry))
 
     async def readbytes(self, path: StrOrKaosPath, n: int | None = None) -> bytes:
-        async with self._sftp.open(str(path), "rb") as f:
+        async with _sftp_errors(), self._sftp.open(str(path), "rb") as f:
             return await f.read() if n is None else await f.read(n)
 
     async def readtext(
@@ -257,7 +317,10 @@ class SSHKaos:
         encoding: str = "utf-8",
         errors: Literal["strict", "ignore", "replace"] = "strict",
     ) -> str:
-        async with self._sftp.open(str(path), "r", encoding=encoding, errors=errors) as f:
+        async with (
+            _sftp_errors(),
+            self._sftp.open(str(path), "r", encoding=encoding, errors=errors) as f,
+        ):
             return await f.read()
 
     async def readlines(
@@ -267,15 +330,40 @@ class SSHKaos:
         encoding: str = "utf-8",
         errors: Literal["strict", "ignore", "replace"] = "strict",
     ) -> AsyncGenerator[str]:
-        # NOTE: readlines is not supported by SFTPClientFile
-        text = await self.readtext(path, encoding=encoding, errors=errors)
-        # keepends, like every other backend: callers join the lines back
-        # together and expect the newlines to still be there.
-        for line in text.splitlines(keepends=True):
+        # SFTPClientFile cannot iterate lines, so stream fixed-size chunks and
+        # yield complete lines as they arrive instead of materializing the file.
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        buffered = ""
+        async with _sftp_errors(), self._sftp.open(str(path), "rb") as f:
+            while True:
+                try:
+                    chunk = await f.read(_READLINE_CHUNK_SIZE)
+                except TypeError:
+                    # File-like objects that accept no size argument: read it whole.
+                    rest = await f.read()
+                    if isinstance(rest, bytes):
+                        rest = decoder.decode(rest)
+                    buffered += rest
+                    break
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode(encoding, errors)
+                buffered += decoder.decode(chunk)
+                while True:
+                    idx = buffered.find("\n")
+                    if idx < 0:
+                        break
+                    # keepends, like every other backend: callers join the lines
+                    # back together and expect the newlines to still be there.
+                    yield buffered[: idx + 1]
+                    buffered = buffered[idx + 1 :]
+        buffered += decoder.decode(b"", final=True)
+        for line in buffered.splitlines(keepends=True):
             yield line
 
     async def writebytes(self, path: StrOrKaosPath, data: bytes) -> int:
-        async with self._sftp.open(str(path), "wb") as f:
+        async with _sftp_errors(), self._sftp.open(str(path), "wb") as f:
             return await f.write(data)
 
     async def writetext(
@@ -287,7 +375,10 @@ class SSHKaos:
         encoding: str = "utf-8",
         errors: Literal["strict", "ignore", "replace"] = "strict",
     ) -> int:
-        async with self._sftp.open(str(path), mode, encoding=encoding, errors=errors) as f:
+        async with (
+            _sftp_errors(),
+            self._sftp.open(str(path), mode, encoding=encoding, errors=errors) as f,
+        ):
             return await f.write(data)
 
     async def mkdir(
@@ -297,14 +388,34 @@ class SSHKaos:
         exist_ok: bool = False,
     ) -> None:
         if parents:
-            await self._sftp.makedirs(str(path), exist_ok=exist_ok)
-        else:
-            existed = await self._sftp.exists(str(path))
-            if existed:
-                if not exist_ok:
-                    raise FileExistsError(f"{path} already exists")
-                return
+            async with _sftp_errors():
+                await self._sftp.makedirs(str(path), exist_ok=exist_ok)
+            return
+        if await self._sftp.exists(str(path)):
+            if not exist_ok:
+                raise FileExistsError(f"{path} already exists")
+            # exist_ok only tolerates an existing directory, like Path.mkdir.
+            if await self._probe_is_dir(path) is False:
+                raise FileExistsError(f"{path} already exists")
+            return
+        try:
             await self._sftp.mkdir(str(path))
+        except asyncssh.SFTPError as e:
+            # A concurrent creator can win the race between exists() and mkdir(),
+            # and SFTPv3 servers report a generic failure for an existing target.
+            if exist_ok and await self._probe_is_dir(path):
+                return
+            raise _sftp_error_to_oserror(e) from e
+
+    async def _probe_is_dir(self, path: StrOrKaosPath) -> bool | None:
+        """Whether path currently names a directory, or None if it cannot be probed."""
+
+        if not hasattr(self._sftp, "stat"):
+            return None
+        try:
+            return stat.S_ISDIR((await self.stat(path)).st_mode)
+        except OSError:
+            return None
 
     async def exec(self, *args: str, env: Mapping[str, str] | None = None) -> KaosProcess:
         if not args:
@@ -316,6 +427,13 @@ class SSHKaos:
         #   cwd before running the command.
         #
         # This is intentionally strict: if cwd doesn't exist, the command fails.
+        if env:
+            # sshd only forwards environment variables allowed by AcceptEnv and
+            # silently runs without refused ones, so deliver them through the
+            # command itself to match LocalKaos semantics.
+            assignments = _env_assignments(env)
+            if assignments:
+                command = f"env {assignments} {command}"
         if self._cwd:
             command = f"cd {shlex.quote(self._cwd)} && {command}"
         process = await self._connection.create_process(command, encoding=None, env=env)
