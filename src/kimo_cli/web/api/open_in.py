@@ -95,6 +95,34 @@ _PREFERRED_DIR_NAMES = {
 
 #: Spotlight answers in well under a second; give up before the click feels stuck.
 _MDFIND_TIMEOUT_SECONDS = 5.0
+#: An elided name fans out to one mdfind process per fragment; bound both the
+#: fan-out and the wall-clock time a single click may spend on it.
+_MAX_FRAGMENT_QUERIES = 8
+_MDFIND_FRAGMENTS_BUDGET_SECONDS = 10.0
+#: Launcher commands (`open`, `osascript`, `cmd start`) normally return at
+#: once; one that blocks (an unresponsive app, a pending automation prompt)
+#: must not pin an executor thread forever.
+_RUN_COMMAND_TIMEOUT_SECONDS = 15.0
+#: Spotlight hits use the same exclusion as the directory walk, except for
+#: ``out``: unlike the vendor/build dirs above it is routinely a hand-named
+#: deliverables folder, and a file cited from ``out/`` must still resolve.
+_SPOTLIGHT_SKIP_DIR_NAMES = _SKIP_DIR_NAMES - {"out"}
+
+
+def _has_skipped_dir(path: Path, root: Path | None = None) -> bool:
+    """True when any directory component of ``path`` is a search-skip dir.
+
+    ``root`` scopes the check to the components below it; without it every
+    parent component counts (whole-disk Spotlight hits).
+    """
+    if root is not None:
+        try:
+            parents = path.relative_to(root).parts[:-1]
+        except ValueError:
+            return False
+    else:
+        parents = path.parts[:-1]
+    return any(part in _SPOTLIGHT_SKIP_DIR_NAMES for part in parents)
 
 
 def _mdfind_matches(query_name: str) -> list[str]:
@@ -110,7 +138,7 @@ def _mdfind_matches(query_name: str) -> list[str]:
             text=True,
             timeout=_MDFIND_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return []
     if proc.returncode != 0:
         return []
@@ -138,6 +166,8 @@ def _mdfind_by_basename(root: Path, name: str) -> Path | None:
         if not str(path).startswith(prefix):
             continue
         if path.name != name or not path.exists():
+            continue
+        if _has_skipped_dir(path, root):
             continue
         depth = len(path.relative_to(root).parts)
         if best is None or depth < best_depth:
@@ -242,13 +272,18 @@ def _mdfind_by_fragments(root: Path, frags: list[str]) -> Path | None:
     prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
     best: Path | None = None
     best_depth = -1
-    queries = {Path(f).stem or f for f in frags}
+    deadline = time.monotonic() + _MDFIND_FRAGMENTS_BUDGET_SECONDS
+    queries = list(dict.fromkeys(Path(f).stem or f for f in frags))[:_MAX_FRAGMENT_QUERIES]
     for query in queries:
+        if time.monotonic() > deadline:
+            break
         for candidate in _mdfind_matches(query):
             path = Path(candidate)
             if not str(path).startswith(prefix):
                 continue
             if not _fragments_in_order(path.name, frags) or not path.exists():
+                continue
+            if _has_skipped_dir(path, root):
                 continue
             depth = len(path.relative_to(root).parts)
             if best is None or depth < best_depth:
@@ -298,6 +333,8 @@ def _mdfind_global_by_basename(root: Path, name: str) -> Path | None:
         if str(path).startswith(prefix):
             continue
         if path.name != name or not path.exists():
+            continue
+        if _has_skipped_dir(path):
             continue
         depth = len(path.parts)
         if best is None or depth < best_depth:
@@ -435,6 +472,13 @@ def _global_by_basename(root: Path, name: str) -> Path | None:
 
 def _resolve_path(path: str) -> Path:
     """Resolve and validate a path (file or directory)."""
+    if not path.strip():
+        # Path("") is Path("."): resolving it would silently open the server's
+        # own working directory instead of rejecting an empty mention.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Path must not be empty.",
+        )
     try:
         resolved = Path(path).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
@@ -461,6 +505,7 @@ def _run_command(args: list[str]) -> None:
         check=True,
         capture_output=True,
         text=True,
+        timeout=_RUN_COMMAND_TIMEOUT_SECONDS,
     )
 
 
@@ -669,6 +714,10 @@ async def resolve_path(request: ResolvePathRequest) -> ResolvePathResponse:
     hand back the shallowest match.
     """
     variants = _path_variants(request.path)
+    if not request.path.strip():
+        # A blank mention names nothing; resolving it would anchor at the work
+        # root itself and report the directory as a found file.
+        return ResolvePathResponse(found=False)
 
     # Literal form first: ``/a/b/name`` as sent, then the percent-decoded
     # variant — the renderer may have encoded a non-ASCII path upstream.
@@ -800,6 +849,12 @@ async def open_in(request: OpenInRequest) -> OpenInResponse:
 
     try:
         await asyncio.to_thread(_open_in_sync, request, path, is_file=is_file)
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("Open-in timed out ({}): {}", request.app, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Timed out launching {request.app}.",
+        ) from exc
     except subprocess.CalledProcessError as exc:
         logger.warning("Open-in failed ({}): {}", request.app, exc)
         detail = exc.stderr.strip() if exc.stderr else "Failed to open application."

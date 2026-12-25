@@ -32,8 +32,68 @@ const CATEGORY_CONFIG: Record<string, { label: string; color: string; bgColor: s
   internal: { label: "Internal", color: "bg-gray-500/60", bgColor: "bg-gray-500" },
 };
 
+function partString(part: unknown, field: string): string | null {
+  if (part === null || typeof part !== "object") return null;
+  const value = (part as Record<string, unknown>)[field];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function partSize(part: unknown): number {
+  // Non-text parts (images, audio, ...) are estimated by their serialized
+  // size, the same unit the message-level estimate uses.
+  try {
+    return (JSON.stringify(part) ?? "").length / 4;
+  } catch {
+    return 0;
+  }
+}
+
+function contentTokens(content: ContextMessage["content"]): number {
+  const parts = normalizeContent(content);
+  let tokens = 0;
+  for (const p of parts) {
+    const text = partString(p, "text");
+    tokens += text !== null ? text.length / 4 : partSize(p);
+  }
+  if (parts.length === 0) {
+    tokens = (JSON.stringify(content ?? "") ?? "").length / 4;
+  }
+  return tokens;
+}
+
+function toolCallTokens(toolCalls: NonNullable<ContextMessage["tool_calls"]>): number {
+  let chars = 0;
+  for (const tc of toolCalls) {
+    if (tc === null || typeof tc !== "object") continue;
+    const fn = tc.function;
+    const args = fn?.arguments;
+    // `arguments` is already a string: serializing it again would escape it a
+    // second time and inflate its size.
+    chars += typeof args === "string" ? args.length : (JSON.stringify(args ?? "") ?? "").length;
+    chars += typeof fn?.name === "string" ? fn.name.length : 0;
+    chars += typeof tc.id === "string" ? tc.id.length : 0;
+    if (tc.extras !== undefined) {
+      chars += (JSON.stringify(tc.extras) ?? "").length;
+    }
+  }
+  return chars / 4;
+}
+
 function classifyMessage(msg: ContextMessage): { category: string; tokens: number }[] {
   const results: { category: string; tokens: number }[] = [];
+
+  if (msg.role === "_system_prompt") {
+    // The stored system prompt is real model input: it belongs to the System
+    // category and is estimated from its text, not from the JSON record.
+    results.push({ category: "system", tokens: contentTokens(msg.content) });
+    return results;
+  }
+
+  if (msg.role === "_usage" || msg.role === "_checkpoint") {
+    // Bookkeeping markers are not part of the model input: leave them out of
+    // the context totals.
+    return results;
+  }
 
   if (msg.role.startsWith("_")) {
     const raw = JSON.stringify(msg).length / 4;
@@ -41,25 +101,8 @@ function classifyMessage(msg: ContextMessage): { category: string; tokens: numbe
     return results;
   }
 
-  if (msg.role === "system") {
-    const parts = normalizeContent(msg.content);
-    let tokens = 0;
-    for (const p of parts) {
-      if (p.text) tokens += p.text.length / 4;
-    }
-    if (tokens === 0) tokens = JSON.stringify(msg.content ?? "").length / 4;
-    results.push({ category: "system", tokens });
-    return results;
-  }
-
-  if (msg.role === "user") {
-    const parts = normalizeContent(msg.content);
-    let tokens = 0;
-    for (const p of parts) {
-      if (p.text) tokens += p.text.length / 4;
-    }
-    if (tokens === 0) tokens = JSON.stringify(msg.content ?? "").length / 4;
-    results.push({ category: "user", tokens });
+  if (msg.role === "system" || msg.role === "user") {
+    results.push({ category: msg.role, tokens: contentTokens(msg.content) });
     return results;
   }
 
@@ -74,14 +117,18 @@ function classifyMessage(msg: ContextMessage): { category: string; tokens: numbe
     let textTokens = 0;
     let thinkTokens = 0;
     for (const p of parts) {
-      if (p.think) thinkTokens += p.think.length / 4;
-      else if (p.thinking) thinkTokens += p.thinking.length / 4;
-      else if (p.text) textTokens += p.text.length / 4;
+      const think = partString(p, "think") ?? partString(p, "thinking");
+      const encrypted = partString(p, "encrypted");
+      const text = partString(p, "text");
+      if (think !== null) thinkTokens += think.length / 4;
+      if (encrypted !== null) thinkTokens += encrypted.length / 4;
+      if (text !== null) textTokens += text.length / 4;
+      if (think === null && encrypted === null && text === null) {
+        textTokens += partSize(p);
+      }
     }
     if (msg.tool_calls) {
-      for (const tc of msg.tool_calls) {
-        textTokens += JSON.stringify(tc?.function?.arguments ?? "").length / 4;
-      }
+      textTokens += toolCallTokens(msg.tool_calls);
     }
     if (textTokens > 0) results.push({ category: "assistant", tokens: textTokens });
     if (thinkTokens > 0) results.push({ category: "thinking", tokens: thinkTokens });
@@ -101,23 +148,39 @@ function formatTokens(n: number): string {
   return String(Math.round(n));
 }
 
+function toolCallPreview(toolCalls: NonNullable<ContextMessage["tool_calls"]>): string {
+  const fn = toolCalls[0]?.function;
+  const rawArgs = fn?.arguments;
+  const args =
+    typeof rawArgs === "string" ? rawArgs : rawArgs == null ? "" : (JSON.stringify(rawArgs) ?? "");
+  const more = toolCalls.length > 1 ? ` (+${toolCalls.length - 1} more)` : "";
+  return `tool_call: ${fn?.name ?? ""}(${args.slice(0, 50)})${more}`;
+}
+
 function getPreview(msg: ContextMessage, category?: string): string {
   const parts = normalizeContent(msg.content);
   if (category === "thinking") {
     for (const p of parts) {
-      if (p.think) return p.think.slice(0, 80);
-      if (p.thinking) return p.thinking.slice(0, 80);
+      const think =
+        partString(p, "think") ?? partString(p, "thinking") ?? partString(p, "encrypted");
+      if (think) return think.slice(0, 80);
     }
   }
+  // Preview what produced the fragment's tokens: text first, then tool calls.
+  // Thinking text is never shown for the assistant fragment, whose tokens come
+  // from text and tool-call arguments.
   for (const p of parts) {
-    if (p.text) return p.text.slice(0, 80);
-    if (p.think) return p.think.slice(0, 80);
-    if (p.thinking) return p.thinking.slice(0, 80);
+    const text = partString(p, "text");
+    if (text) return text.slice(0, 80);
   }
   if (msg.tool_calls && msg.tool_calls.length > 0) {
-    const fn = msg.tool_calls[0]?.function;
-    const args = fn?.arguments ?? "";
-    return `tool_call: ${fn?.name ?? ""}(${args.slice(0, 50)})`;
+    return toolCallPreview(msg.tool_calls);
+  }
+  if (category !== "assistant") {
+    for (const p of parts) {
+      const think = partString(p, "think") ?? partString(p, "thinking");
+      if (think) return think.slice(0, 80);
+    }
   }
   if (msg.role === "tool") {
     return JSON.stringify(msg.content ?? "").slice(0, 80);

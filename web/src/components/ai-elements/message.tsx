@@ -51,8 +51,17 @@ import {
   XIcon,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { ComponentProps, HTMLAttributes, ReactElement, ReactNode } from "react";
-import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
+import type { ComponentProps, HTMLAttributes, ReactNode } from "react";
+import {
+  Children,
+  createContext,
+  isValidElement,
+  memo,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Streamdown } from "streamdown";
 import {
   escapeHtmlOutsideCodeBlocks,
@@ -316,9 +325,13 @@ type MessageBranchContextType = {
   totalBranches: number;
   goToPrevious: () => void;
   goToNext: () => void;
-  branches: ReactElement[];
-  setBranches: (branches: ReactElement[]) => void;
+  setBranchCount: (count: number) => void;
 };
+
+function clampBranch(index: number, count: number): number {
+  if (!Number.isFinite(index) || count <= 0) return 0;
+  return Math.min(Math.max(0, Math.trunc(index)), count - 1);
+}
 
 const MessageBranchContext = createContext<MessageBranchContextType | null>(
   null,
@@ -347,33 +360,47 @@ export const MessageBranch = ({
   className,
   ...props
 }: MessageBranchProps) => {
-  const [currentBranch, setCurrentBranch] = useState(defaultBranch);
-  const [branches, setBranches] = useState<ReactElement[]>([]);
+  const [currentBranch, setCurrentBranch] = useState(() =>
+    Number.isFinite(defaultBranch) && defaultBranch > 0
+      ? Math.trunc(defaultBranch)
+      : 0,
+  );
+  const [branchCount, setBranchCount] = useState(0);
+
+  // The branch list can shrink (or the initial defaultBranch can point past the
+  // end): keep the active index inside the list so a wrapper always matches.
+  // Until the children have reported their count (0) the configured index is
+  // kept as-is, so a valid default is not lost on the first render.
+  const safeBranch = branchCount > 0 ? clampBranch(currentBranch, branchCount) : 0;
+  useEffect(() => {
+    if (branchCount > 0 && safeBranch !== currentBranch) {
+      setCurrentBranch(safeBranch);
+    }
+  }, [branchCount, safeBranch, currentBranch]);
 
   const handleBranchChange = (newBranch: number) => {
-    setCurrentBranch(newBranch);
-    onBranchChange?.(newBranch);
+    const next = clampBranch(newBranch, branchCount);
+    setCurrentBranch(next);
+    onBranchChange?.(next);
   };
 
   const goToPrevious = () => {
     const newBranch =
-      currentBranch > 0 ? currentBranch - 1 : branches.length - 1;
+      safeBranch > 0 ? safeBranch - 1 : Math.max(branchCount - 1, 0);
     handleBranchChange(newBranch);
   };
 
   const goToNext = () => {
-    const newBranch =
-      currentBranch < branches.length - 1 ? currentBranch + 1 : 0;
+    const newBranch = safeBranch < branchCount - 1 ? safeBranch + 1 : 0;
     handleBranchChange(newBranch);
   };
 
   const contextValue: MessageBranchContextType = {
-    currentBranch,
-    totalBranches: branches.length,
+    currentBranch: safeBranch,
+    totalBranches: branchCount,
     goToPrevious,
     goToNext,
-    branches,
-    setBranches,
+    setBranchCount,
   };
 
   return (
@@ -390,26 +417,32 @@ export type MessageBranchContentProps = HTMLAttributes<HTMLDivElement>;
 
 export const MessageBranchContent = ({
   children,
+  className,
+  id: _id,
   ...props
 }: MessageBranchContentProps) => {
-  const { currentBranch, setBranches, branches } = useMessageBranch();
-  const childrenArray = Array.isArray(children) ? children : [children];
+  const { currentBranch, setBranchCount } = useMessageBranch();
+  // Children.toArray drops null/undefined/booleans, so a conditional branch
+  // cannot reach the key access below as a non-element.
+  const childrenArray = Children.toArray(children);
 
-  // Use useEffect to update branches when they change
   useEffect(() => {
-    if (branches.length !== childrenArray.length) {
-      setBranches(childrenArray);
-    }
-  }, [childrenArray, branches, setBranches]);
+    setBranchCount(childrenArray.length);
+  }, [childrenArray.length, setBranchCount]);
+
+  if (childrenArray.length === 0) {
+    return null;
+  }
 
   return childrenArray.map((branch, index) => (
     <div
+      {...props}
       className={cn(
         "grid gap-2 overflow-hidden",
         index === currentBranch ? "block" : "hidden",
+        className,
       )}
-      key={branch.key}
-      {...props}
+      key={isValidElement(branch) && branch.key != null ? branch.key : index}
     >
       {branch}
     </div>
@@ -506,7 +539,7 @@ export const MessageBranchPage = ({
       )}
       {...props}
     >
-      {currentBranch + 1} of {totalBranches}
+      {totalBranches > 0 ? currentBranch + 1 : 0} of {totalBranches}
     </ButtonGroupText>
   );
 };
@@ -567,6 +600,35 @@ export type MessageAttachmentProps = HTMLAttributes<HTMLDivElement> & {
   className?: string;
   onRemove?: () => void;
 };
+
+/** Remove control shared by every attachment kind: focus-visible reveal plus
+ *  stopPropagation so its keyboard activation stays on the button. */
+function AttachmentRemoveButton({
+  label,
+  onRemove,
+}: {
+  label: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Button
+      aria-label={label}
+      className="hover-reveal absolute top-2 right-2 size-6 shrink-0 rounded-full bg-background/80 p-0 opacity-0 backdrop-blur-sm transition-opacity hover:bg-background focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 [&>svg]:size-3"
+      onClick={(e) => {
+        e.stopPropagation();
+        onRemove();
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+      }}
+      type="button"
+      variant="ghost"
+    >
+      <XIcon />
+      <span className="sr-only">{label}</span>
+    </Button>
+  );
+}
 
 export function MessageAttachment({
   data,
@@ -650,6 +712,10 @@ export function MessageAttachment({
           if (!canPreview) {
             return;
           }
+          if (event.target !== event.currentTarget) {
+            // A descendant control (the remove button) owns this keystroke.
+            return;
+          }
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             handleOpenPreview();
@@ -674,19 +740,10 @@ export function MessageAttachment({
               </span>
             )}
             {onRemove && (
-              <Button
-                aria-label={t("chat:attachment.remove")}
-                className="hover-reveal absolute top-2 right-2 size-6 rounded-full bg-background/80 p-0 opacity-0 backdrop-blur-sm transition-opacity hover:bg-background group-hover:opacity-100 [&>svg]:size-3"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemove();
-                }}
-                type="button"
-                variant="ghost"
-              >
-                <XIcon />
-                <span className="sr-only">{t("common:actions.remove")}</span>
-              </Button>
+              <AttachmentRemoveButton
+                label={t("chat:attachment.remove")}
+                onRemove={onRemove}
+              />
             )}
           </>
         ) : isVideo ? (
@@ -707,19 +764,10 @@ export function MessageAttachment({
               </span>
             )}
             {onRemove && (
-              <Button
-                aria-label={t("chat:attachment.remove")}
-                className="hover-reveal absolute top-2 right-2 size-6 rounded-full bg-background/80 p-0 opacity-0 backdrop-blur-sm transition-opacity hover:bg-background group-hover:opacity-100 [&>svg]:size-3"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemove();
-                }}
-                type="button"
-                variant="ghost"
-              >
-                <XIcon />
-                <span className="sr-only">{t("common:actions.remove")}</span>
-              </Button>
+              <AttachmentRemoveButton
+                label={t("chat:attachment.remove")}
+                onRemove={onRemove}
+              />
             )}
           </>
         ) : (
@@ -743,19 +791,10 @@ export function MessageAttachment({
               </TooltipContent>
             </Tooltip>
             {onRemove && (
-              <Button
-                aria-label={t("chat:attachment.remove")}
-                className="hover-reveal absolute top-2 right-2 size-6 shrink-0 rounded-full bg-background/80 p-0 opacity-0 backdrop-blur-sm transition-opacity hover:bg-background group-hover:opacity-100 [&>svg]:size-3"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemove();
-                }}
-                type="button"
-                variant="ghost"
-              >
-                <XIcon />
-                <span className="sr-only">{t("common:actions.remove")}</span>
-              </Button>
+              <AttachmentRemoveButton
+                label={t("chat:attachment.remove")}
+                onRemove={onRemove}
+              />
             )}
           </>
         )}

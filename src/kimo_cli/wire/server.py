@@ -127,6 +127,8 @@ class WireServer:
         self._replaying = False
         self._pending_requests: dict[str, Request] = {}
         """Maps JSON RPC message IDs to pending `Request`s."""
+        self._wire_external_tool_names: set[str] = set()
+        """External tool names the current client registered on initialize."""
         self._client_supports_question: bool = False
         """Whether the Wire client supports QuestionRequest."""
         self._client_supports_plan_mode: bool = False
@@ -349,6 +351,48 @@ class WireServer:
             pass
         finally:
             self._cancel_event = None
+            self._cleanup_stale_pending_requests()
+
+    def _cleanup_stale_pending_requests(self) -> None:
+        """Drop the pending requests left over from a finished turn.
+
+        Entries whose waiter was cancelled (a cancelled future is done, so
+        ``resolved`` is already True) are still stale once the turn is over;
+        they are popped here unconditionally, and only unresolved ones get a
+        synthesized answer.
+        """
+        for msg_id in list(self._pending_requests):
+            request = self._pending_requests[msg_id]
+            match request:
+                case ApprovalRequest():
+                    if request.source_kind != "foreground_turn":
+                        continue
+                    self._pending_requests.pop(msg_id, None)
+                    if request.resolved:
+                        continue
+                    request.resolve("reject")
+                    if self._approval_runtime is not None:
+                        self._approval_runtime.resolve(request.id, "reject")
+                case ToolCallRequest():
+                    self._pending_requests.pop(msg_id, None)
+                    if request.resolved:
+                        continue
+                    request.resolve(
+                        ToolError(
+                            message="Agent turn ended before tool result was received.",
+                            brief="Turn ended",
+                        )
+                    )
+                case QuestionRequest():
+                    self._pending_requests.pop(msg_id, None)
+                    if not request.resolved:
+                        request.resolve({})
+                case HookRequest():
+                    self._pending_requests.pop(msg_id, None)
+                    if not request.resolved:
+                        request.resolve("allow")
+                case _:
+                    pass
 
     async def _root_hub_loop(self) -> None:
         assert self._root_hub_queue is not None
@@ -669,6 +713,15 @@ class WireServer:
         if isinstance(self._soul, KimoSoul) and isinstance(self._soul.agent.toolset, KimoToolset):
             toolset = self._soul.agent.toolset
 
+        if toolset:
+            # Clients re-send initialize on every connect: reconcile the wire
+            # external tools against the new set so tools from a previous
+            # client do not stay advertised to the LLM.
+            declared = {tool.name for tool in msg.params.external_tools or []}
+            for previous in sorted(self._wire_external_tool_names - declared):
+                if isinstance(toolset.find(previous), WireExternalTool):
+                    toolset.hide(previous)
+                self._wire_external_tool_names.discard(previous)
         if toolset and msg.params.external_tools:
             for tool in msg.params.external_tools:
                 existing = toolset.find(tool.name)
@@ -681,6 +734,8 @@ class WireServer:
                     tool.parameters,
                 )
                 if ok:
+                    toolset.unhide(tool.name)
+                    self._wire_external_tool_names.add(tool.name)
                     accepted.append(tool.name)
                 else:
                     rejected.append({"name": tool.name, "reason": reason or "invalid schema"})
@@ -754,9 +809,16 @@ class WireServer:
                 input_data=handle.input_data,
             )
             self._pending_requests[handle.id] = request
-            await self._send_msg(JSONRPCRequestMessage(id=handle.id, params=request))
-            # Wait for client response (resolved via _handle_response)
-            action, reason = await request.wait()
+            try:
+                await self._send_msg(JSONRPCRequestMessage(id=handle.id, params=request))
+                # Wait for client response (resolved via _handle_response)
+                action, reason = await request.wait()
+            finally:
+                # A timed-out or cancelled hook never gets a client reply, and
+                # its cancelled future is done() so the stale-request sweeps
+                # skip it: drop the entry here or its payload leaks for good.
+                if self._pending_requests.get(handle.id) is request:
+                    self._pending_requests.pop(handle.id, None)
             handle.resolve(action, reason)
 
         hook_engine.set_callbacks(
@@ -976,13 +1038,16 @@ class WireServer:
                 # neutral yield instead of an error.
                 if isinstance(self._soul, KimoSoul):
                     self._soul.mark_user_takeover()
-                if self._cancel_event is not None:
-                    self._cancel_event.set()
+                old_event = self._cancel_event
+                if old_event is not None:
+                    old_event.set()
                 for _ in range(1200):  # ~60s cap, generous for teardown
-                    if self._cancel_event is None:
+                    # Watch the specific event being interrupted: a concurrent
+                    # prompt may already have installed its own turn's event.
+                    if self._cancel_event is not old_event:
                         break
                     await asyncio.sleep(0.05)
-                if self._cancel_event is not None:
+                if self._cancel_event is old_event:
                     # The interrupt is reported as failed, so its takeover
                     # mark must not leak into whatever eventually ends this
                     # turn: a later stop or an error unwind is a plain
@@ -996,10 +1061,11 @@ class WireServer:
                             message="The current turn could not be interrupted; try again",
                         ),
                     )
-                # Re-check: another prompt may have slipped in during the unwind
-                # and started the replacement turn already. Not a failure either:
-                # the caller holds the prompt and runs it once that turn ends.
-                if self._is_streaming:
+                if self._cancel_event is not None:
+                    # Another prompt won the race and started its own turn
+                    # while this one was unwinding. That turn and its takeover
+                    # mark belong to the other interrupt: leave them alone and
+                    # hold this prompt instead of reporting a failure.
                     return JSONRPCErrorResponse(
                         id=msg.id,
                         error=JSONRPCErrorObject(
@@ -1083,41 +1149,13 @@ class WireServer:
                 ),
             )
         finally:
-            # Clean up any remaining pending requests from this turn.
-            # After run_soul() returns, the soul and all subagents are done,
-            # so any unresolved requests are stale.
-            stale_ids = [k for k, v in self._pending_requests.items() if not v.resolved]
-            for msg_id in stale_ids:
-                request = self._pending_requests[msg_id]
-                match request:
-                    case ApprovalRequest():
-                        if request.source_kind == "foreground_turn":
-                            self._pending_requests.pop(msg_id, None)
-                            request.resolve("reject")
-                            if self._approval_runtime is not None:
-                                self._approval_runtime.resolve(request.id, "reject")
-                    case ToolCallRequest():
-                        self._pending_requests.pop(msg_id, None)
-                        request.resolve(
-                            ToolError(
-                                message="Agent turn ended before tool result was received.",
-                                brief="Turn ended",
-                            )
-                        )
-                    case QuestionRequest():
-                        self._pending_requests.pop(msg_id, None)
-                        request.resolve({})
-                    case HookRequest():
-                        self._pending_requests.pop(msg_id, None)
-                        request.resolve("allow")
-                    case _:
-                        pass
             self._cancel_event = None
+            self._cleanup_stale_pending_requests()
 
     async def _handle_steer(
         self, msg: JSONRPCSteerMessage
     ) -> JSONRPCSuccessResponse | JSONRPCErrorResponse:
-        if not isinstance(self._soul, KimoSoul) or not self._is_streaming:
+        if not isinstance(self._soul, KimoSoul) or not self._is_streaming or self._replaying:
             return JSONRPCErrorResponse(
                 id=msg.id,
                 error=JSONRPCErrorObject(

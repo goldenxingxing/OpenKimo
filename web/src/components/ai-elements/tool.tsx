@@ -74,9 +74,11 @@ const getStatusIcon = (status: ToolState): ReactNode => {
       return <Loader2Icon className="size-3 text-muted-foreground animate-spin" />;
     case "approval-requested":
     case "question-requested":
-      return <Loader2Icon className="size-3 text-warning animate-spin" />;
+    // Responded only means the user answered: the tool is still running until
+    // its result arrives, so this is progress, not success.
     case "approval-responded":
     case "question-responded":
+      return <Loader2Icon className="size-3 text-warning animate-spin" />;
     case "output-available":
       return <CheckIcon className="size-3 text-success" />;
     case "output-error":
@@ -170,9 +172,14 @@ export const ToolHeader = ({
 }: ToolHeaderProps) => {
   const { t } = useTranslation("tools");
   const rawName = title ?? type.split("-").slice(1).join("-");
-  const displayNameKey = TOOL_DISPLAY_NAME_KEYS[rawName];
+  // rawName comes from the model / tool name: only own keys may match.
+  const displayNameKey = Object.hasOwn(TOOL_DISPLAY_NAME_KEYS, rawName)
+    ? TOOL_DISPLAY_NAME_KEYS[rawName]
+    : undefined;
   const displayName = displayNameKey ? t(displayNameKey) : rawName;
-  const icon = TOOL_ICONS[rawName];
+  const icon = Object.hasOwn(TOOL_ICONS, rawName)
+    ? TOOL_ICONS[rawName]
+    : undefined;
   const primaryParam = getPrimaryParam(input);
 
   const fullUrl =
@@ -277,7 +284,7 @@ type TreeParam = {
   value: string;
   fullValue: string;
   isTruncated: boolean;
-  valueType: "string" | "boolean" | "number" | "object";
+  valueType: "string" | "boolean" | "number" | "object" | "null";
   isLast: boolean;
 };
 
@@ -295,12 +302,13 @@ const inferLanguage = (key: string): string => {
     old_string: "text",
     new_string: "text",
   };
-  return map[key] ?? "text";
+  return Object.hasOwn(map, key) && typeof map[key] === "string" ? map[key] : "text";
 };
 
 // Classify whether a param should render as short (inline) or long (expandable)
 const isShortParam = (param: TreeParam): boolean => {
   if (param.valueType === "boolean" || param.valueType === "number") return true;
+  if (param.valueType === "null") return true;
   if (param.valueType === "object") return false;
   const raw = stripAnsi(param.fullValue);
   return raw.length <= 120 && !raw.includes("\n");
@@ -339,6 +347,10 @@ const formatTreeParams = (input: ToolUIPart["input"]): TreeParam[] => {
       fullValue = JSON.stringify(value, null, 2);
       displayValue = JSON.stringify(value);
       isTruncated = true;
+    } else if (value === null) {
+      valueType = "null";
+      displayValue = "null";
+      fullValue = displayValue;
     } else {
       displayValue = String(value);
       fullValue = displayValue;
@@ -619,6 +631,8 @@ export type ToolOutputProps = ComponentProps<"div"> & {
   output: ToolUIPart["output"];
   errorText: ToolUIPart["errorText"];
   message?: string;
+  /** Tool-level error flag: a failed tool can carry output without a message. */
+  isError?: boolean;
 };
 
 export const ToolOutput = ({
@@ -626,6 +640,7 @@ export const ToolOutput = ({
   output,
   errorText,
   message,
+  isError: isErrorProp = false,
   ...props
 }: ToolOutputProps): JSX.Element | null => {
   const { t } = useTranslation("tools");
@@ -636,7 +651,7 @@ export const ToolOutput = ({
     return null;
   }
 
-  const isError = Boolean(errorText);
+  const isError = Boolean(errorText) || isErrorProp;
 
   let OutputContent: ReactNode = null;
   if (hasOutput) {

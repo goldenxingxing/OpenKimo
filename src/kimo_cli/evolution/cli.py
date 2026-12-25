@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import typer
 
@@ -17,6 +18,15 @@ from kimo_cli.evolution import editor, library
 from kimo_cli.evolution import verify as verify_mod
 
 cli = typer.Typer(help="Self-evolution: propose, verify and adopt harness improvements.")
+
+_PROPOSAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _require_proposal_id(proposal: str) -> str:
+    """Reject proposal ids that are not a single ordinary path segment."""
+    if proposal in (".", "..") or not _PROPOSAL_ID_RE.fullmatch(proposal):
+        raise typer.BadParameter(f"Invalid proposal id: {proposal!r}")
+    return proposal
 
 
 def _load_config():
@@ -35,7 +45,7 @@ def _gate(config) -> None:
 
 @cli.command()
 def status(
-    top: int = typer.Option(10, "--top", help="Number of task groups to show."),
+    top: int = typer.Option(10, "--top", min=1, help="Number of task groups to show."),
 ) -> None:
     """Show the evolution switch, library contents, and costliest task evidence."""
     config = _load_config()
@@ -91,7 +101,9 @@ def propose(
 def verify(
     proposal: str = typer.Option(..., "--proposal", help="Proposal ID to verify."),
     task_pattern: str | None = typer.Option(None, "--task-pattern"),
-    limit: int = typer.Option(3, "--limit", help="Tasks to dual-run (2 headless runs each)."),
+    limit: int = typer.Option(
+        3, "--limit", min=1, help="Tasks to dual-run (2 headless runs each)."
+    ),
 ) -> None:
     """Dual-run a proposal against real tasks: baseline vs candidate (consumes tokens)."""
     config = _load_config()
@@ -100,7 +112,7 @@ def verify(
         evidence_path = asyncio.run(
             verify_mod.verify(config, proposal, task_pattern=task_pattern, limit=limit)
         )
-    except (RuntimeError, FileNotFoundError, ValueError) as e:
+    except (RuntimeError, OSError, ValueError) as e:
         typer.echo(f"Verify failed: {e}", err=True)
         raise typer.Exit(code=1) from None
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -122,6 +134,7 @@ def adopt(
     """Human-approved: move a proposal into the adopted library (applies when switch is on)."""
     config = _load_config()
     _gate(config)
+    proposal = _require_proposal_id(proposal)
     evidence_path = library.verify_runs_dir() / proposal / "evidence.json"
     if not force and not evidence_path.exists():
         typer.echo(
@@ -134,7 +147,7 @@ def adopt(
         raise typer.Exit(code=2)
     try:
         entry = library.adopt_proposal(proposal, evidence_path if evidence_path.exists() else None)
-    except (FileNotFoundError, FileExistsError, ValueError) as e:
+    except (OSError, ValueError) as e:
         typer.echo(f"Adopt failed: {e}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Adopted: {entry.path}")
