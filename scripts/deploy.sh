@@ -92,8 +92,13 @@ ask_secret() {
   local __var="$1"; local __prompt="$2"
   local __input
   printf "${C_BOLD}?${C_RESET} %s ${C_DIM}(隐藏输入, 回车跳过)${C_RESET}: " "$__prompt"
-  IFS= read -rs __input || true
+  if IFS= read -rs __input; then
+    ASK_EOF=0
+  else
+    ASK_EOF=1
+  fi
   echo
+  ask_eof_guard
   printf -v "$__var" "%s" "$__input"
 }
 
@@ -107,12 +112,18 @@ ask_yn() {
   esac
   while true; do
     printf "${C_BOLD}?${C_RESET} %s ${C_DIM}[%s]${C_RESET}: " "$__prompt" "$__hint"
-    IFS= read -r __input || true
+    if IFS= read -r __input; then
+      ASK_EOF=0
+    else
+      ASK_EOF=1
+    fi
+    # EOF 不套默认值：管道提前断开时静默取默认会把后续的 pull/up -d 变成无人值守执行。
+    ask_eof_guard
     __input="${__input:-$__default}"
     case "$__input" in
       y|Y|yes|YES) printf -v "$__var" "true";  return 0 ;;
       n|N|no|NO)   printf -v "$__var" "false"; return 0 ;;
-      *) ask_eof_guard; warn "请输入 y 或 n" ;;
+      *) warn "请输入 y 或 n" ;;
     esac
   done
 }
@@ -129,14 +140,40 @@ ask_choice() {
   done
   while true; do
     printf "  选择 ${C_DIM}[1-%d, 默认 1]${C_RESET}: " "${#__opts[@]}"
-    IFS= read -r __input || true
+    if IFS= read -r __input; then
+      ASK_EOF=0
+    else
+      ASK_EOF=1
+    fi
+    ask_eof_guard
     __input="${__input:-1}"
     if [[ "$__input" =~ ^[0-9]+$ ]] && [ "$__input" -ge 1 ] && [ "$__input" -le "${#__opts[@]}" ]; then
       printf -v "$__var" "%s" "${__opts[$((__input-1))]}"
       return 0
     fi
-    ask_eof_guard
     warn "无效选项"
+  done
+}
+
+# ask + reject values that cannot round-trip through both `source` and compose's
+# dotenv parser (a single quote needs the shell-only adjacent-quote trick, and
+# control characters end the line).
+has_dotenv_unsafe_chars() {
+  [[ "$1" == *"'"* || "$1" == *[[:cntrl:]]* ]]
+}
+
+ask_dotenv_safe() {
+  local __var="$1"; local __prompt="$2"; local __default="${3:-}"
+  local __value
+  while true; do
+    ask __value "$__prompt" "$__default"
+    ask_eof_guard
+    if has_dotenv_unsafe_chars "$__value"; then
+      warn "不能包含单引号或控制字符"
+      continue
+    fi
+    printf -v "$__var" "%s" "$__value"
+    return 0
   done
 }
 
@@ -148,12 +185,76 @@ ask_int() {
   local __value
   while true; do
     ask __value "$__prompt" "$__default"
+    # ask 在 EOF 时会拿默认值凑数，默认值合法就直接返回了 —— 必须先看 EOF。
+    ask_eof_guard
     if [[ "$__value" =~ ^[0-9]+$ ]] && [ "$((10#$__value))" -ge "$__min" ] && [ "$((10#$__value))" -le "$__max" ]; then
       printf -v "$__var" "%s" "$__value"
       return 0
     fi
-    ask_eof_guard
     warn "请输入 $__min 到 $__max 之间的整数"
+  done
+}
+
+# Read a positive decimal or integer (e.g. a Docker --cpus value).
+ask_positive_decimal() {
+  local __var="$1"; local __prompt="$2"; local __default="$3"
+  local __value
+  while true; do
+    ask __value "$__prompt" "$__default"
+    ask_eof_guard
+    # 至少要有一位非零数字：0、0.0 都不是有效的资源上限。
+    if [[ "$__value" =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ "$__value" =~ [1-9] ]]; then
+      printf -v "$__var" "%s" "$__value"
+      return 0
+    fi
+    warn "请输入大于 0 的数值（如 1、1.5、2）"
+  done
+}
+
+# Read a Docker memory size (`--memory` accepts 512m / 4g / 1073741824).
+ask_memory_limit() {
+  local __var="$1"; local __prompt="$2"; local __default="$3"
+  local __value
+  while true; do
+    ask __value "$__prompt" "$__default"
+    ask_eof_guard
+    # 0 会被 docker 当成「不限制内存」，等于把上限整个关掉。
+    if [[ "$__value" =~ ^[0-9]+[bkmgBKMG]?$ ]] && [[ "$__value" =~ [1-9] ]]; then
+      printf -v "$__var" "%s" "$__value"
+      return 0
+    fi
+    warn "请输入 Docker 内存大小（如 512m、4g），且必须大于 0"
+  done
+}
+
+# Read an absolute host path (or empty when the mount is optional).
+# Inside the gateway container these become `docker run -v <path>:...` sent to
+# the host daemon: a relative path turns into a named volume or resolves against
+# /app, and a ':' breaks -v parsing.
+ask_host_path() {
+  local __var="$1"; local __prompt="$2"; local __default="${3:-}"
+  local __value
+  while true; do
+    ask __value "$__prompt" "$__default"
+    ask_eof_guard
+    if [ -z "$__value" ]; then
+      printf -v "$__var" "%s" ""
+      return 0
+    fi
+    if has_dotenv_unsafe_chars "$__value"; then
+      warn "路径不能包含单引号或控制字符"
+      continue
+    fi
+    case "$__value" in
+      /*) ;;
+      *) warn "请填写以 / 开头的宿主机绝对路径"; continue ;;
+    esac
+    if [[ "$__value" == *:* ]]; then
+      warn "路径不能包含冒号（会破坏 docker -v 的参数解析）"
+      continue
+    fi
+    printf -v "$__var" "%s" "$__value"
+    return 0
   done
 }
 
@@ -170,6 +271,7 @@ ask_float() {
   local __value __int __frac
   while true; do
     ask __value "$__prompt" "$__default"
+    ask_eof_guard
     if [[ "$__value" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
       __int="${__value%%.*}"
       __frac=""
@@ -183,7 +285,6 @@ ask_float() {
         return 0
       fi
     fi
-    ask_eof_guard
     warn "请输入 $__min 到 $__max 之间的数值"
   done
 }
@@ -191,6 +292,57 @@ ask_float() {
 #: Shortest bearer token the installer will accept when one is typed in.
 #: The generated one is 64 hex characters; this is the floor, not the target.
 MIN_TOKEN_LENGTH=16
+#: Sandbox image used unless the local-build branch replaces it.
+DEFAULT_SANDBOX_IMAGE="ghcr.io/goldenxingxing/kimo-agent-sandbox:latest"
+SANDBOX_IMAGE="$DEFAULT_SANDBOX_IMAGE"
+SANDBOX_LOCAL_IMAGE="kimo-agent-sandbox:local"
+#: Whether `up -d` actually ran; print_summary reads it.
+STARTED_SERVICES=false
+
+# Returns 1 (with a warning) when a custom session token must be re-asked.
+validate_session_token() {
+  local __t="$1"
+  case "$__t" in
+    "")        warn "Token 不能为空"; return 1 ;;
+    # .env.example 里就写着这两个公开占位符。
+    change-me|change-me-to-a-random-token) warn "这是 .env.example 里的公开占位符，请换一个"; return 1 ;;
+    # 粘贴时捎上的空格不会被悄悄吃掉：它是 Token 的一部分，之后每次
+    # 请求都得一模一样地带着，而复制过去的那一份多半不带。
+    *[[:space:]]*) warn "Token 不能包含空白字符"; return 1 ;;
+    # envq 用相邻引号拼段转义单引号，只有 shell 的 source 能还原，
+    # compose 的 dotenv 解析器读出来是另一个值。
+    *"'"*) warn "Token 不能包含单引号"; return 1 ;;
+    *[!A-Za-z0-9_-]*) warn "Token 只能使用字母、数字、下划线和连字符"; return 1 ;;
+  esac
+  if [ "${#__t}" -lt "$MIN_TOKEN_LENGTH" ]; then
+    warn "Token 太短了（至少 ${MIN_TOKEN_LENGTH} 位），或者上一步选 y 自动生成"
+    return 1
+  fi
+  # 长度挡不住 "aaaaaaaaaaaaaaaa"：够长，也一样是猜得到的。
+  # 引号不能省：${var//pattern/} 里的 pattern 是 glob，首字符是 `*`
+  # 的 Token 会把自己整个匹配掉，然后被当成「同一个字符重复」拒掉。
+  if [ -z "${__t//"${__t:0:1}"/}" ]; then
+    warn "Token 不能是同一个字符重复，建议上一步选 y 自动生成"
+    return 1
+  fi
+  return 0
+}
+
+# Returns 1 (with a warning) when a custom admin password must be re-asked.
+validate_admin_password() {
+  local __p="$1"
+  case "$__p" in
+    "")       warn "口令不能为空"; return 1 ;;
+    admin123) warn "admin123 是公开的默认口令，请换一个"; return 1 ;;
+    *"'"*)    warn "口令不能包含单引号"; return 1 ;;
+    *[[:cntrl:]]*) warn "口令不能包含控制字符"; return 1 ;;
+  esac
+  if [ "${#__p}" -lt 12 ]; then
+    warn "口令太短了（至少 12 位），或者上一步选 y 自动生成"
+    return 1
+  fi
+  return 0
+}
 
 random_token() {
   if command -v openssl >/dev/null 2>&1; then
@@ -198,6 +350,25 @@ random_token() {
   else
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
   fi
+}
+
+# Percent-encode a token for a `?token=` query string, one UTF-8 byte at a time.
+# In a UTF-8 locale "'c" yields the Unicode code point (中 -> %4E2D); URL
+# encoding needs the UTF-8 bytes (%E4%B8%AD). Under LC_ALL=C bash's "'c"
+# sign-extends bytes >= 0x80, hence the & 0xff.
+urlencode_token() {
+  local __s="$1" __enc="" __c __i
+  local __prev_lc="${LC_ALL-__unset__}"
+  LC_ALL=C
+  for ((__i = 0; __i < ${#__s}; __i++)); do
+    __c="${__s:__i:1}"
+    case "$__c" in
+      [A-Za-z0-9._~-]) __enc+="$__c" ;;
+      *) __enc+=$(printf '%%%02X' "$(( $(printf '%d' "'$__c") & 0xff ))") ;;
+    esac
+  done
+  if [ "$__prev_lc" = "__unset__" ]; then unset LC_ALL; else LC_ALL="$__prev_lc"; fi
+  printf '%s' "$__enc"
 }
 
 # ---------------- Prerequisite Check ----------------
@@ -243,8 +414,12 @@ onboard_env() {
       info "保留现有 .env，跳过向导"
       return 0
     fi
-    cp "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
-    ok "已备份原配置到 .env.bak.*"
+    # 备份是 .env 的完整副本（API Key、Session Token、管理员口令），
+    # 不管源文件是什么权限，都用 umask 077 建出来再显式 chmod 600。
+    local _backup="$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
+    (umask 077; cp "$ENV_FILE" "$_backup")
+    chmod 600 "$_backup"
+    ok "已备份原配置到 .env.bak.* (权限 600)"
   fi
 
   # ---- LLM Provider ----
@@ -254,7 +429,6 @@ onboard_env() {
     "openai" "anthropic"
 
   OPENAI_API_KEY=""; ANTHROPIC_API_KEY=""
-  KIMO_MODEL_MAX_CONTEXT_SIZE="262144"
   OPENAI_BASE_URL="https://api.openai.com/v1"
   ANTHROPIC_BASE_URL="https://api.anthropic.com"
 
@@ -288,7 +462,7 @@ onboard_env() {
     anthropic) _selected_key="$ANTHROPIC_API_KEY" ;;
   esac
   if [ -z "$_selected_key" ]; then
-    err "默认 provider 是 $LLM_PROVIDER，但它的 API Key 是空的"
+    err "默认 provider 是 ${LLM_PROVIDER}，但它的 API Key 是空的"
     exit 1
   fi
 
@@ -307,31 +481,13 @@ onboard_env() {
     KIMO_WEB_SESSION_TOKEN="$(random_token)"
     ok "已生成 Token: ${KIMO_WEB_SESSION_TOKEN:0:12}…"
   else
-    # 不接受空值，不接受 change-me（.env.example 里就写着的公开占位符），
+    # 不接受空值、.env.example 里的公开占位符、空白/单引号/非 URL 安全字符，
     # 也不接受短到可以猜的。摘要里只显示前 12 位，运维会以为自己设过了
     # Token，而对外暴露的主机上它可能是直接能猜出来的。
     while true; do
       ask KIMO_WEB_SESSION_TOKEN "自定义 Session Token (至少 ${MIN_TOKEN_LENGTH} 位)" ""
       ask_eof_guard
-      case "$KIMO_WEB_SESSION_TOKEN" in
-        "")        warn "Token 不能为空" ;;
-        change-me) warn "change-me 是公开的占位符，请换一个" ;;
-        # 粘贴时捎上的空格不会被悄悄吃掉：它是 Token 的一部分，之后每次
-        # 请求都得一模一样地带着，而复制过去的那一份多半不带。
-        *[[:space:]]*) warn "Token 不能包含空白字符" ;;
-        *)
-          if [ "${#KIMO_WEB_SESSION_TOKEN}" -lt "$MIN_TOKEN_LENGTH" ]; then
-            warn "Token 太短了（至少 ${MIN_TOKEN_LENGTH} 位），或者上一步选 y 自动生成"
-          # 长度挡不住 "aaaaaaaaaaaaaaaa"：够长，也一样是猜得到的。
-          # 引号不能省：${var//pattern/} 里的 pattern 是 glob，首字符是 `*`
-          # 的 Token 会把自己整个匹配掉，然后被当成「同一个字符重复」拒掉。
-          elif [ -z "${KIMO_WEB_SESSION_TOKEN//"${KIMO_WEB_SESSION_TOKEN:0:1}"/}" ]; then
-            warn "Token 不能是同一个字符重复，建议上一步选 y 自动生成"
-          else
-            break
-          fi
-          ;;
-      esac
+      validate_session_token "$KIMO_WEB_SESSION_TOKEN" && break
     done
   fi
 
@@ -348,17 +504,7 @@ onboard_env() {
     while true; do
       ask KIMO_INITIAL_ADMIN_PASSWORD "自定义管理员初始口令 (至少 12 位)" ""
       ask_eof_guard
-      case "$KIMO_INITIAL_ADMIN_PASSWORD" in
-        "")        warn "口令不能为空" ;;
-        admin123)  warn "admin123 是公开的默认口令，请换一个" ;;
-        *)
-          if [ "${#KIMO_INITIAL_ADMIN_PASSWORD}" -lt 12 ]; then
-            warn "口令太短了（至少 12 位），或者上一步选 y 自动生成"
-          else
-            break
-          fi
-          ;;
-      esac
+      validate_admin_password "$KIMO_INITIAL_ADMIN_PASSWORD" && break
     done
   fi
 
@@ -378,15 +524,23 @@ onboard_env() {
   # --pids-limit，既没有容器数量上限，也没有 --storage-opt，更没有闲置回收）。
   # 问了却不生效比不问更糟：运维会以为自己设了 50 个容器的上限和 1 小时的
   # 空闲回收，然后被 200 个永不回收的容器把宿主机内存吃光。
-  ask SANDBOX_CPU_LIMIT       "每个 session 容器的 CPU 核数" "2"
-  ask SANDBOX_MEMORY_LIMIT    "每个 session 容器的内存限制" "4g"
-  ask SANDBOX_PID_LIMIT       "每个 session 容器的进程数上限" "1000"
+  # 这三个值原样传给 docker run --cpus / --memory / --pids-limit，非法值要到
+  # 每次创建沙箱时才炸，所以在这里就按 docker 的格式校验。
+  ask_positive_decimal SANDBOX_CPU_LIMIT "每个 session 容器的 CPU 核数" "2"
+  ask_memory_limit    SANDBOX_MEMORY_LIMIT "每个 session 容器的内存限制 (如 512m / 4g)" "4g"
+  ask_int SANDBOX_PID_LIMIT "每个 session 容器的进程数上限" "1000" 16 65536
 
   # ---- Optional Mounts ----
   section "可选挂载 (留空跳过)"
-  ask CUSTOM_SKILLS_HOST_PATH "自定义 Skill 目录绝对路径" ""
-  ask HF_CACHE_HOST_PATH      "HuggingFace 缓存目录绝对路径" ""
-  ask KIMO_SESSION_DATA_DIR   "Session 数据持久化目录" "$PROJECT_ROOT/data/sessions"
+  ask_host_path CUSTOM_SKILLS_HOST_PATH "自定义 Skill 目录绝对路径" ""
+  ask_host_path HF_CACHE_HOST_PATH      "HuggingFace 缓存目录绝对路径" ""
+  ask_host_path KIMO_SESSION_DATA_DIR   "Session 数据持久化目录（宿主机绝对路径）" "$PROJECT_ROOT/data/sessions"
+  local _mount_dir
+  for _mount_dir in "$CUSTOM_SKILLS_HOST_PATH" "$HF_CACHE_HOST_PATH"; do
+    if [ -n "$_mount_dir" ] && [ ! -d "$_mount_dir" ]; then
+      warn "目录不存在: ${_mount_dir}（Docker daemon 会以 root 新建一个空目录）"
+    fi
+  done
 
 # Single-quote a value for a .env file that is BOTH `source`d by
 # scripts/start.sh and parsed by `docker compose --env-file`. Both understand
@@ -406,7 +560,15 @@ envq() {
 
   # ---- Write .env ----
   section "写入 .env"
-  cat > "$ENV_FILE" <<EOF
+  # 先在同一目录建 0600 临时文件，写完再原子替换：直接 `cat > "$ENV_FILE"`
+  # 会让一个原本 0644 的 .env 在写入期间继续全局可读，中途被杀还会留下
+  # 半截配置。
+  local _tmp_env
+  _tmp_env="$(mktemp "$PROJECT_ROOT/.env.tmp.XXXXXX")"
+  chmod 600 "$_tmp_env"
+  # shellcheck disable=SC2064
+  trap "rm -f '$_tmp_env'" EXIT
+  cat > "$_tmp_env" <<EOF
 # Generated by scripts/deploy.sh on $(date '+%Y-%m-%d %H:%M:%S')
 # 重新运行 ./scripts/deploy.sh 可重新生成
 
@@ -414,8 +576,6 @@ envq() {
 LLM_PROVIDER=$(envq "$LLM_PROVIDER")
 LLM_THINKING=$(envq "$LLM_THINKING")
 LLM_TEMPERATURE=$(envq "$LLM_TEMPERATURE")
-
-KIMO_MODEL_MAX_CONTEXT_SIZE=$(envq "$KIMO_MODEL_MAX_CONTEXT_SIZE")
 
 OPENAI_API_KEY=$(envq "$OPENAI_API_KEY")
 OPENAI_BASE_URL=$(envq "$OPENAI_BASE_URL")
@@ -434,7 +594,7 @@ KIMO_WEB_MAX_PUBLIC_PATH_DEPTH=6
 KIMO_WEB_LAN_ONLY=$(envq "$KIMO_WEB_LAN_ONLY")
 
 # ---------------- Sandbox ----------------
-SANDBOX_IMAGE=ghcr.io/goldenxingxing/kimo-agent-sandbox:latest
+SANDBOX_IMAGE=$SANDBOX_IMAGE
 SANDBOX_WORK_DIR=/app
 SANDBOX_CPU_LIMIT=$(envq "$SANDBOX_CPU_LIMIT")
 SANDBOX_MEMORY_LIMIT=$(envq "$SANDBOX_MEMORY_LIMIT")
@@ -451,6 +611,8 @@ CUSTOM_SKILLS_HOST_PATH=$(envq "$CUSTOM_SKILLS_HOST_PATH")
 HF_CACHE_HOST_PATH=$(envq "$HF_CACHE_HOST_PATH")
 KIMO_SESSION_DATA_DIR=$(envq "$KIMO_SESSION_DATA_DIR")
 EOF
+  mv -f "$_tmp_env" "$ENV_FILE"
+  trap - EXIT
   chmod 600 "$ENV_FILE"
   ok "已写入 $ENV_FILE (权限 600)"
 
@@ -471,19 +633,35 @@ build_and_up() {
   if [ "$_use_prebuilt" = "true" ]; then
     info "拉取预构建镜像…"
     $COMPOSE_CMD --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull
+    # compose 只定义了 gateway 服务；sandbox 镜像是 container.py 用 docker run
+    # 直接拉起的。不预先 pull，新主机上第一个会话会卡在隐式的多 GB 下载里，
+    # 而且这一步失败时已经打完了「部署完成」。
+    info "拉取 sandbox 镜像 ${SANDBOX_IMAGE}…"
+    docker pull "$SANDBOX_IMAGE"
     ok "镜像拉取完成"
   else
     info "开始本地构建镜像（首次构建可能需要较长时间）…"
     $COMPOSE_CMD --env-file "$ENV_FILE" -f "$COMPOSE_FILE" build
-    ok "镜像构建完成"
+    info "本地构建 sandbox 镜像 ${SANDBOX_LOCAL_IMAGE}…"
+    docker build -f "$PROJECT_ROOT/Dockerfile.sandbox" -t "$SANDBOX_LOCAL_IMAGE" "$PROJECT_ROOT"
+    # 镜像刚在本机构出来，.env 里的 SANDBOX_IMAGE 得跟着改，否则沙箱还是去
+    # 远端拉 ghcr.io 的 tag，离线构建和本地改 Dockerfile.sandbox 都不生效。
+    local _tmp_env
+    _tmp_env="$(mktemp "$PROJECT_ROOT/.env.tmp.XXXXXX")"
+    chmod 600 "$_tmp_env"
+    sed "s|^SANDBOX_IMAGE=.*|SANDBOX_IMAGE=$SANDBOX_LOCAL_IMAGE|" "$ENV_FILE" > "$_tmp_env"
+    mv -f "$_tmp_env" "$ENV_FILE"
+    ok "镜像构建完成（sandbox: ${SANDBOX_LOCAL_IMAGE}）"
   fi
 
   ask_yn _up "现在执行 $COMPOSE_CMD up -d？" "y"
   if [ "$_up" = "true" ]; then
     $COMPOSE_CMD --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
+    STARTED_SERVICES=true
     ok "容器已启动"
   else
-    info "跳过启动；稍后可手动执行: $COMPOSE_CMD up -d"
+    STARTED_SERVICES=false
+    info "跳过启动；稍后可手动执行: $COMPOSE_CMD --env-file \"$ENV_FILE\" -f \"$COMPOSE_FILE\" up -d"
     return 0
   fi
 }
@@ -491,31 +669,30 @@ build_and_up() {
 # ---------------- Summary ----------------
 print_summary() {
   local port token
-  # -f2- keeps a value containing '=' (base64 padding is the common case);
-  # `|| true` because a grep miss is exit 1 and, under `set -euo pipefail`,
-  # that killed the script here — after `up -d` had already succeeded, so a
-  # working deploy printed no URL and looked failed.
-  # The tr strips the surrounding single quotes envq() writes.
+  # 用 `source` 读值，和运行时消费 .env 的方式一致：envq 写的相邻引号分段
+  # 在这里才能还原成原值，手写的双引号或 `export KEY=...` 形式也能读对。
   read_env_value() {
-    grep -E "^$1=" "$ENV_FILE" | head -1 | cut -d= -f2- | sed "s/^'//; s/'$//" || true
+    ( set -a; . "$ENV_FILE" >/dev/null 2>&1; printf '%s' "${!1:-}" ) || true
   }
   port="$(read_env_value KIMO_WEB_PORT)"
   token="$(read_env_value KIMO_WEB_SESSION_TOKEN)"
 
-  section "部署完成 🎉"
-  printf "  Web UI:    ${C_CYAN}http://localhost:%s${C_RESET}\n" "${port:-5494}"
-  if [ -n "$token" ] && [ "$token" != "change-me" ]; then
-    # Percent-encode: a custom token containing '&', '#', '=' or '%' would
-    # otherwise truncate the URL or be read as extra query parameters.
-    local _enc="" _c _i
-    for ((_i = 0; _i < ${#token}; _i++)); do
-      _c="${token:_i:1}"
-      case "$_c" in
-        [A-Za-z0-9._~-]) _enc+="$_c" ;;
-        *) printf -v _c '%%%02X' "'$_c"; _enc+="$_c" ;;
-      esac
-    done
-    printf "  带 Token:  ${C_CYAN}http://localhost:%s/?token=%s${C_RESET}\n" "${port:-5494}" "$_enc"
+  print_urls() {
+    printf "  Web UI:    ${C_CYAN}http://localhost:%s${C_RESET}\n" "${port:-5494}"
+    if [ -n "$token" ] && [ "$token" != "change-me" ] && [ "$token" != "change-me-to-a-random-token" ]; then
+      printf "  带 Token:  ${C_CYAN}http://localhost:%s/?token=%s${C_RESET}\n" "${port:-5494}" "$(urlencode_token "$token")"
+    fi
+  }
+
+  if [ "$STARTED_SERVICES" = "true" ]; then
+    section "部署完成 🎉"
+    print_urls
+  else
+    # 没执行 up -d（或上一步选了 n）：此时没有任何监听进程，不能打印成「部署完成」。
+    section "配置已生成（服务尚未启动）"
+    printf "  已写入 %s，但未启动容器；下面的地址在服务启动后才可用。\n" "$ENV_FILE"
+    printf "  启动服务:  ${C_DIM}%s --env-file %s -f %s up -d${C_RESET}\n" "$COMPOSE_CMD" "$ENV_FILE" "$COMPOSE_FILE"
+    print_urls
   fi
   echo
   local admin_password

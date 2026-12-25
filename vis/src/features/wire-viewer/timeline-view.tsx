@@ -1,4 +1,11 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   Layers,
@@ -189,6 +196,12 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
   let genIsThinking = false;
   let genMixed = false;
 
+  // Last reported token/context metrics; a StatusUpdate without them means
+  // "no change" and must carry these forward rather than plotting 0.
+  let lastInputTokens = 0;
+  let lastOutputTokens = 0;
+  let lastContextUsage = 0;
+
   // ── Track sub-agents ──
   const subagentData = new Map<string, { startTime: number; endTime: number; eventIndex: number; eventCount: number; subagentType?: string; agentId?: string }>();
 
@@ -259,6 +272,57 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
         },
       });
     }
+    // Always clear: a later StepBegin/TurnBegin must not close this step again
+    // (TurnBegin resets stepNumber to 0 first, which used to yield "Step 0").
+    currentStepStart = null;
+  };
+
+  // Close tool call / approval bars that never got a result. Called on TurnEnd
+  // as well as at end-of-stream so an aborted turn does not stretch them over
+  // every later turn.
+  const closeOpenApprovalsAt = (t: number) => {
+    for (const [, req] of openApprovals) {
+      bars.push({
+        label: `Approval: ${req.action || req.sender || "wait"}`,
+        eventIndex: req.eventIndex,
+        startSec: req.startTime,
+        endSec: t,
+        durationSec: t - req.startTime,
+        depth: 2,
+        color: "amber",
+        striped: true,
+        tooltipData: {
+          kind: "approval",
+          sender: req.sender,
+          action: req.action,
+          response: "(pending)",
+        },
+      });
+    }
+    openApprovals.clear();
+  };
+
+  const closeOpenToolsAt = (t: number) => {
+    for (const [tcId, call] of openToolCalls) {
+      bars.push({
+        label: call.name,
+        eventIndex: call.eventIndex,
+        startSec: call.startTime,
+        endSec: t,
+        durationSec: t - call.startTime,
+        depth: 2,
+        color: "purple",
+        striped: true,
+        tooltipData: {
+          kind: "tool",
+          toolName: call.name,
+          toolCallId: tcId,
+          hasError: false,
+          argsSummary: call.argsSummary,
+        },
+      });
+    }
+    openToolCalls.clear();
   };
 
   for (const e of events) {
@@ -266,6 +330,10 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
 
     if (e.type === "TurnBegin") {
       closeGeneration(t);
+      // TurnEnd may be omitted for an interrupted turn (per the wire contract),
+      // so close whatever the previous turn left open before starting a new one.
+      closeStep(t);
+      closeTurn(t);
       turnNumber++;
       currentTurnStart = t;
       currentTurnIndex = e.index;
@@ -290,7 +358,8 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
       closeGeneration(t);
       closeStep(t);
       closeTurn(t);
-      currentStepStart = null;
+      closeOpenToolsAt(t);
+      closeOpenApprovalsAt(t);
     } else if (e.type === "StepBegin") {
       closeGeneration(t);
       closeStep(t);
@@ -299,19 +368,36 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
       currentStepStart = t;
       currentStepIndex = e.index;
       stepToolCallCount = 0;
+    } else if (e.type === "StepInterrupted") {
+      closeGeneration(t);
+      closeStep(t);
     } else if (e.type === "ToolCall") {
       closeGeneration(t);
       const id = e.payload.id as string | undefined;
       const fn = e.payload.function as Record<string, unknown> | undefined;
       const name = (fn?.name as string) ?? "tool";
-      const args = (fn?.arguments as string) ?? "";
+      const rawArgs: unknown = fn?.arguments;
+      // Typed as a string, but imported/legacy logs may carry an already-parsed
+      // object or array: normalise before JSON.parse, and keep `args` a string so
+      // the catch branch's slice() cannot throw.
+      const args =
+        typeof rawArgs === "string"
+          ? rawArgs
+          : rawArgs == null
+            ? ""
+            : (JSON.stringify(rawArgs) ?? String(rawArgs));
       let argsSummary = "";
       try {
-        const parsed = JSON.parse(args);
-        const keys = Object.keys(parsed);
+        const parsed: unknown = JSON.parse(args);
+        const keys =
+          parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+            ? Object.keys(parsed as Record<string, unknown>)
+            : [];
         if (keys.length > 0) {
-          const firstVal = String(parsed[keys[0]] ?? "");
+          const firstVal = String((parsed as Record<string, unknown>)[keys[0]] ?? "");
           argsSummary = `${keys[0]}=${firstVal.slice(0, 60)}`;
+        } else {
+          argsSummary = args.slice(0, 60);
         }
       } catch {
         argsSummary = args.slice(0, 60);
@@ -394,16 +480,31 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
         compactionStart = null;
       }
     } else if (e.type === "StatusUpdate") {
-      const cu = e.payload.context_usage as number | undefined;
+      // Absent (undefined or null) fields mean "no change from the previous
+      // status": /compact and /clear only carry context_usage, and yolo/plan
+      // switches carry neither. Carry the previous values forward instead of
+      // pushing a 0 that makes the sparkline plunge.
+      const cu = e.payload.context_usage as number | null | undefined;
       const tu = e.payload.token_usage as
         | Record<string, number>
+        | null
         | undefined;
-      if (cu !== undefined || tu) {
+      const hasContext = cu !== undefined && cu !== null;
+      const hasTokens = tu !== undefined && tu !== null;
+      if (hasContext || hasTokens) {
+        if (hasTokens) {
+          lastInputTokens =
+            (tu.input_other ?? 0) +
+            (tu.input_cache_read ?? 0) +
+            (tu.input_cache_creation ?? 0);
+          lastOutputTokens = tu.output ?? 0;
+        }
+        if (hasContext) lastContextUsage = cu;
         tokenData.push({
           timeSec: t,
-          inputTokens: tu ? (tu.input_other ?? 0) + (tu.input_cache_read ?? 0) + (tu.input_cache_creation ?? 0) : 0,
-          outputTokens: tu?.output ?? 0,
-          contextUsage: cu ?? 0,
+          inputTokens: lastInputTokens,
+          outputTokens: lastOutputTokens,
+          contextUsage: lastContextUsage,
           eventIndex: e.index,
         });
       }
@@ -456,46 +557,9 @@ export function buildTimeline(events: WireEvent[]): BuildTimelineResult {
     });
   }
 
-  // Close unclosed approvals
-  for (const [, req] of openApprovals) {
-    bars.push({
-      label: `Approval: ${req.action || req.sender || "wait"}`,
-      eventIndex: req.eventIndex,
-      startSec: req.startTime,
-      endSec: lastT,
-      durationSec: lastT - req.startTime,
-      depth: 2,
-      color: "amber",
-      striped: true,
-      tooltipData: {
-        kind: "approval",
-        sender: req.sender,
-        action: req.action,
-        response: "(pending)",
-      },
-    });
-  }
-
-  // Close unclosed tool calls (ToolCall without a matching ToolResult)
-  for (const [tcId, call] of openToolCalls) {
-    bars.push({
-      label: call.name,
-      eventIndex: call.eventIndex,
-      startSec: call.startTime,
-      endSec: lastT,
-      durationSec: lastT - call.startTime,
-      depth: 2,
-      color: "purple",
-      striped: true,
-      tooltipData: {
-        kind: "tool",
-        toolName: call.name,
-        toolCallId: tcId,
-        hasError: false,
-        argsSummary: call.argsSummary,
-      },
-    });
-  }
+  // Close unclosed approvals / tool calls (ToolCall without a matching ToolResult)
+  closeOpenApprovalsAt(lastT);
+  closeOpenToolsAt(lastT);
 
   // ── Build sub-agent bars ──
   const SUBAGENT_COLORS: Record<string, BarColor> = {
@@ -548,20 +612,24 @@ function formatDuration(sec: number): string {
   return `${(sec / 60).toFixed(1)}min`;
 }
 
-function computeTicks(
+export function computeTicks(
   rangeStart: number,
   rangeEnd: number,
 ): { sec: number; label: string }[] {
   const duration = rangeEnd - rangeStart;
   if (duration <= 0) return [];
 
+  // Pick a 1/2/5 × 10^k step so a multi-hour session yields ~10 ticks instead of
+  // hundreds of overlapping labels (the old code capped the step at 300s).
+  const TARGET_TICKS = 10;
+  const rawStep = duration / TARGET_TICKS;
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const normalized = rawStep / magnitude;
   let interval: number;
-  if (duration < 5) interval = 0.5;
-  else if (duration < 15) interval = 1;
-  else if (duration < 60) interval = 5;
-  else if (duration < 300) interval = 30;
-  else if (duration < 1800) interval = 60;
-  else interval = 300;
+  if (normalized <= 1) interval = 1 * magnitude;
+  else if (normalized <= 2) interval = 2 * magnitude;
+  else if (normalized <= 5) interval = 5 * magnitude;
+  else interval = 10 * magnitude;
 
   const ticks: { sec: number; label: string }[] = [];
   const start = Math.ceil(rangeStart / interval) * interval;
@@ -612,6 +680,27 @@ const COLOR_MAP: Record<string, { bg: string; text: string; border: string }> = 
 };
 
 // ─── Tooltip Content ────────────────────────────────────────────────────────
+
+const APPROVAL_RESPONSE_STYLES: Record<string, string> = {
+  approve: "text-green-500 font-medium",
+  approve_for_session: "text-green-500 font-medium",
+  reject: "text-red-500 font-medium",
+};
+
+const APPROVAL_RESPONSE_LABELS: Record<string, string> = {
+  approve: "Approved",
+  approve_for_session: "Approved (session)",
+  reject: "Rejected",
+};
+
+// Only real approvals are green; "(pending)" and any unknown value stay muted.
+export function approvalResponseStyle(response: string): string {
+  return APPROVAL_RESPONSE_STYLES[response] ?? "text-muted-foreground font-medium";
+}
+
+export function approvalResponseLabel(response: string): string {
+  return APPROVAL_RESPONSE_LABELS[response] ?? response;
+}
 
 function BarTooltipContent({ bar }: { bar: TimelineBar }) {
   const d = bar.tooltipData;
@@ -672,20 +761,8 @@ function BarTooltipContent({ bar }: { bar: TimelineBar }) {
           <div className="text-muted-foreground">
             {d.sender}: {d.action}
           </div>
-          <div
-            className={
-              d.response === "reject"
-                ? "text-red-500 font-medium"
-                : "text-green-500 font-medium"
-            }
-          >
-            {d.response === "approve"
-              ? "Approved"
-              : d.response === "approve_for_session"
-                ? "Approved (session)"
-                : d.response === "reject"
-                  ? "Rejected"
-                  : d.response}
+          <div className={approvalResponseStyle(d.response)}>
+            {approvalResponseLabel(d.response)}
           </div>
         </>
       )}
@@ -752,10 +829,7 @@ function TokenSparkline({
   // Context usage line
   const ctxPoints = tokenData
     .filter(
-      (d) =>
-        d.timeSec >= rangeStart &&
-        d.timeSec <= rangeStart + rangeDuration &&
-        d.contextUsage > 0,
+      (d) => d.timeSec >= rangeStart && d.timeSec <= rangeStart + rangeDuration,
     )
     .map((d) => {
       const x = ((d.timeSec - rangeStart) / rangeDuration) * W;
@@ -815,6 +889,19 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
   const [dragStart, setDragStart] = useState<number | null>(null);
   const [dragCurrent, setDragCurrent] = useState<number | null>(null);
   const trackContainerRef = useRef<HTMLDivElement>(null);
+  // Set when a drag commits a zoom; swallows the click the browser dispatches
+  // right after mouseup (which would otherwise jump back to the events view).
+  const suppressClickRef = useRef(false);
+
+  // TimelineView is reused across sessions / scopes without a key: an old
+  // zoom window would point into the previous stream's time coordinates and
+  // filter out every bar. Reset it whenever the event list changes.
+  useEffect(() => {
+    setViewRange(null);
+    setDragStart(null);
+    setDragCurrent(null);
+    suppressClickRef.current = false;
+  }, [events]);
 
   const rangeStart = viewRange ? viewRange[0] : 0;
   const rangeEnd = viewRange ? viewRange[1] : totalSec;
@@ -862,6 +949,9 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
       if (e.button !== 0) return;
       const t = getTimeFromMouseEvent(e);
       if (t !== null) {
+        // A fresh press invalidates any click suppression left over from a
+        // drag that ended outside the container.
+        suppressClickRef.current = false;
         setDragStart(t);
         setDragCurrent(t);
       }
@@ -884,11 +974,26 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
       const hi = Math.max(dragStart, dragCurrent);
       if (hi - lo > rangeDuration * 0.01) {
         setViewRange([lo, hi]);
+        suppressClickRef.current = true;
       }
     }
     setDragStart(null);
     setDragCurrent(null);
   }, [dragStart, dragCurrent, rangeDuration]);
+
+  const cancelDrag = useCallback(() => {
+    setDragStart(null);
+    setDragCurrent(null);
+  }, []);
+
+  // Finish the drag on window mouseup: releasing outside the container still
+  // commits the selection, and leaving the container only cancels the preview.
+  const isDragging = dragStart !== null;
+  useEffect(() => {
+    if (!isDragging) return;
+    window.addEventListener("mouseup", handleMouseUp);
+    return () => window.removeEventListener("mouseup", handleMouseUp);
+  }, [isDragging, handleMouseUp]);
 
   const zoomBy = useCallback(
     (factor: number) => {
@@ -1072,45 +1177,59 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
           className="relative select-none"
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={() => {
-            if (dragStart !== null) handleMouseUp();
+          onMouseLeave={cancelDrag}
+          onClickCapture={(e) => {
+            if (suppressClickRef.current) {
+              suppressClickRef.current = false;
+              e.stopPropagation();
+              e.preventDefault();
+            }
           }}
         >
-          {/* Compaction marker overlays */}
+          {/* Compaction marker overlays: the full-height band is a passive
+              background (pointer-events-none, behind bars); interaction lives
+              on the narrow strip at the top so bars stay hittable. */}
           {compactionMarkers.map((c) => {
-            const leftPct = ((c.startSec - rangeStart) / rangeDuration) * 100;
+            if (c.endSec <= rangeStart || c.startSec >= rangeEnd) return null;
+            const clampedStart = Math.max(c.startSec, rangeStart);
+            const clampedEnd = Math.min(c.endSec, rangeEnd);
+            const leftPct = ((clampedStart - rangeStart) / rangeDuration) * 100;
             const widthPct = Math.max(
-              ((c.endSec - c.startSec) / rangeDuration) * 100,
+              ((clampedEnd - clampedStart) / rangeDuration) * 100,
               0.3,
             );
-            if (leftPct > 100 || leftPct + widthPct < 0) return null;
+            const leftStyle = `calc(${LABEL_W + 8}px + (100% - ${LABEL_W}px - 80px) * ${leftPct / 100})`;
+            const widthStyle = `calc((100% - ${LABEL_W}px - 80px) * ${widthPct / 100})`;
             return (
-              <Tooltip.Root key={`c-${c.eventIndex}`}>
-                <Tooltip.Trigger asChild>
-                  <div
-                    className="absolute top-0 bottom-0 bg-orange-500/8 border-l border-dashed border-orange-500/40 z-10 cursor-pointer hover:bg-orange-500/15 transition-colors"
-                    style={{
-                      left: `calc(${LABEL_W + 8}px + (100% - ${LABEL_W}px - 80px) * ${leftPct / 100})`,
-                      width: `calc((100% - ${LABEL_W}px - 80px) * ${widthPct / 100})`,
-                    }}
-                    onClick={() => onScrollToIndex(c.eventIndex)}
-                  />
-                </Tooltip.Trigger>
-                <Tooltip.Portal>
-                  <Tooltip.Content
-                    className="rounded-md border bg-popover px-3 py-2 text-xs shadow-md z-50"
-                    sideOffset={5}
-                  >
-                    <div className="font-medium text-orange-600 dark:text-orange-400">
-                      Compaction
-                    </div>
-                    <div className="text-muted-foreground">
-                      {formatDuration(c.endSec - c.startSec)}
-                    </div>
-                  </Tooltip.Content>
-                </Tooltip.Portal>
-              </Tooltip.Root>
+              <Fragment key={`c-${c.eventIndex}`}>
+                <div
+                  className="absolute top-0 bottom-0 bg-orange-500/8 border-l border-dashed border-orange-500/40 -z-10 pointer-events-none"
+                  style={{ left: leftStyle, width: widthStyle }}
+                  aria-hidden="true"
+                />
+                <Tooltip.Root>
+                  <Tooltip.Trigger asChild>
+                    <div
+                      className="absolute top-0 h-3 bg-orange-500/8 border-l border-dashed border-orange-500/40 z-20 cursor-pointer hover:bg-orange-500/15 transition-colors"
+                      style={{ left: leftStyle, width: widthStyle }}
+                      onClick={() => onScrollToIndex(c.eventIndex)}
+                    />
+                  </Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Content
+                      className="rounded-md border bg-popover px-3 py-2 text-xs shadow-md z-50"
+                      sideOffset={5}
+                    >
+                      <div className="font-medium text-orange-600 dark:text-orange-400">
+                        Compaction
+                      </div>
+                      <div className="text-muted-foreground">
+                        {formatDuration(c.endSec - c.startSec)}
+                      </div>
+                    </Tooltip.Content>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              </Fragment>
             );
           })}
 
@@ -1144,7 +1263,7 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
 
           {/* Bars */}
           <div className="space-y-0.5">
-            {visibleBars.map((bar, i) => {
+            {visibleBars.map((bar) => {
               const leftPct = Math.max(
                 0,
                 ((bar.startSec - rangeStart) / rangeDuration) * 100,
@@ -1160,7 +1279,7 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
                 sortMode === "hierarchy" ? bar.depth * 16 : bar.depth * 8;
 
               return (
-                <Tooltip.Root key={`${bar.eventIndex}-${i}`}>
+                <Tooltip.Root key={String(bar.eventIndex)}>
                   <Tooltip.Trigger asChild>
                     <div
                       className="flex items-center gap-2 h-6 group cursor-pointer"
@@ -1222,15 +1341,14 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
           {/* Gap indicators */}
           {showGaps &&
             gaps.map((gap, i) => {
-              const leftPct = Math.max(
-                0,
-                ((gap.startSec - rangeStart) / rangeDuration) * 100,
-              );
+              if (gap.endSec <= rangeStart || gap.startSec >= rangeEnd) return null;
+              const clampedStart = Math.max(gap.startSec, rangeStart);
+              const clampedEnd = Math.min(gap.endSec, rangeEnd);
+              const leftPct = ((clampedStart - rangeStart) / rangeDuration) * 100;
               const widthPct = Math.max(
-                (gap.durationSec / rangeDuration) * 100,
+                ((clampedEnd - clampedStart) / rangeDuration) * 100,
                 0.5,
               );
-              if (leftPct > 100) return null;
               const indent =
                 sortMode === "hierarchy" ? gap.depth * 16 : gap.depth * 8;
               return (
@@ -1243,7 +1361,7 @@ export function TimelineView({ events, onScrollToIndex }: TimelineViewProps) {
                     className="shrink-0"
                     style={{ width: `${LABEL_W - indent}px` }}
                   />
-                  <div className="flex-1 relative h-3">
+                  <div className="flex-1 relative h-3 overflow-hidden">
                     <div
                       className="absolute top-0 h-full rounded-sm border border-dashed border-red-400/30 bg-red-500/5 flex items-center justify-center"
                       style={{

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from shutil import which
 
 import requests
@@ -30,7 +31,11 @@ from utils import get_screensize
 
 def _get_chromium_version(executable_path: str = "/usr/bin/chromium") -> str | None:
     try:
-        exe = executable_path if os.path.exists(executable_path) else (which("chromium") or which("chromium-browser") or executable_path)
+        exe = (
+            executable_path
+            if os.path.exists(executable_path)
+            else (which("chromium") or which("chromium-browser") or executable_path)
+        )
         result = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=3)
         text = (result.stdout or result.stderr or "").strip()
         # e.g. Chromium 120.0.6099.109
@@ -63,17 +68,24 @@ def _build_ua_ch_headers(version: str | None) -> dict[str, str]:
         "Sec-CH-UA-Platform": '"Linux"',
         "Sec-CH-UA-Mobile": "?0",
     }
-logger.remove()
-logger.add(sys.stderr, level="INFO")
+
+
+def _configure_logging() -> None:
+    """接管日志 sink。
+
+    只在脚本入口调用：放在模块顶层的话，任何 import 本模块的进程都会在
+    import 时被清空全部 sink。
+    """
+    logger.remove()
+    logger.add(sys.stderr, level="INFO")
+
 
 init_url = os.getenv("CHROME_INIT_URL", "chrome://newtab/")
 resolution_pattern = re.compile(r"^(\d+)x(\d+)$")
 SCREEN_RESOLUTION = os.getenv("SCREEN_RESOLUTION", "1920x1080")
 match = resolution_pattern.match(SCREEN_RESOLUTION)
 if not match:
-    logger.warning(
-        f"Invalid screen resolution: {SCREEN_RESOLUTION}, using default 1920x1080"
-    )
+    logger.warning(f"Invalid screen resolution: {SCREEN_RESOLUTION}, using default 1920x1080")
     SCREEN_RESOLUTION = "1920x1080"
 
 SCREEN_WIDTH = int(match.group(1) if match else "1920")
@@ -93,9 +105,7 @@ class BrowserGuard:
         self.current_page_index: int = 0
         self.width: int = int(match.group(1) if match else "1920")
         self.height: int = int(match.group(2) if match else "1080")
-        logger.info(
-            f"BrowserGuard initialized with width: {self.width}, height: {self.height}"
-        )
+        logger.info(f"BrowserGuard initialized with width: {self.width}, height: {self.height}")
 
     async def start(self):
         try:
@@ -179,7 +189,7 @@ class BrowserGuard:
                     )
 
                     logger.info("Browser launched successfully")
-                    width, _ = get_screensize()
+                    width, _ = await asyncio.to_thread(get_screensize)
                     # 放到线程里，并且带超时。xdotool 阻塞在 X socket 上，而
                     # 「Xvfb 卡住但没死」正是这个守护进程要扛的情况 —— 这里是
                     # 协程：不带超时等于把事件循环永久按死，带了超时也还会按住
@@ -268,8 +278,7 @@ class BrowserGuard:
                     await self.start()
                 except Exception as restart_error:
                     logger.error(
-                        f"重启浏览器失败，将在 {self.check_interval}s 后重试: "
-                        f"{restart_error}"
+                        f"重启浏览器失败，将在 {self.check_interval}s 后重试: {restart_error}"
                     )
 
             await asyncio.sleep(self.check_interval)
@@ -306,10 +315,17 @@ class BrowserGuard:
 
     async def set_screen_resolution(self, width: int, height: int):
         """设置屏幕分辨率"""
+        if width <= 0 or height <= 0:
+            raise ValueError(f"分辨率必须为正数: {width}x{height}")
+        # 记到实例上：start() 每次重启都用它们建 viewport，不更新的话恢复
+        # 之后又回到初始值。
+        self.width = width
+        self.height = height
         if self.browser:
-            await self.browser.pages[0].set_viewport_size(
-                {"width": width, "height": height}
-            )
+            pages = self.browser.pages
+            # 标签页全被关掉时 pages 为空，直接取 pages[0] 会抛 IndexError。
+            page = pages[0] if pages else await self.browser.new_page()
+            await page.set_viewport_size({"width": width, "height": height})
 
 
 #: xdotool 单次调用的上限。它阻塞在 X socket 上，而这些调用点都在协程里。
@@ -369,6 +385,9 @@ class BrowserCDPGuard:
         self.cdp_url = "http://localhost:9222"
         self.ws_connections = {}  # 存储每个标签页的 WebSocket 连接
         self._cdp_request_id = 0  # 单调递增，见 _send_cdp_command
+        self._tab_locks = {}  # ws_url -> asyncio.Lock，见 _connect_to_tab
+        self._ws_locks = {}  # id(ws) -> asyncio.Lock，见 _send_cdp_command
+        self._custom_bounds = None  # set_screen_resolution 设定的 (width, height)
         self.executable_path = executable_path or "/usr/bin/chromium"
 
     async def _send_cdp_command(
@@ -392,34 +411,39 @@ class BrowserCDPGuard:
 
         self._cdp_request_id += 1
         message = {"id": self._cdp_request_id, "method": command, "params": params}
+        # 同一条连接上一次只能进行一个 send→收到匹配 id 回复的交换：两个
+        # 调用者并发 recv 时，先读到对方响应的一方会把它当「未匹配」丢掉，
+        # 对方于是永远等不到自己的回复而超时（websockets 也不支持并发 recv）。
+        lock = self._ws_locks.setdefault(id(ws), asyncio.Lock())
 
         try:
-            data = json.dumps(message)
-            await ws.send(data)
+            async with lock:
+                data = json.dumps(message)
+                await ws.send(data)
 
-            # 使用 asyncio.wait_for 来实现超时
-            async def wait_for_response():
-                while True:
-                    response = await ws.recv()
-                    response_obj = json.loads(response)
+                # 使用 asyncio.wait_for 来实现超时
+                async def wait_for_response():
+                    while True:
+                        response = await ws.recv()
+                        response_obj = json.loads(response)
 
-                    # 如果是事件消息，跳过继续等待
-                    if "method" in response_obj:
-                        logger.debug(f"收到事件消息: {response_obj['method']}")
-                        continue
+                        # 如果是事件消息，跳过继续等待
+                        if "method" in response_obj:
+                            logger.debug(f"收到事件消息: {response_obj['method']}")
+                            continue
 
-                    # 检查是否是我们发送的命令的响应
-                    if "id" in response_obj and response_obj["id"] == message["id"]:
-                        if "error" in response_obj:
-                            logger.error(f"CDP 命令错误: {response_obj['error']}")
-                            return None
-                        return response_obj.get("result", {})
+                        # 检查是否是我们发送的命令的响应
+                        if "id" in response_obj and response_obj["id"] == message["id"]:
+                            if "error" in response_obj:
+                                logger.error(f"CDP 命令错误: {response_obj['error']}")
+                                return None
+                            return response_obj.get("result", {})
 
-                    # 如果不是我们的响应（比如上一条超时命令迟到的回复），
-                    # 跳过继续等待。
-                    logger.debug(f"跳过未匹配的响应: id={response_obj.get('id')}")
+                        # 如果不是我们的响应（比如上一条超时命令迟到的回复），
+                        # 跳过继续等待。
+                        logger.debug(f"跳过未匹配的响应: id={response_obj.get('id')}")
 
-            return await asyncio.wait_for(wait_for_response(), timeout)
+                return await asyncio.wait_for(wait_for_response(), timeout)
 
         except (TimeoutError, asyncio.TimeoutError):
             logger.error(f"CDP 命令超时: {command} (id={message['id']})")
@@ -527,20 +551,27 @@ class BrowserCDPGuard:
                 # 都抛异常并重启，无限刷 Chromium 进程。
                 # BrowserGuard.start() 在同样的位置是有这个检查的。
                 logger.error(f"Chromium 启动失败，已重试 {retry_count} 次")
-                await self.stop_async()
+                # 只清理连接与子进程，不动 self.running：监控循环靠它决定
+                # 是继续重试还是退出，这里清掉等于悄悄关掉监控。
+                await self._teardown()
                 return False
 
-            width, _ = get_screensize()
+            width, _ = await asyncio.to_thread(get_screensize)
             await asyncio.to_thread(
                 _run_xdotool, ["mousemove", str(width - 25), "115", "click", "1"]
             )
+
+            if self._custom_bounds is not None:
+                # 重启后的窗口回到启动参数里的尺寸，把自定义尺寸重新应用上。
+                with contextlib.suppress(Exception):
+                    await self.set_screen_resolution(*self._custom_bounds)
 
             logger.info("Chromium 已启动并连接")
             return True
 
         except Exception as e:
             logger.error(f"启动 Chromium 失败: {e}")
-            await self.stop_async()
+            await self._teardown()
             return False
 
     async def connect_to_cdp(self, url: str):
@@ -561,9 +592,7 @@ class BrowserCDPGuard:
         try:
             # to_thread：同步 requests 调用带 5s 超时，监控循环每轮都走这里，
             # 直接调会在 CDP 无响应时把事件循环按住。
-            response = await asyncio.to_thread(
-                requests.get, f"{self.cdp_url}/json/list", timeout=5
-            )
+            response = await asyncio.to_thread(requests.get, f"{self.cdp_url}/json/list", timeout=5)
             if response.status_code != 200:
                 raise ValueError(f"获取标签页失败，状态码: {response.status_code}")
 
@@ -576,12 +605,14 @@ class BrowserCDPGuard:
     async def open_new_tab(self, url: str = "chrome://newtab/"):
         """打开新标签页"""
         try:
-            # 使用 PUT 方法创建新标签页
+            # 使用 PUT 方法创建新标签页。Chrome 的 DevTools HTTP 接口从
+            # `/json/new?` 之后的查询串取目标 URL，JSON body 会被忽略（只带
+            # body 时开的是默认空白页，却同样返回 200）。百分号编码保证 url
+            # 里的 ? # % 不被当成查询串语法。
             # to_thread：同 get_cdp_tabs，别把事件循环按住。
             response = await asyncio.to_thread(
                 requests.put,
-                f"{self.cdp_url}/json/new",
-                json={"url": url},
+                f"{self.cdp_url}/json/new?{urllib.parse.quote(url, safe='')}",
                 timeout=5,
             )
             if response.status_code != 200:
@@ -600,26 +631,36 @@ class BrowserCDPGuard:
 
     async def _connect_to_tab(self, ws_url: str):
         """连接到标签页的 WebSocket"""
+        # 按 ws_url 串行化「取缓存→关旧→建新→入缓存」：这中间跨多个 await，
+        # 两个并发调用者会各建一条连接、后者覆盖缓存并把前一条泄漏在外，
+        # 或者对已经不在缓存里的键做 del 抛 KeyError。
+        lock = self._tab_locks.setdefault(ws_url, asyncio.Lock())
         try:
-            # 如果已经存在连接，先关闭
-            if ws_url in self.ws_connections:
-                try:
-                    await self.ws_connections[ws_url].close()
-                except Exception as e:
-                    logger.error(f"关闭 WebSocket 连接失败: {e}")
-                del self.ws_connections[ws_url]
+            async with lock:
+                # 拿到锁后重新检查：并发调用者可能刚建好一条可用连接。
+                existing = self.ws_connections.get(ws_url)
+                if existing is not None:
+                    if not _ws_is_closed(existing):
+                        return existing
+                    try:
+                        await existing.close()
+                    except Exception as e:
+                        logger.error(f"关闭 WebSocket 连接失败: {e}")
+                    # 只删自己关掉的那条：await 期间缓存可能已经被换掉。
+                    if self.ws_connections.get(ws_url) is existing:
+                        del self.ws_connections[ws_url]
 
-            # 创建新连接
-            ws = await websockets.connect(
-                ws_url,
-                # ping_interval=None,  # 禁用自动ping
-                close_timeout=5,
-                max_size=None,
-            )
+                # 创建新连接
+                ws = await websockets.connect(
+                    ws_url,
+                    # ping_interval=None,  # 禁用自动ping
+                    close_timeout=5,
+                    max_size=None,
+                )
 
-            # 启用 Browser 域
-            self.ws_connections[ws_url] = ws
-            return ws
+                # 启用 Browser 域
+                self.ws_connections[ws_url] = ws
+                return ws
         except Exception as e:
             logger.error(f"连接到标签页 WebSocket 失败: {e}")
             return None
@@ -685,6 +726,12 @@ class BrowserCDPGuard:
             logger.debug(f"当前窗口状态: {current_state}")
 
             # 如果窗口不是最大化状态，则进行最大化
+            if self._custom_bounds is not None:
+                # set_screen_resolution 设了自定义宽高，自动最大化会在一个
+                # check_interval 内把它撤销。
+                logger.debug("已设置自定义窗口尺寸，跳过自动最大化")
+                return
+
             if current_state == "minimized":
                 # 恢复窗口
                 result = await self._send_cdp_command(
@@ -733,13 +780,8 @@ class BrowserCDPGuard:
 
             except Exception as e:
                 logger.error(f"监控循环出错: {e}")
-                # 清理所有连接
-                for ws in self.ws_connections.values():
-                    try:
-                        await ws.close()
-                    except Exception as e:
-                        logger.error(f"关闭 WebSocket 连接失败: {e}")
-                self.ws_connections.clear()
+                # 清理所有连接（先同步摘出快照，见 _close_all_ws）
+                await self._close_all_ws()
                 try:
                     if self.browser_process:
                         self.browser_process.terminate()
@@ -753,12 +795,11 @@ class BrowserCDPGuard:
                         self.browser_process = None
                 except Exception as e:
                     logger.error(f"停止浏览器进程失败: {e}")
-                # start() 失败时返回 False 而不是抛异常，并且已经把 running
-                # 置回 False —— 忽略返回值就等于悄悄停掉了监控：既没有浏览器
-                # 也没有人再看着它。
+                # start() 失败时返回 False 而不是抛异常。这里不能再 return：
+                # 那样整个进程以退出码 0 结束，而容器里既没有浏览器也没人看着。
+                # 保留 running 继续下一轮重试，直到有人调 stop_async()。
                 if not await self.start():
-                    logger.error("重启 Chromium 失败，监控循环退出")
-                    return
+                    logger.error(f"重启 Chromium 失败，将在 {self.check_interval}s 后重试")
 
             await asyncio.sleep(self.check_interval)
 
@@ -777,78 +818,117 @@ class BrowserCDPGuard:
         finally:
             await self.stop_async()
 
+    async def _close_all_ws(self) -> None:
+        """关闭全部缓存的 WebSocket。
+
+        必须先同步把字典摘成快照：跨 `await ws.close()` 直接迭代
+        `ws_connections.values()`，其他任务并发增删键时会抛
+        `RuntimeError: dictionary changed size during iteration`。
+        """
+        # 循环排空：关闭期间别的任务可能又塞进来一条连接。
+        while self.ws_connections:
+            connections = list(self.ws_connections.values())
+            self.ws_connections.clear()
+            for ws in connections:
+                try:
+                    await ws.close()
+                except Exception as e:
+                    logger.error(f"关闭 WebSocket 连接失败: {e}")
+
+    async def _terminate_browser_process(self) -> None:
+        """关闭并回收浏览器进程；只 kill 不 wait 会把僵尸进程留到容器 PID 耗尽。"""
+        proc = self.browser_process
+        if proc is None:
+            return
+        try:
+            try:
+                proc.terminate()
+                await asyncio.sleep(0.1)  # 给进程一些时间来终止
+                poll = getattr(proc, "poll", None)
+                exited = (poll() is not None) if callable(poll) else (proc.returncode is not None)
+                if not exited:
+                    proc.kill()
+            except Exception as e:
+                logger.error(f"停止浏览器进程失败: {e}")
+
+            # Popen.wait(timeout) 是阻塞调用，与启动重试/监控退出一致放到线程里；
+            # 若传入的是 async wait() 的 Process 接口则直接 await。超时后再强杀回收。
+            try:
+                if inspect.iscoroutinefunction(proc.wait):
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                    except TimeoutError:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                else:
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
+                    except (subprocess.TimeoutExpired, TimeoutError):
+                        proc.kill()
+                        await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
+            except Exception as e:
+                logger.error(f"回收浏览器进程失败: {e}")
+        finally:
+            self.browser_process = None
+
+    async def _teardown(self) -> None:
+        """清理连接和子进程，但不改 self.running（监控循环拿它当停止信号）。
+
+        进程回收放在 finally 里：即使关连接出了意外，也不能把 Chromium 留在
+        后台继续跑。
+        """
+        try:
+            await self._close_all_ws()
+        finally:
+            await self._terminate_browser_process()
+
     async def stop_async(self):
         """异步停止监控和浏览器"""
         self.running = False
-
-        # 关闭所有 WebSocket 连接
-        for ws in self.ws_connections.values():
-            try:
-                await ws.close()
-            except Exception as e:
-                logger.error(f"关闭 WebSocket 连接失败: {e}")
-        self.ws_connections.clear()
-
-        # 关闭并回收浏览器进程；只 kill 不 wait 会把僵尸进程留到容器 PID 耗尽。
-        proc = self.browser_process
-        if proc is not None:
-            try:
-                try:
-                    proc.terminate()
-                    await asyncio.sleep(0.1)  # 给进程一些时间来终止
-                    poll = getattr(proc, "poll", None)
-                    exited = (
-                        (poll() is not None) if callable(poll) else (proc.returncode is not None)
-                    )
-                    if not exited:
-                        proc.kill()
-                except Exception as e:
-                    logger.error(f"停止浏览器进程失败: {e}")
-
-                # Popen.wait(timeout) 是阻塞调用，与启动重试/监控退出一致放到线程里；
-                # 若传入的是 async wait() 的 Process 接口则直接 await。超时后再强杀回收。
-                try:
-                    if inspect.iscoroutinefunction(proc.wait):
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=5)
-                        except TimeoutError:
-                            proc.kill()
-                            await asyncio.wait_for(proc.wait(), timeout=5)
-                    else:
-                        try:
-                            await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
-                        except (subprocess.TimeoutExpired, TimeoutError):
-                            proc.kill()
-                            await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), timeout=6)
-                except Exception as e:
-                    logger.error(f"回收浏览器进程失败: {e}")
-            finally:
-                self.browser_process = None
+        await self._teardown()
 
         logger.info("监控已停止")
 
     def stop(self):
-        """同步停止监控和浏览器"""
+        """同步停止监控和浏览器
+
+        只能在非事件循环线程里用；异步上下文请直接 `await stop_async()`。
+        """
         self.running = False
 
         try:
-            # 获取当前事件循环
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # 如果循环正在运行，使用 run_coroutine_threadsafe
-                future = asyncio.run_coroutine_threadsafe(self.stop_async(), loop)
-                future.result(timeout=5)  # 等待停止完成
-            else:
-                # 如果循环没有运行，直接运行
-                loop.run_until_complete(self.stop_async())
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # 当前线程没有正在跑的循环，可以安全地阻塞到清理结束。
+            try:
+                asyncio.run(self.stop_async())
+            except Exception as e:
+                logger.error(f"停止时出错: {e}")
+                self._force_kill_browser()
+            return
+
+        # 当前线程就是事件循环线程：在这里等 stop_async() 只会把循环按住直到
+        # 超时，而被调度的清理根本轮不上跑。
+        logger.error("stop() 不能从事件循环线程调用，请改用 await stop_async()")
+        self._force_kill_browser()
+
+    def _force_kill_browser(self) -> None:
+        """同步兜底的强杀，并 wait 回收，不留僵尸。"""
+        proc = self.browser_process
+        if proc is None:
+            return
+        try:
+            proc.kill()
         except Exception as e:
-            logger.error(f"停止时出错: {e}")
-            # 强制停止进程
-            if self.browser_process:
-                self.browser_process.kill()
+            logger.error(f"强制停止浏览器进程失败: {e}")
+        with contextlib.suppress(Exception):
+            proc.wait(5)
+        self.browser_process = None
 
     async def set_screen_resolution(self, width: int, height: int):
         """通过 CDP 协议设置浏览器视窗大小"""
+        if width <= 0 or height <= 0:
+            raise ValueError(f"分辨率必须为正数: {width}x{height}")
         tabs = await self.get_cdp_tabs()
         tab_info = next((tab for tab in tabs if tab["type"] == "page"), None)
         if not tab_info:
@@ -882,7 +962,7 @@ class BrowserCDPGuard:
             raise ValueError("无法获取窗口ID")
 
         # 设置窗口大小
-        await self._send_cdp_command(
+        result = await self._send_cdp_command(
             ws,
             "Browser.setWindowBounds",
             {
@@ -890,6 +970,11 @@ class BrowserCDPGuard:
                 "bounds": {"width": width, "height": height, "windowState": "normal"},
             },
         )
+        # 成功时 setWindowBounds 返回 {}，失败/超时才是 None，不能用真假判断。
+        if result is None:
+            raise RuntimeError("设置窗口大小失败 (Browser.setWindowBounds)")
+        # 记住自定义尺寸：监控循环据此跳过自动最大化，重启后也会重新应用。
+        self._custom_bounds = (width, height)
 
 
 def wait_for_display(display=None, timeout=60):
@@ -903,6 +988,7 @@ def wait_for_display(display=None, timeout=60):
     while time.time() - start_time < timeout:
         try:
             import subprocess
+
             result = subprocess.run(
                 ["xdotool", "getdisplaygeometry"],
                 env={**os.environ, "DISPLAY": display},
@@ -933,9 +1019,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Wait for X11 display server to be ready",
     )
-    parser.add_argument(
-        "--monitor", action="store_true", help="Start browser monitoring"
-    )
+    parser.add_argument("--monitor", action="store_true", help="Start browser monitoring")
     parser.add_argument(
         "--display",
         type=str,
@@ -951,6 +1035,13 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    _configure_logging()
+
+    if args.display:
+        # Chromium 子进程、Playwright 和其余 xdotool 调用都继承 os.environ；
+        # 只把 --display 交给探测的 xdotool 会让探测和真正的浏览器分处两个显示号。
+        os.environ["DISPLAY"] = args.display
+
     if args.wait_display:
         success = wait_for_display(display=args.display, timeout=args.timeout)
         if not success:
@@ -959,21 +1050,28 @@ if __name__ == "__main__":
 
     if args.monitor:
 
-        async def run_monitor():
+        async def run_monitor() -> bool:
             if os.getenv("USE_CDP", "false").lower() == "true":
                 browser_guard = BrowserCDPGuard()
             else:
                 browser_guard = BrowserGuard()
 
-            await browser_guard.start()
+            # CDP 版 start() 用 False（而不是抛异常）表示失败。
+            if await browser_guard.start() is False:
+                logger.error("浏览器启动失败，监控未启动")
+                return False
             await browser_guard.start_monitoring()
+            return True
 
         import asyncio
 
         try:
-            asyncio.run(run_monitor())
+            ok = asyncio.run(run_monitor())
         except KeyboardInterrupt:
             logger.info("Monitoring stopped by user")
         except Exception as e:
             logger.error(f"Monitoring error: {e}")
             sys.exit(1)
+        else:
+            if not ok:
+                sys.exit(1)
