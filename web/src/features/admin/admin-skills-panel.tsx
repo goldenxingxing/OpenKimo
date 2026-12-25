@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import i18n from "@/i18n";
 import {
   bulkSkillAction,
   deleteSkill,
@@ -136,26 +137,37 @@ export function AdminSkillsPanel() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [usage, setUsage] = useState<SkillUsageReport | null>(null);
+  // The range the stored report was requested for, so a report can never be
+  // rendered under a different range.
+  const [usageDays, setUsageDays] = useState<number | null>(null);
   const [usageLoading, setUsageLoading] = useState(true);
   const [usageError, setUsageError] = useState<string | null>(null);
   const [days, setDays] = useState<number>(30);
   const [sortMode, setSortMode] = useState<SkillSortMode>("most-used");
   const usageRequestRef = useRef(0);
+  const skillsRequestRef = useRef(0);
 
   useEffect(() => {
     writeExpandedCategories(expandedCategories);
   }, [expandedCategories]);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const requestId = skillsRequestRef.current + 1;
+    skillsRequestRef.current = requestId;
     try {
-      setSkills(await listSkills());
+      const result = await listSkills();
+      // A stale response must never overwrite a newer list.
+      if (requestId !== skillsRequestRef.current) return;
+      setSkills(result);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("toasts.loadFailed"));
+      if (requestId !== skillsRequestRef.current) return;
+      toast.error(error instanceof Error ? error.message : i18n.t("skills:toasts.loadFailed"));
     } finally {
-      setLoading(false);
+      // Only the newest request owns the initial placeholder; background reloads
+      // keep the cards mounted so focus and scroll position survive.
+      if (requestId === skillsRequestRef.current) setLoading(false);
     }
-  }, [t]);
+  }, []);
 
   const loadUsage = useCallback(async () => {
     const requestId = usageRequestRef.current + 1;
@@ -166,6 +178,7 @@ export function AdminSkillsPanel() {
       const report = await getSkillUsage(days);
       if (requestId !== usageRequestRef.current) return;
       setUsage(report);
+      setUsageDays(days);
     } catch (error) {
       if (requestId !== usageRequestRef.current) return;
       // Deliberately an inline banner rather than toast.error (the convention
@@ -192,7 +205,11 @@ export function AdminSkillsPanel() {
     loadUsage().catch(() => undefined);
   }, [load, loadUsage]);
 
-  const usageByName = useMemo(() => indexUsage(usage), [usage]);
+  // Stats only belong to the range actually selected: a failed or in-flight
+  // request must not present the previous range's numbers as the current one.
+  const usageReport = usage && usageDays === days ? usage : null;
+
+  const usageByName = useMemo(() => indexUsage(usageReport), [usageReport]);
   const orderedSkills = useMemo(
     () => sortSkills(skills, usageByName, sortMode),
     [skills, usageByName, sortMode],
@@ -206,12 +223,13 @@ export function AdminSkillsPanel() {
         : [{ id: "other" as const, skills: orderedSkills }],
     [orderedSkills, sortMode],
   );
-  const topSkills = useMemo(() => (usage?.skills ?? []).slice(0, 10), [usage]);
+  const topSkills = useMemo(() => (usageReport?.skills ?? []).slice(0, 10), [usageReport]);
   const maxCount = topSkills[0]?.count ?? 0;
   const orphaned = useMemo(
-    () => (usage?.skills ?? []).filter((s) => !s.installed),
-    [usage],
+    () => (usageReport?.skills ?? []).filter((s) => !s.installed),
+    [usageReport],
   );
+  const isMutating = busy !== null || bulkBusy !== null;
 
   const runAction = useCallback(
     async (skill: ManagedSkill, action: "enable" | "disable" | "restore") => {
@@ -236,10 +254,16 @@ export function AdminSkillsPanel() {
     async (group: SkillGroup, action: SkillBulkAction) => {
       const names = bulkTargets(group.skills, action).map((skill) => skill.name);
       if (names.length === 0) return;
+      // Share the single mutation lock so bulk and single-skill writes cannot
+      // interleave, whichever buttons happen to be enabled.
+      if (busyRef.current !== null) return;
+      busyRef.current = `bulk:${group.id}`;
       setBulkBusy(group.id);
       try {
         const result = await bulkSkillAction(names, action);
-        // The response carries the refreshed list, so no reload round-trip.
+        // The response carries the refreshed list, so no reload round-trip;
+        // invalidate any in-flight reload so it cannot overwrite it.
+        skillsRequestRef.current += 1;
         setSkills(result.skills);
         if (action === "delete") await loadUsage();
         setBulkDeleteTarget(null);
@@ -255,6 +279,7 @@ export function AdminSkillsPanel() {
       } catch (error) {
         toast.error(error instanceof Error ? error.message : t(BULK_KEYS[action].failed));
       } finally {
+        busyRef.current = null;
         setBulkBusy(null);
       }
     },
@@ -380,7 +405,7 @@ export function AdminSkillsPanel() {
     }
   }, [load, replaceFile, t]);
 
-  const totals = usage?.totals;
+  const totals = usageReport?.totals;
 
   // Only the category view has sections to fold; every other sort mode renders
   // one unlabelled group, which is always open.
@@ -455,7 +480,7 @@ export function AdminSkillsPanel() {
             {stats && count > 0 && (
               <UsageSparkline
                 values={stats.daily.slice(-14)}
-                labels={usage?.dates.slice(-14)}
+                labels={usageReport?.dates.slice(-14)}
                 className="h-5 w-20 shrink-0"
                 ariaLabel={t("card.recentUsage", { name: skill.name })}
               />
@@ -474,7 +499,7 @@ export function AdminSkillsPanel() {
             {needsDependencies && skill.dependencies?.installable && !skill.deleted && (
               <Button
                 size="sm"
-                disabled={busy !== null}
+                disabled={isMutating}
                 onClick={() => installDependencies(skill)}
               >
                 {busy === skill.name ? (
@@ -489,7 +514,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy !== null}
+                disabled={isMutating}
                 onClick={() => beginEdit(skill)}
               >
                 <FilePenLine className="mr-1 size-3.5" />
@@ -500,7 +525,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy !== null}
+                disabled={isMutating}
                 onClick={() => runAction(skill, skill.enabled ? "disable" : "enable")}
               >
                 {skill.enabled ? t("card.disable") : t("card.enable")}
@@ -510,7 +535,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy !== null}
+                disabled={isMutating}
                 onClick={() => runAction(skill, "restore")}
               >
                 <RotateCcw className="mr-1 size-3.5" />
@@ -521,7 +546,7 @@ export function AdminSkillsPanel() {
               <Button
                 variant="destructive"
                 size="sm"
-                disabled={busy !== null}
+                disabled={isMutating}
                 onClick={() => setDeleteTarget(skill)}
               >
                 <Trash2 className="mr-1 size-3.5" />
@@ -543,7 +568,7 @@ export function AdminSkillsPanel() {
         <div className="flex items-center gap-2">
           <h3 className="text-sm font-semibold">{t("usage.title")}</h3>
           {usageLoading && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
-          {usage?.scanned.truncated && (
+          {usageReport?.scanned.truncated && (
             <Badge variant="outline" title={t("usage.partialTitle")}>
               {t("usage.partial")}
             </Badge>
@@ -582,7 +607,9 @@ export function AdminSkillsPanel() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold">{formatCount(totals?.invocations ?? 0)}</p>
+            <p className="text-3xl font-bold">
+              {usageReport ? formatCount(totals?.invocations ?? 0) : "\u2014"}
+            </p>
           </CardContent>
         </Card>
         <Card>
@@ -592,7 +619,9 @@ export function AdminSkillsPanel() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold">{totals?.distinct_skills ?? 0}</p>
+            <p className="text-3xl font-bold">
+              {usageReport ? (totals?.distinct_skills ?? 0) : "\u2014"}
+            </p>
           </CardContent>
         </Card>
         <Card>
@@ -602,7 +631,9 @@ export function AdminSkillsPanel() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold">{totals?.distinct_sessions ?? 0}</p>
+            <p className="text-3xl font-bold">
+              {usageReport ? (totals?.distinct_sessions ?? 0) : "\u2014"}
+            </p>
           </CardContent>
         </Card>
         <Card>
@@ -615,7 +646,9 @@ export function AdminSkillsPanel() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold">{totals?.slash_invocations ?? 0}</p>
+            <p className="text-3xl font-bold">
+              {usageReport ? (totals?.slash_invocations ?? 0) : "\u2014"}
+            </p>
           </CardContent>
         </Card>
       </div>
@@ -629,14 +662,14 @@ export function AdminSkillsPanel() {
           </CardHeader>
           <CardContent className="flex flex-col gap-1">
             <UsageSparkline
-              values={usage?.daily ?? []}
-              labels={usage?.dates}
+              values={usageReport?.daily ?? []}
+              labels={usageReport?.dates}
               className="h-16"
               ariaLabel={t("usage.dailyInvocationsAria")}
             />
             <div className="flex justify-between text-xs text-muted-foreground">
-              <span>{usage?.dates[0] ?? ""}</span>
-              <span>{usage?.dates[usage.dates.length - 1] ?? ""}</span>
+              <span>{usageReport?.dates[0] ?? ""}</span>
+              <span>{usageReport?.dates[usageReport.dates.length - 1] ?? ""}</span>
             </div>
           </CardContent>
         </Card>
@@ -716,13 +749,13 @@ export function AdminSkillsPanel() {
       {/* Skill management                                                  */}
       {/* ---------------------------------------------------------------- */}
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" onClick={refreshAll}>
+        <Button variant="outline" size="sm" onClick={refreshAll} disabled={isMutating}>
           <RefreshCw className="mr-2 size-4" />
           {t("manage.refresh")}
         </Button>
         <Button
           size="sm"
-          disabled={busy !== null}
+          disabled={isMutating}
           onClick={() => fileInput.current?.click()}
         >
           {busy === "__upload__" ? (
@@ -848,7 +881,7 @@ export function AdminSkillsPanel() {
                               action === "delete" &&
                                 "text-destructive hover:text-destructive",
                             )}
-                            disabled={bulkBusy !== null || affected === 0}
+                            disabled={isMutating || affected === 0}
                             title={t(BULK_KEYS[action].title, {
                               count: affected,
                               category: label,
@@ -903,7 +936,13 @@ export function AdminSkillsPanel() {
         </DialogContent>
       </Dialog>
 
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && busy !== null) return;
+          if (!open) setDeleteTarget(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -912,9 +951,14 @@ export function AdminSkillsPanel() {
             <AlertDialogDescription>{t("dialogs.deleteDescription")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t("dialogs.cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={busy !== null}>{t("dialogs.cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => deleteTarget && remove(deleteTarget)}
+              disabled={busy !== null}
+              onClick={(event) => {
+                // Keep the dialog open until `remove` settles.
+                event.preventDefault();
+                if (deleteTarget) remove(deleteTarget).catch(() => undefined);
+              }}
             >
               {t("dialogs.delete")}
             </AlertDialogAction>
@@ -924,7 +968,10 @@ export function AdminSkillsPanel() {
 
       <AlertDialog
         open={bulkDeleteTarget !== null}
-        onOpenChange={(open) => !open && setBulkDeleteTarget(null)}
+        onOpenChange={(open) => {
+          if (!open && bulkBusy !== null) return;
+          if (!open) setBulkDeleteTarget(null);
+        }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -944,9 +991,13 @@ export function AdminSkillsPanel() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t("dialogs.cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={bulkBusy !== null}>{t("dialogs.cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => bulkDeleteTarget && runBulk(bulkDeleteTarget, "delete")}
+              disabled={bulkBusy !== null}
+              onClick={(event) => {
+                event.preventDefault();
+                if (bulkDeleteTarget) runBulk(bulkDeleteTarget, "delete").catch(() => undefined);
+              }}
             >
               {t("dialogs.deleteAll")}
             </AlertDialogAction>
@@ -954,7 +1005,13 @@ export function AdminSkillsPanel() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={replaceFile !== null} onOpenChange={(open) => !open && setReplaceFile(null)}>
+      <AlertDialog
+        open={replaceFile !== null}
+        onOpenChange={(open) => {
+          if (!open && busy !== null) return;
+          if (!open) setReplaceFile(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("dialogs.replaceTitle")}</AlertDialogTitle>
@@ -963,8 +1020,16 @@ export function AdminSkillsPanel() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t("dialogs.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={replace}>{t("dialogs.replace")}</AlertDialogAction>
+            <AlertDialogCancel disabled={busy !== null}>{t("dialogs.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busy !== null}
+              onClick={(event) => {
+                event.preventDefault();
+                replace().catch(() => undefined);
+              }}
+            >
+              {t("dialogs.replace")}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

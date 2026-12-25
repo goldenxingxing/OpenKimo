@@ -22,11 +22,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
 from kimo_cli.web.im.feishu_api import FeishuAPI
+
+logger = logging.getLogger(__name__)
 
 # base64 超过该长度（约 1.9MB 原图）不内联，改存盘。
 _MAX_B64_INLINE = 2_500_000
@@ -112,6 +115,14 @@ class MessageParser:
                     await self._handle_image(
                         message_id, str(seg.get("image_key", "")), parts, text_bits
                     )
+                elif tag == "media":
+                    await self._handle_attachment(
+                        message_id,
+                        str(seg.get("file_key", "")),
+                        str(seg.get("file_name", "")) or "video.mp4",
+                        parts,
+                        text_bits,
+                    )
             # 顶层 files 附件（新结构，视频/文件都在这里）——核心修复
             for f in content.get("files") or []:
                 if not isinstance(f, dict):
@@ -129,6 +140,10 @@ class MessageParser:
         text = "\n".join(t for t in text_bits if t and t.strip()).strip()
         if text:
             parts.insert(0, {"type": "text", "text": text})
+        elif not parts:
+            # Never hand the adapter an empty user_input: it would drop the
+            # message silently with no reply and no model turn.
+            parts.append({"type": "text", "text": "[收到一条空消息或暂不支持的内容]"})
         return parts
 
     # ------------------------------------------------------------------ #
@@ -157,7 +172,8 @@ class MessageParser:
                     t = str(seg.get("text", ""))
                     line += f"{t}({href})" if href else t
                 elif tag == "at":
-                    line += str(seg.get("name", ""))
+                    mention = seg.get("user_name") or seg.get("name") or seg.get("user_id") or ""
+                    line += str(mention)
             if line.strip():
                 text_bits.append(line)
 
@@ -171,7 +187,12 @@ class MessageParser:
     ) -> None:
         if not image_key:
             return
-        data = await self.api.download_message_resource(message_id, image_key, "image")
+        try:
+            data = await self.api.download_message_resource(message_id, image_key, "image")
+        except Exception as exc:  # noqa: BLE001 - network boundary per attachment
+            logger.warning("image download failed for %s: %s", image_key, exc)
+            text_bits.append("[图片下载失败]")
+            return
         if not data:
             text_bits.append("[图片下载失败]")
             return
@@ -186,7 +207,12 @@ class MessageParser:
             )
         else:
             suffix = _IMAGE_MIME_SUFFIXES.get(mime, ".jpg")
-            path = await asyncio.to_thread(self._save, data, f"image{suffix}")
+            try:
+                path = await asyncio.to_thread(self._save, data, f"image{suffix}")
+            except OSError as exc:
+                logger.warning("image save failed: %s", exc)
+                text_bits.append("[图片保存失败]")
+                return
             text_bits.append(
                 f"[用户发送了一张图片，已保存到: {path}，请用 ReadMediaFile 工具查看内容]"
             )
@@ -201,11 +227,21 @@ class MessageParser:
     ) -> None:
         if not file_key:
             return
-        data = await self.api.download_message_resource(message_id, file_key, "file")
+        try:
+            data = await self.api.download_message_resource(message_id, file_key, "file")
+        except Exception as exc:  # noqa: BLE001 - network boundary per attachment
+            logger.warning("attachment download failed for %s: %s", file_key, exc)
+            text_bits.append(f"[附件 {file_name} 下载失败]")
+            return
         if not data:
             text_bits.append(f"[附件 {file_name} 下载失败]")
             return
-        path = await asyncio.to_thread(self._save, data, file_name)
+        try:
+            path = await asyncio.to_thread(self._save, data, file_name)
+        except OSError as exc:
+            logger.warning("attachment save failed for %s: %s", file_name, exc)
+            text_bits.append(f"[附件 {file_name} 保存失败]")
+            return
         suffix = Path(file_name).suffix.lower()
         if suffix in _VIDEO_SUFFIXES:
             text_bits.append(
@@ -221,7 +257,13 @@ class MessageParser:
             )
 
     def _save(self, data: bytes, name: str) -> str:
-        safe = "".join(c for c in name if c.isalnum() or c in ".-_")[:60] or "file"
+        cleaned = "".join(c for c in name if c.isalnum() or c in ".-_") or "file"
+        # Truncate only the stem so the extension survives length capping.
+        suffix = Path(cleaned).suffix[:12]
+        stem = cleaned[: -len(suffix)] if suffix else cleaned
+        if not stem:
+            stem = "file"
+        safe = f"{stem[: max(1, 60 - len(suffix))]}{suffix}"
         path = self.media_dir / f"{uuid.uuid4().hex[:8]}_{safe}"
         path.write_bytes(data)
         return str(path)

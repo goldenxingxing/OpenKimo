@@ -78,12 +78,30 @@ def _normalize_markdown_blocks(text: str) -> str:
     out_lines: list[str] = []
     i = 0
     line_no = 1
+    open_quote: str | None = None
 
     while i < len(lines):
         line = lines[i]
-        prefix, suffix = _split_unquoted_once(line, ":")
+        if open_quote is not None:
+            # Inside a multi-line quoted label: never a markdown block starter.
+            out_lines.append(line)
+            open_quote = _quote_state_after(line, open_quote)
+            i += 1
+            line_no += 1
+            continue
+
+        code_line = _strip_unquoted_comment(line)
+        # Comment-only lines are documentation, not `: |md` block starters.
+        if not code_line.strip() or code_line.lstrip().startswith("#"):
+            out_lines.append(line)
+            i += 1
+            line_no += 1
+            continue
+
+        prefix, suffix = _split_unquoted_once(code_line, ":")
         if suffix is None:
             out_lines.append(line)
+            open_quote = _quote_state_after(line, None)
             i += 1
             line_no += 1
             continue
@@ -92,6 +110,7 @@ def _normalize_markdown_blocks(text: str) -> str:
         # Only treat `: |md` as a markdown block starter.
         if not _BLOCK_TAG_RE.fullmatch(suffix_clean):
             out_lines.append(line)
+            open_quote = _quote_state_after(line, None)
             i += 1
             line_no += 1
             continue
@@ -129,25 +148,64 @@ def _normalize_markdown_blocks(text: str) -> str:
     return "\n".join(out_lines)
 
 
+def _at_quote_boundary(prev: str) -> bool:
+    """Whether a quote after ``prev`` may open a quoted string.
+
+    An apostrophe inside an unquoted label (``user's input``) follows a word
+    character and is plain text, not a string delimiter.
+    """
+    return not (prev.isalnum() or prev in "_-")
+
+
+def _quote_state_after(line: str, state: str | None) -> str | None:
+    """Return the quote character left open at the end of one physical line."""
+    escape = False
+    prev = ""
+    for ch in line:
+        if state is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == state:
+                state = None
+            prev = ch
+            continue
+        if ch == "#":
+            break
+        if ch in {"'", '"'} and _at_quote_boundary(prev):
+            state = ch
+        prev = ch
+    return state
+
+
 def _strip_unquoted_comment(text: str) -> str:
     in_single = False
     in_double = False
     escape = False
+    prev = ""
     for idx, ch in enumerate(text):
         if escape:
             escape = False
+            prev = ch
             continue
         if ch == "\\" and (in_single or in_double):
             escape = True
+            prev = ch
             continue
         if ch == "'" and not in_double:
-            in_single = not in_single
+            if in_single or _at_quote_boundary(prev):
+                in_single = not in_single
+            prev = ch
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            if in_double or _at_quote_boundary(prev):
+                in_double = not in_double
+            prev = ch
             continue
         if ch == "#" and not in_single and not in_double:
             return text[:idx]
+        prev = ch
     return text
 
 
@@ -230,10 +288,15 @@ def _iter_top_level_statements(text: str) -> Iterable[tuple[int, str]]:
             if ch == "}" and brace_depth == 0:
                 raise FlowParseError(_line_error(line_no, "Unmatched '}'"))
 
-        if ch == "'" and not in_double and not escape:
-            in_single = not in_single
-        elif ch == '"' and not in_single and not escape:
-            in_double = not in_double
+        # Container interiors are opaque: quotes inside `{ ... }` must not
+        # affect brace counting.  A quote only opens at a token boundary so
+        # apostrophes in unquoted labels stay literal.
+        if brace_depth == 0 and not escape:
+            prev_ch = text[i - 1] if i > 0 else ""
+            if ch == "'" and not in_double and (in_single or _at_quote_boundary(prev_ch)):
+                in_single = not in_single
+            elif ch == '"' and not in_single and (in_double or _at_quote_boundary(prev_ch)):
+                in_double = not in_double
 
         if escape:
             escape = False
@@ -284,8 +347,6 @@ def _parse_edge_statement(
         node_id = _parse_node_id(part, line_no, allow_inline_label=False)
         node_ids.append(node_id)
 
-    if any(_is_property_path(node_id) for node_id in node_ids):
-        return
     if len(node_ids) < 2:
         raise FlowParseError(_line_error(line_no, "Edge must have at least two nodes"))
 
@@ -351,6 +412,8 @@ def _parse_quoted_label(text: str, line_no: int) -> str:
     while i < len(text):
         ch = text[i]
         if escape:
+            if ch not in {"\\", quote}:
+                buf.append("\\")
             buf.append(ch)
             escape = False
             i += 1
@@ -384,13 +447,14 @@ def _split_on_token(text: str, token: str) -> list[str]:
             i += len(token)
             continue
         ch = text[i]
+        prev = text[i - 1] if i > 0 else ""
         if escape:
             escape = False
         elif ch == "\\" and (in_single or in_double):
             escape = True
-        elif ch == "'" and not in_double:
+        elif ch == "'" and not in_double and (in_single or _at_quote_boundary(prev)):
             in_single = not in_single
-        elif ch == '"' and not in_single:
+        elif ch == '"' and not in_single and (in_double or _at_quote_boundary(prev)):
             in_double = not in_double
         buf.append(ch)
         i += 1
@@ -405,21 +469,29 @@ def _split_unquoted_once(text: str, token: str) -> tuple[str, str | None]:
     in_single = False
     in_double = False
     escape = False
+    prev = ""
     for idx, ch in enumerate(text):
         if escape:
             escape = False
+            prev = ch
             continue
         if ch == "\\" and (in_single or in_double):
             escape = True
+            prev = ch
             continue
         if ch == "'" and not in_double:
-            in_single = not in_single
+            if in_single or _at_quote_boundary(prev):
+                in_single = not in_single
+            prev = ch
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            if in_double or _at_quote_boundary(prev):
+                in_double = not in_double
+            prev = ch
             continue
         if ch == token and not in_single and not in_double:
             return text[:idx].strip(), text[idx + 1 :].strip()
+        prev = ch
     return text.strip(), None
 
 
@@ -449,6 +521,8 @@ def _add_node(
         return node
 
     if existing.node == node:
+        if explicit and not existing.explicit:
+            nodes[node_id] = _NodeDef(node=node, explicit=True)
         return existing.node
 
     if not explicit and existing.explicit:

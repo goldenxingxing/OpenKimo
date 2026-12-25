@@ -42,6 +42,7 @@ ProducerRole = Literal["root", "subagent"]
 _MAX_UNRESOLVED_CHECKPOINTS = 16
 _MAX_BATCH_CHECKPOINTS = 4
 _MAX_CHECKPOINT_EVIDENCE = 8
+_MAX_RETRIEVAL_RESULT_REFS = 16
 _MAX_CHECKPOINT_SUMMARY_BYTES = 1024
 _MAX_BATCH_BYTES = 6 * 1024
 _MAX_RENDERED_SOURCES = 8
@@ -260,6 +261,7 @@ class WikiTurnCoordinator:
         self._checkpoint_by_key: dict[str, str] = {}
         self._grants: dict[str, WikiAdmissionGrant] = {}
         self._last_retrieval_outcome: str | None = None
+        self._last_retrieval_refs: tuple[tuple[str, int, str], ...] = ()
 
     @property
     def unresolved_count(self) -> int:
@@ -289,6 +291,8 @@ class WikiTurnCoordinator:
             self._require_open()
             if not outcome or len(outcome.encode("utf-8")) > 64:
                 raise WikiTriggerRejected("invalid retrieval outcome")
+            if len(result_refs) > _MAX_RETRIEVAL_RESULT_REFS:
+                raise WikiTriggerRejected("too many retrieval result references")
             for path, revision, result_hash in result_refs:
                 try:
                     validate_relative_source_path(path)
@@ -296,9 +300,12 @@ class WikiTurnCoordinator:
                     raise WikiTriggerRejected("unsafe retrieval path") from exc
                 if type(revision) is not int or revision < 0 or not _is_sha256(result_hash):
                     raise WikiTriggerRejected("invalid retrieval result reference")
-            self._last_retrieval_outcome = outcome
+            # Validate everything before mutating state so a rejected call leaves
+            # the coordinator untouched.
             if result_refs:
                 self._require_active_turn()
+            self._last_retrieval_outcome = outcome
+            self._last_retrieval_refs = tuple(result_refs)
 
     async def begin_turn(self, raw_text: str, normalized_text: str) -> RootTurn:
         async with self._locked():
@@ -333,7 +340,9 @@ class WikiTurnCoordinator:
                 observation.source_class,
                 observation.request_hash,
                 observation.result_hash,
+                str(len(logical_paths)),
                 *logical_paths,
+                str(len(source_refs)),
                 *(_source_key(source) for source in source_refs),
                 str(observation.reliable),
                 str(observation.stable_snapshot),
@@ -481,6 +490,7 @@ class WikiTurnCoordinator:
         set — fails closed to ``None`` and leaves the turn untouched.
         """
         async with self._locked():
+            known_evidence_ids = frozenset(self._evidence)
             try:
                 self._require_open()
                 if not agent_id or type(run_generation) is not int or run_generation < 0:
@@ -526,6 +536,9 @@ class WikiTurnCoordinator:
                     run_generation=run_generation,
                 )
             except WikiTriggerRejected:
+                # Nothing from a rejected result may stay behind: drop every
+                # observation this call added so the turn is truly untouched.
+                self._discard_evidence_since(known_evidence_ids)
                 self._safe_track("wiki_trigger_subagent_result_rejected")
                 return None
             self._safe_track(
@@ -533,6 +546,14 @@ class WikiTurnCoordinator:
                 delivered_from_task=task_id is not None,
             )
             return checkpoint
+
+    def _discard_evidence_since(self, known_evidence_ids: frozenset[str]) -> None:
+        """Roll back evidence records added after ``known_evidence_ids``."""
+        for evidence_id in [eid for eid in self._evidence if eid not in known_evidence_ids]:
+            self._evidence.pop(evidence_id, None)
+        for key, evidence_id in list(self._evidence_by_key.items()):
+            if evidence_id not in self._evidence:
+                self._evidence_by_key.pop(key, None)
 
     async def attach_root_evidence_to_equivalent_subagent(
         self,
@@ -759,14 +780,14 @@ class WikiTurnCoordinator:
             if not source_keys:
                 return GrantReservation(reason="no_source")
             checkpoint = self._checkpoints.get(checkpoint_id)
+            if checkpoint_id in self._grants:
+                return GrantReservation(reason="already_granted")
             if (
                 checkpoint is None
                 or checkpoint.state != "pending"
                 or checkpoint.root_turn_id != self._active_root_turn_id
             ):
                 return GrantReservation(reason="not_open")
-            if checkpoint_id in self._grants:
-                return GrantReservation(reason="already_granted")
             if not source_keys <= verified_source_keys:
                 return GrantReservation(reason="unverified_source")
 
@@ -790,8 +811,16 @@ class WikiTurnCoordinator:
                 reliable_source = source_keys <= admitted_keys
             else:
                 high_value = True
-                stable = any(record.stable_snapshot for record in evidence)
-                reliable_source = bool(evidence) and all(record.reliable for record in evidence)
+                # Only the evidence that actually backs the claimed sources
+                # may decide stability/reliability; unrelated evidence attached
+                # to the same checkpoint must not admit or refuse a candidate.
+                backing = [
+                    record
+                    for record in evidence
+                    if any(_source_key(source) in source_keys for source in record.source_refs)
+                ]
+                stable = any(record.stable_snapshot for record in backing)
+                reliable_source = bool(backing) and all(record.reliable for record in backing)
             grounded = bool(source_keys) and source_keys <= admitted_keys
             if not grounded:
                 return GrantReservation(reason="unobserved_source")
@@ -972,7 +1001,10 @@ class WikiTurnCoordinator:
         The loop must terminate, so an uncooperative model costs at most one
         extra completion and then the opportunity is dropped — never a write.
         """
-        stale = await self._pending_where(lambda checkpoint: checkpoint.delivery_count >= 2)
+        stale = await self._pending_where(
+            lambda checkpoint: checkpoint.delivery_count >= 2,
+            limit=None,
+        )
         for checkpoint in stale:
             await self.discard(checkpoint.checkpoint_id, reason)
         return tuple(checkpoint.checkpoint_id for checkpoint in stale)
@@ -980,6 +1012,8 @@ class WikiTurnCoordinator:
     async def _pending_where(
         self,
         predicate: Callable[[WikiCheckpoint], bool],
+        *,
+        limit: int | None = _MAX_BATCH_CHECKPOINTS,
     ) -> tuple[WikiCheckpoint, ...]:
         async with self._locked():
             root_turn_id = self._active_root_turn_id
@@ -996,7 +1030,7 @@ class WikiTurnCoordinator:
                     checkpoint.created_at,
                 )
             )
-            return tuple(matching[:_MAX_BATCH_CHECKPOINTS])
+            return tuple(matching if limit is None else matching[:limit])
 
     async def render_checkpoints(self, checkpoints: Sequence[WikiCheckpoint]) -> str:
         """Render specific checkpoints the same managed way a batch is rendered."""

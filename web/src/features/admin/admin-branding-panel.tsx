@@ -13,6 +13,7 @@ import {
   type BrandingConfig,
 } from "@/lib/api/apis/BrandingApi";
 import { BRANDING_DEFAULTS } from "@/hooks/useBranding";
+import { kimoCliVersion } from "@/lib/version";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -39,6 +40,10 @@ type FormState = {
 };
 
 const DATA_URL_MIME_PREFIX = /^data:[^;]*;/;
+
+// Same rule the branding API enforces on `logo_url`.
+const LOGO_URL_MAX_LENGTH = 2048;
+const LOGO_URL_PATTERN = /^https?:\/\//;
 
 const EMPTY_FORM: FormState = {
   brand_name: "",
@@ -110,29 +115,42 @@ export function AdminBrandingPanel() {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [savedForm, setSavedForm] = useState<FormState>(EMPTY_FORM);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [showResetDialog, setShowResetDialog] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
 
   const logoInputRef = useRef<HTMLInputElement>(null);
   const faviconInputRef = useRef<HTMLInputElement>(null);
+  const loadRequestRef = useRef(0);
+  const savingRef = useRef(false);
+  const resettingRef = useRef(false);
 
   const loadBranding = useCallback(async () => {
+    const requestId = loadRequestRef.current + 1;
+    loadRequestRef.current = requestId;
     setIsLoading(true);
     try {
       const data = await getAdminBranding();
+      if (requestId !== loadRequestRef.current) return;
       const formData = configToForm(data);
       setForm(formData);
       setSavedForm(formData);
+      setLoadError(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("branding.loadFailed"));
+      if (requestId !== loadRequestRef.current) return;
+      const message = err instanceof Error ? err.message : i18n.t("admin:branding.loadFailed");
+      setLoadError(message);
+      toast.error(message);
     } finally {
-      setIsLoading(false);
+      if (requestId === loadRequestRef.current) setIsLoading(false);
     }
-  }, [t]);
+  }, []);
 
+  // Load once on mount. `loadBranding` is stable, so a language change no
+  // longer re-runs it and resets the form.
   useEffect(() => {
-    loadBranding();
+    loadBranding().catch(() => undefined);
   }, [loadBranding]);
 
   const hasChanges =
@@ -143,7 +161,16 @@ export function AdminBrandingPanel() {
     form.logo !== savedForm.logo ||
     form.favicon !== savedForm.favicon;
 
+  const busy = isSaving || isResetting;
+
   const handleSave = useCallback(async () => {
+    if (savingRef.current || resettingRef.current) return;
+    const trimmedLogoUrl = form.logo_url.trim();
+    if (trimmedLogoUrl && !LOGO_URL_PATTERN.test(trimmedLogoUrl)) {
+      toast.error(i18n.t("admin:mcp.formErrors.urlScheme"));
+      return;
+    }
+    savingRef.current = true;
     setIsSaving(true);
     try {
       const payload: Partial<BrandingConfig> = {
@@ -163,11 +190,14 @@ export function AdminBrandingPanel() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("branding.saveFailed"));
     } finally {
+      savingRef.current = false;
       setIsSaving(false);
     }
   }, [form, t]);
 
   const handleReset = useCallback(async () => {
+    if (resettingRef.current || savingRef.current) return;
+    resettingRef.current = true;
     setIsResetting(true);
     try {
       await resetBranding();
@@ -178,6 +208,7 @@ export function AdminBrandingPanel() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("branding.resetFailed"));
     } finally {
+      resettingRef.current = false;
       setIsResetting(false);
       setShowResetDialog(false);
     }
@@ -190,13 +221,27 @@ export function AdminBrandingPanel() {
   const previewLogo = form.logo ?? BRANDING_DEFAULTS.logo;
   const previewFavicon = form.favicon ?? BRANDING_DEFAULTS.favicon;
   const previewName = form.brand_name || BRANDING_DEFAULTS.brand_name;
-  const previewVersion = form.version || "0.0.0";
+  const previewVersion = form.version || kimoCliVersion;
 
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-16 text-muted-foreground gap-2">
         <Loader2 className="animate-spin size-4" />
         {t("branding.loading")}
+      </div>
+    );
+  }
+
+  // Never render an editable form before the saved state is known: saving an
+  // empty form would clear every stored branding setting.
+  if (loadError) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-16">
+        <p className="text-sm text-destructive">{loadError}</p>
+        <Button variant="outline" className="gap-2" onClick={() => loadBranding().catch(() => undefined)}>
+          <RotateCcw className="size-4" />
+          {t("common:actions.retry")}
+        </Button>
       </div>
     );
   }
@@ -255,6 +300,7 @@ export function AdminBrandingPanel() {
                   variant="outline"
                   size="sm"
                   className="gap-2"
+                  disabled={busy}
                   onClick={() => logoInputRef.current?.click()}
                 >
                   <Upload className="size-3.5" />
@@ -265,6 +311,7 @@ export function AdminBrandingPanel() {
                     variant="ghost"
                     size="sm"
                     className="gap-2 text-muted-foreground"
+                    disabled={busy}
                     onClick={() => updateField("logo", null)}
                   >
                     <RotateCcw className="size-3.5" />
@@ -281,6 +328,7 @@ export function AdminBrandingPanel() {
               type="file"
               accept="image/png,image/svg+xml,image/jpeg"
               className="hidden"
+              disabled={busy}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) {
@@ -322,6 +370,7 @@ export function AdminBrandingPanel() {
                   variant="outline"
                   size="sm"
                   className="gap-2"
+                  disabled={busy}
                   onClick={() => faviconInputRef.current?.click()}
                 >
                   <Upload className="size-3.5" />
@@ -332,6 +381,7 @@ export function AdminBrandingPanel() {
                     variant="ghost"
                     size="sm"
                     className="gap-2 text-muted-foreground"
+                    disabled={busy}
                     onClick={() => updateField("favicon", null)}
                   >
                     <RotateCcw className="size-3.5" />
@@ -348,6 +398,7 @@ export function AdminBrandingPanel() {
               type="file"
               accept=".ico,image/x-icon,image/vnd.microsoft.icon,image/png,image/svg+xml"
               className="hidden"
+              disabled={busy}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) {
@@ -396,6 +447,7 @@ export function AdminBrandingPanel() {
               placeholder={BRANDING_DEFAULTS.brand_name}
               value={form.brand_name}
               maxLength={30}
+              disabled={busy}
               onChange={(e) => updateField("brand_name", e.target.value)}
             />
           </div>
@@ -415,6 +467,7 @@ export function AdminBrandingPanel() {
               placeholder={t("branding.versionPlaceholder")}
               value={form.version}
               maxLength={20}
+              disabled={busy}
               onChange={(e) => updateField("version", e.target.value)}
             />
           </div>
@@ -434,6 +487,7 @@ export function AdminBrandingPanel() {
               placeholder={BRANDING_DEFAULTS.page_title}
               value={form.page_title}
               maxLength={60}
+              disabled={busy}
               onChange={(e) => updateField("page_title", e.target.value)}
             />
           </div>
@@ -447,6 +501,8 @@ export function AdminBrandingPanel() {
               type="url"
               placeholder={BRANDING_DEFAULTS.logo_url}
               value={form.logo_url}
+              maxLength={LOGO_URL_MAX_LENGTH}
+              disabled={busy}
               onChange={(e) => updateField("logo_url", e.target.value)}
             />
             <p className="text-xs text-muted-foreground">
@@ -460,7 +516,7 @@ export function AdminBrandingPanel() {
       <div className="flex items-center gap-3">
         <Button
           onClick={handleSave}
-          disabled={!hasChanges || isSaving}
+          disabled={!hasChanges || busy}
           className="gap-2"
         >
           {isSaving ? (
@@ -472,6 +528,7 @@ export function AdminBrandingPanel() {
         <Button
           variant="outline"
           onClick={() => setShowResetDialog(true)}
+          disabled={busy}
           className="gap-2"
         >
           <RotateCcw className="size-4" />
@@ -480,7 +537,13 @@ export function AdminBrandingPanel() {
       </div>
 
       {/* Reset Confirmation Dialog */}
-      <AlertDialog open={showResetDialog} onOpenChange={setShowResetDialog}>
+      <AlertDialog
+        open={showResetDialog}
+        onOpenChange={(open) => {
+          if (isResetting) return;
+          setShowResetDialog(open);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("branding.resetTitle")}</AlertDialogTitle>
@@ -493,7 +556,11 @@ export function AdminBrandingPanel() {
             <AlertDialogAction
               className="bg-destructive text-white hover:bg-destructive/90"
               disabled={isResetting}
-              onClick={handleReset}
+              onClick={(event) => {
+                // Keep the dialog open until the DELETE request settles.
+                event.preventDefault();
+                handleReset().catch(() => undefined);
+              }}
             >
               {isResetting ? (
                 <><Loader2 className="animate-spin size-4" />{t("actions.resetting")}</>
