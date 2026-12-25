@@ -136,7 +136,9 @@ async def test_c1342_cleanup_pops_resolved_but_leaked_requests() -> None:
     request = _question_request("q1")
     request._future = asyncio.get_running_loop().create_future()
     request._future.cancel()
-    assert request.resolved is True
+    # A cancelled future is *not* resolved (C2130: only a real answer counts), but
+    # stale-request cleanup still drops it once the turn is over.
+    assert request.resolved is False
     server._pending_requests["q1"] = request
 
     server._cleanup_stale_pending_requests()
