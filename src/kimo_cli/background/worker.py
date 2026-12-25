@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ import psutil
 from kimo_cli.utils.logging import logger
 from kimo_cli.utils.subprocess_env import get_clean_env
 
-from .models import TaskControl
+from .models import TaskControl, TaskRuntime, is_terminal_status
 from .store import BackgroundTaskStore
 
 _PROCESS_WAIT_TIMEOUT_S = 5.0
@@ -207,6 +208,26 @@ async def _cancel_helper_tasks(tasks: tuple[asyncio.Task[Any] | None, ...]) -> N
             )
 
 
+async def _await_protected(awaitable: Awaitable[Any]) -> Any:
+    """Await ``awaitable`` to completion even if this task is cancelled.
+
+    Process cleanup and the terminal runtime write must run to the end: a
+    CancelledError delivered while they are in flight (e.g. a second cancel or
+    event-loop shutdown) would otherwise abandon the child process and leave
+    the task stuck in a non-terminal state. The work runs in its own task and
+    is re-awaited across cancellations; the caller re-raises its own
+    cancellation after this returns.
+    """
+    task = asyncio.ensure_future(awaitable)
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                raise
+            continue
+
+
 async def run_background_task_worker(
     task_dir: Path,
     *,
@@ -220,31 +241,42 @@ async def run_background_task_worker(
     task_id = task_dir.name
     store = BackgroundTaskStore(task_dir.parent)
     spec = store.read_spec(task_id)
-    runtime = store.read_runtime(task_id)
+    started_at = time.time()
 
-    runtime.status = "starting"
-    runtime.worker_pid = os.getpid()
-    runtime.started_at = time.time()
-    runtime.heartbeat_at = runtime.started_at
-    runtime.updated_at = runtime.started_at
-    store.write_runtime(task_id, runtime)
+    def _mark_starting(current: TaskRuntime) -> TaskRuntime:
+        current.status = "starting"
+        current.worker_pid = os.getpid()
+        current.started_at = started_at
+        current.heartbeat_at = started_at
+        current.updated_at = started_at
+        return current
+
+    store.update_runtime(task_id, _mark_starting)
 
     control = store.read_control(task_id)
     if control.kill_requested_at is not None:
-        runtime.status = "killed"
-        runtime.interrupted = True
-        runtime.finished_at = time.time()
-        runtime.updated_at = runtime.finished_at
-        runtime.failure_reason = control.kill_reason or "Killed before command start"
-        store.write_runtime(task_id, runtime)
+
+        def _mark_killed_before_start(current: TaskRuntime) -> TaskRuntime:
+            current.status = "killed"
+            current.interrupted = True
+            current.finished_at = time.time()
+            current.updated_at = current.finished_at
+            current.failure_reason = control.kill_reason or "Killed before command start"
+            return current
+
+        store.update_runtime(task_id, _mark_killed_before_start)
         return
 
     if spec.command is None or spec.shell_path is None or spec.cwd is None:
-        runtime.status = "failed"
-        runtime.finished_at = time.time()
-        runtime.updated_at = runtime.finished_at
-        runtime.failure_reason = "Task spec is incomplete for bash worker"
-        store.write_runtime(task_id, runtime)
+
+        def _mark_incomplete(current: TaskRuntime) -> TaskRuntime:
+            current.status = "failed"
+            current.finished_at = time.time()
+            current.updated_at = current.finished_at
+            current.failure_reason = "Task spec is incomplete for bash worker"
+            return current
+
+        store.update_runtime(task_id, _mark_incomplete)
         return
 
     process: asyncio.subprocess.Process | None = None
@@ -253,87 +285,120 @@ async def run_background_task_worker(
     process_wait_task: asyncio.Task[int] | None = None
     control_task: asyncio.Task[None] | None = None
     heartbeat_task: asyncio.Task[None] | None = None
+    teardown_task: asyncio.Task[None] | None = None
     stop_event = asyncio.Event()
     kill_sent_at: float | None = None
     timed_out = False
     timeout_reason: str | None = None
 
     async def _heartbeat_loop() -> None:
-        nonlocal timed_out, timeout_reason
+        nonlocal timed_out, timeout_reason, teardown_task
         # Baseline snapshot taken at the first tick; never warn on the first tick.
         prev: _GroupActivity | None = None
         while not stop_event.is_set():
             await asyncio.sleep(heartbeat_interval_ms / 1000)
-            current = store.read_runtime(task_id)
-            if current.finished_at is not None:
+            snapshot = store.read_runtime(task_id)
+            if snapshot.finished_at is not None:
                 return
-            if _heartbeat_snapshot_missing(current):
+            if _heartbeat_snapshot_missing(snapshot):
                 logger.warning(
                     "Background runtime for {task} unreadable; skipping heartbeat",
                     task=task_id,
                 )
                 continue
             now = time.time()
-            current.heartbeat_at = now
-            current.updated_at = now
 
-            pgid = current.child_pgid if os.name != "nt" else None
+            pgid = snapshot.child_pgid if os.name != "nt" else None
             activity = await asyncio.to_thread(
                 _sample_group_activity,
                 pgid=pgid,
-                child_pid=current.child_pid,
-                output_fd=output_file.fileno() if output_file is not None else None,
+                child_pid=snapshot.child_pid,
+                output_fd=_output_fileno(output_file),
             )
-            if prev is None:
-                current.last_progress_at = now
-            else:
-                progressed = (
-                    activity.cpu_total > prev.cpu_total + 1e-6
-                    or activity.io_bytes > prev.io_bytes
-                    or activity.out_bytes > prev.out_bytes
-                    or activity.child_count != prev.child_count
-                )
-                if progressed:
+            should_kill = False
+            idle_s = 0.0
+
+            def _apply_heartbeat(
+                current: TaskRuntime,
+                *,
+                now: float = now,
+                activity: _GroupActivity = activity,
+                prev: _GroupActivity | None = prev,
+            ) -> TaskRuntime:
+                nonlocal should_kill, idle_s
+                current.heartbeat_at = now
+                current.updated_at = now
+                if prev is None:
                     current.last_progress_at = now
-                    # Progress resumed: allow a future stall to warn again.
-                    current.stalled_at = None
-                    current.stall_diagnostics = None
+                else:
+                    progressed = (
+                        activity.cpu_total > prev.cpu_total + 1e-6
+                        or activity.io_bytes > prev.io_bytes
+                        or activity.out_bytes > prev.out_bytes
+                        or activity.child_count != prev.child_count
+                    )
+                    if progressed:
+                        current.last_progress_at = now
+                        # Progress resumed: allow a future stall to warn again.
+                        current.stalled_at = None
+                        current.stall_diagnostics = None
 
-            if activity.alive:
-                current.last_cpu_total = activity.cpu_total
-                current.last_io_bytes = activity.io_bytes
-                current.last_out_bytes = activity.out_bytes
-                current.last_child_count = activity.child_count
+                if activity.alive:
+                    current.last_cpu_total = activity.cpu_total
+                    current.last_io_bytes = activity.io_bytes
+                    current.last_out_bytes = activity.out_bytes
+                    current.last_child_count = activity.child_count
 
-            last_progress = current.last_progress_at or current.started_at or now
-            idle_s = max(0.0, now - last_progress)
-            if activity.alive and idle_s >= stall_warn_s and current.stalled_at is None:
-                current.stalled_at = now
-                current.stall_diagnostics = {
-                    "idle_s": round(idle_s, 1),
-                    "elapsed_s": round(now - (current.started_at or now), 1),
-                    "last_progress_at": last_progress,
-                    "process_states": list(activity.states),
-                    "cpu_total_s": round(activity.cpu_total, 2),
-                    "io_bytes": activity.io_bytes,
-                    "out_bytes": activity.out_bytes,
-                    "child_count": activity.child_count,
-                    "log_tail": _read_log_tail(output_path),
-                }
+                last_progress = current.last_progress_at or current.started_at or now
+                idle_s = max(0.0, now - last_progress)
+                if activity.alive and idle_s >= stall_warn_s and current.stalled_at is None:
+                    current.stalled_at = now
+                    current.stall_diagnostics = {
+                        "idle_s": round(idle_s, 1),
+                        "elapsed_s": round(now - (current.started_at or now), 1),
+                        "last_progress_at": last_progress,
+                        "process_states": list(activity.states),
+                        "cpu_total_s": round(activity.cpu_total, 2),
+                        "io_bytes": activity.io_bytes,
+                        "out_bytes": activity.out_bytes,
+                        "child_count": activity.child_count,
+                        "log_tail": _read_log_tail(output_path),
+                    }
+                if (
+                    activity.alive
+                    and idle_s >= stall_kill_s
+                    and process is not None
+                    and process.returncode is None
+                ):
+                    should_kill = True
+                return current
 
             # Heartbeats repeat for the whole task lifetime; skip fsync and keep
-            # slow filesystem operations off the process-supervision loop.
-            await asyncio.to_thread(store.write_runtime, task_id, current, fsync=False)
+            # slow filesystem operations off the process-supervision loop. The
+            # read-modify-write happens under the store lock (update_runtime) so
+            # it cannot clobber a concurrent reset_watchdog/terminal write.
+            updated = await asyncio.to_thread(
+                store.update_runtime, task_id, _apply_heartbeat, fsync=False
+            )
+            if updated is None:
+                refreshed = store.read_runtime(task_id)
+                if refreshed.finished_at is not None or is_terminal_status(refreshed.status):
+                    return
+                # Unreadable runtime: keep heartbeating without writing.
+                continue
             prev = activity
 
-            if activity.alive and idle_s >= stall_kill_s and process is not None:
-                if process.returncode is None:
-                    timed_out = True
-                    timeout_reason = (
-                        f"No progress for {int(idle_s)}s; terminated by "
-                        f"no-progress watchdog after {stall_kill_s:.0f}s"
-                    )
-                    await _cleanup_process()
+            if should_kill:
+                timed_out = True
+                timeout_reason = (
+                    f"No progress for {int(idle_s)}s; terminated by "
+                    f"no-progress watchdog after {stall_kill_s:.0f}s"
+                )
+                if teardown_task is None:
+                    # Supervisor-hosted teardown: the leader exiting cancels
+                    # this helper, which must not cut the SIGTERM→SIGKILL
+                    # escalation for its descendants.
+                    teardown_task = asyncio.create_task(_cleanup_process())
                 # Do NOT return here: a clean heartbeat completion trips
                 # _raise_helper_failure and the task is then published as a
                 # generic "heartbeat helper stopped unexpectedly" failure,
@@ -426,13 +491,18 @@ async def run_background_task_worker(
             args = (spec.shell_path, "-c", command)
             process = await asyncio.create_subprocess_exec(*args, **spawn_kwargs)
 
-            runtime = store.read_runtime(task_id)
-            runtime.status = "running"
-            runtime.child_pid = process.pid
-            runtime.child_pgid = process.pid if os.name != "nt" else None
-            runtime.updated_at = time.time()
-            runtime.heartbeat_at = runtime.updated_at
-            store.write_runtime(task_id, runtime)
+            running_at = time.time()
+            child_pid = process.pid
+
+            def _mark_running(current: TaskRuntime) -> TaskRuntime:
+                current.status = "running"
+                current.child_pid = child_pid
+                current.child_pgid = child_pid if os.name != "nt" else None
+                current.updated_at = running_at
+                current.heartbeat_at = running_at
+                return current
+
+            store.update_runtime(task_id, _mark_running)
 
             process_wait_task = asyncio.create_task(process.wait())
             heartbeat_task = asyncio.create_task(_heartbeat_loop())
@@ -450,6 +520,13 @@ async def run_background_task_worker(
                 raise RuntimeError("Background worker supervisor stopped without a process")
             returncode = await process_wait_task
 
+            # Converge a stall-initiated teardown before publishing terminal
+            # state: the leader may exit while the SIGTERM→SIGKILL escalation
+            # for its descendants is still in flight, and this path has no kill
+            # control request for the cleanup below to trigger.
+            if teardown_task is not None:
+                await _await_protected(teardown_task)
+
             # The leader can exit between a kill request and helper escalation.
             # Reap its remaining process group before publishing a terminal state.
             control = store.read_control(task_id)
@@ -457,27 +534,47 @@ async def run_background_task_worker(
                 await _cleanup_process(force=control.force)
                 returncode = process.returncode
     except asyncio.CancelledError:
-        await _cleanup_process()
-        runtime = store.read_runtime(task_id)
-        runtime.status = "killed"
-        runtime.interrupted = True
-        runtime.finished_at = time.time()
-        runtime.updated_at = runtime.finished_at
-        runtime.heartbeat_at = runtime.finished_at
-        runtime.exit_code = process.returncode if process is not None else None
-        runtime.failure_reason = "Worker cancelled"
-        store.write_runtime(task_id, runtime)
+
+        async def _finalize_cancelled() -> None:
+            await _cleanup_process()
+            finished_at = time.time()
+            exit_code = process.returncode if process is not None else None
+
+            def _apply_cancelled(current: TaskRuntime) -> TaskRuntime:
+                current.status = "killed"
+                current.interrupted = True
+                current.finished_at = finished_at
+                current.updated_at = finished_at
+                current.heartbeat_at = finished_at
+                current.exit_code = exit_code
+                current.failure_reason = "Worker cancelled"
+                return current
+
+            await asyncio.to_thread(store.update_runtime, task_id, _apply_cancelled)
+
+        # Shielded: a second cancellation must not cut cleanup or the terminal
+        # write, which would strand the child and leave the task non-terminal.
+        await _await_protected(_finalize_cancelled())
         raise
     except Exception as exc:
-        await _cleanup_process(force=True)
-        logger.exception("Background task worker failed")
-        runtime = store.read_runtime(task_id)
-        runtime.status = "failed"
-        runtime.interrupted = True
-        runtime.finished_at = time.time()
-        runtime.updated_at = runtime.finished_at
-        runtime.failure_reason = str(exc)
-        store.write_runtime(task_id, runtime)
+        error = exc
+
+        async def _finalize_failed() -> None:
+            await _cleanup_process(force=True)
+            logger.exception("Background task worker failed")
+            finished_at = time.time()
+
+            def _apply_failed(current: TaskRuntime) -> TaskRuntime:
+                current.status = "failed"
+                current.interrupted = True
+                current.finished_at = finished_at
+                current.updated_at = finished_at
+                current.failure_reason = str(error)
+                return current
+
+            await asyncio.to_thread(store.update_runtime, task_id, _apply_failed)
+
+        await _await_protected(_finalize_failed())
         return
     finally:
         stop_event.set()
@@ -485,26 +582,34 @@ async def run_background_task_worker(
         if process_wait_task is not None and not process_wait_task.done():
             process_wait_task.cancel()
             await _cancel_helper_tasks((process_wait_task,))
+        if teardown_task is not None and not teardown_task.done():
+            # Cancelled/error paths must not leave a stall teardown running
+            # unsupervised, nor abort its SIGKILL escalation.
+            await _await_protected(asyncio.gather(teardown_task, return_exceptions=True))
 
-    runtime = store.read_runtime(task_id)
     control = store.read_control(task_id)
-    runtime.finished_at = time.time()
-    runtime.updated_at = runtime.finished_at
-    runtime.exit_code = returncode
-    runtime.heartbeat_at = runtime.finished_at
-    if timed_out:
-        runtime.status = "failed"
-        runtime.interrupted = True
-        runtime.timed_out = True
-        runtime.failure_reason = timeout_reason
-    elif control.kill_requested_at is not None:
-        runtime.status = "killed"
-        runtime.interrupted = True
-        runtime.failure_reason = control.kill_reason or "Killed"
-    elif returncode == 0:
-        runtime.status = "completed"
-        runtime.failure_reason = None
-    else:
-        runtime.status = "failed"
-        runtime.failure_reason = f"Command failed with exit code {returncode}"
-    store.write_runtime(task_id, runtime)
+    finished_at = time.time()
+
+    def _apply_final(current: TaskRuntime) -> TaskRuntime:
+        current.finished_at = finished_at
+        current.updated_at = finished_at
+        current.exit_code = returncode
+        current.heartbeat_at = finished_at
+        if timed_out:
+            current.status = "failed"
+            current.interrupted = True
+            current.timed_out = True
+            current.failure_reason = timeout_reason
+        elif control.kill_requested_at is not None:
+            current.status = "killed"
+            current.interrupted = True
+            current.failure_reason = control.kill_reason or "Killed"
+        elif returncode == 0:
+            current.status = "completed"
+            current.failure_reason = None
+        else:
+            current.status = "failed"
+            current.failure_reason = f"Command failed with exit code {returncode}"
+        return current
+
+    await _await_protected(asyncio.to_thread(store.update_runtime, task_id, _apply_final))

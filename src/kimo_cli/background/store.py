@@ -207,25 +207,39 @@ class BackgroundTaskStore:
         freshly read state and returns the new state (or ``None`` to skip the
         write). Returns the written state, or ``None`` when nothing was written
         (terminal task or a skipped mutation).
+
+        An unreadable runtime is treated as empty so a terminal mutation can
+        still replace it (e.g. marking a corrupt task ``lost``), mirroring
+        ``write_runtime``; non-terminal mutations over an unreadable file are
+        refused.
         """
         with self._runtime_lock(task_id):
             path = self.runtime_path(task_id)
+            unreadable = False
             if path.exists():
                 try:
                     current = TaskRuntime.model_validate_json(path.read_text(encoding="utf-8"))
                 except (OSError, ValidationError, ValueError, UnicodeDecodeError) as exc:
                     logger.warning(
-                        "Skipping runtime update for unreadable task {task_id}: {error}",
+                        "Treating unreadable runtime for task {task_id} as empty: {error}",
                         task_id=task_id,
                         error=exc,
                     )
-                    return None
+                    current = TaskRuntime(updated_at=0)
+                    unreadable = True
             else:
                 current = TaskRuntime()
             if is_terminal_status(current.status):
                 return None
             updated = mutator(current)
             if updated is None:
+                return None
+            if unreadable and not is_terminal_status(updated.status):
+                logger.warning(
+                    "Refusing to overwrite unreadable task runtime with a non-terminal "
+                    "snapshot for task {task_id}",
+                    task_id=task_id,
+                )
                 return None
             self._write_runtime_under_lock(task_id, updated, fsync=fsync)
             return updated

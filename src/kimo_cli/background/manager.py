@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 from .ids import generate_task_id
 from .models import (
+    TaskControl,
     TaskOutputChunk,
     TaskRuntime,
     TaskSpec,
@@ -278,27 +279,31 @@ class BackgroundTaskManager:
 
         track("background_task_created")
 
-        runtime = self._store.read_runtime(task_id)
         task_dir = self._store.task_dir(task_id)
         try:
             worker_pid = self._launch_worker(task_dir)
         except Exception as exc:
-            runtime.status = "failed"
-            runtime.failure_reason = f"Failed to launch worker: {exc}"
-            runtime.finished_at = time.time()
-            runtime.updated_at = runtime.finished_at
-            self._store.write_runtime(task_id, runtime)
+            self._mark_task_failed(task_id, f"Failed to launch worker: {exc}")
             raise
 
-        runtime = self._store.read_runtime(task_id)
-        if runtime.finished_at is None and (
-            runtime.status == "created"
-            or (runtime.status == "starting" and runtime.worker_pid is None)
-        ):
+        started = time.time()
+
+        def _mark_starting(runtime: TaskRuntime) -> TaskRuntime | None:
+            if runtime.finished_at is not None:
+                return None
+            if not (
+                runtime.status == "created"
+                or (runtime.status == "starting" and runtime.worker_pid is None)
+            ):
+                return None
             runtime.status = "starting"
             runtime.worker_pid = worker_pid
-            runtime.updated_at = time.time()
-            self._store.write_runtime(task_id, runtime)
+            runtime.updated_at = started
+            return runtime
+
+        # Under the runtime lock: a fast worker may already have published its
+        # pid/heartbeat/terminal state before this write lands.
+        self._store.update_runtime(task_id, _mark_starting)
         return self._store.merged_view(task_id)
 
     def create_agent_task(
@@ -346,10 +351,14 @@ class BackgroundTaskManager:
             notify_on_terminal=notify_on_terminal,
         )
         self._store.create_task(spec)
-        runtime = self._store.read_runtime(task_id)
-        runtime.status = "starting"
-        runtime.updated_at = time.time()
-        self._store.write_runtime(task_id, runtime)
+        started = time.time()
+
+        def _mark_starting(runtime: TaskRuntime) -> TaskRuntime:
+            runtime.status = "starting"
+            runtime.updated_at = started
+            return runtime
+
+        self._store.update_runtime(task_id, _mark_starting)
         task = asyncio.create_task(
             BackgroundAgentRunner(
                 runtime=self._runtime,
@@ -692,12 +701,15 @@ class BackgroundTaskManager:
             if view.spec.kind == "agent":
                 if view.spec.id in self._live_agent_tasks:
                     continue
-                runtime = view.runtime.model_copy()
-                runtime.finished_at = now
-                runtime.updated_at = now
-                runtime.status = "lost"
-                runtime.failure_reason = "In-process background agent is no longer running"
-                self._store.write_runtime(view.spec.id, runtime)
+
+                def _mark_lost(runtime: TaskRuntime) -> TaskRuntime:
+                    runtime.finished_at = now
+                    runtime.updated_at = now
+                    runtime.status = "lost"
+                    runtime.failure_reason = "In-process background agent is no longer running"
+                    return runtime
+
+                self._update_runtime(view.spec.id, _mark_lost)
                 agent_id = (view.spec.kind_payload or {}).get("agent_id")
                 if (
                     isinstance(agent_id, str)
@@ -745,21 +757,25 @@ class BackgroundTaskManager:
                 )
                 continue
 
-            runtime = fresh_runtime.model_copy()
-            runtime.finished_at = now
-            runtime.updated_at = now
-            if view.control.kill_requested_at is not None:
-                runtime.status = "killed"
-                runtime.interrupted = True
-                runtime.failure_reason = view.control.kill_reason or "Killed during recovery"
-            else:
-                runtime.status = "lost"
-                runtime.failure_reason = (
-                    "Background worker never heartbeat after startup"
-                    if fresh_runtime.heartbeat_at is None
-                    else "Background worker heartbeat expired"
-                )
-            self._store.write_runtime(view.spec.id, runtime)
+            control = view.control
+
+            def _mark_stale(runtime: TaskRuntime, *, control: TaskControl = control) -> TaskRuntime:
+                runtime.finished_at = now
+                runtime.updated_at = now
+                if control.kill_requested_at is not None:
+                    runtime.status = "killed"
+                    runtime.interrupted = True
+                    runtime.failure_reason = control.kill_reason or "Killed during recovery"
+                else:
+                    runtime.status = "lost"
+                    runtime.failure_reason = (
+                        "Background worker never heartbeat after startup"
+                        if runtime.heartbeat_at is None
+                        else "Background worker heartbeat expired"
+                    )
+                return runtime
+
+            self._update_runtime(view.spec.id, _mark_stale)
 
     def reconcile(self, *, limit: int | None = None) -> list[str]:
         self.recover()
@@ -960,18 +976,18 @@ class BackgroundTaskManager:
     ) -> TaskRuntime | None:
         """Atomically re-read, mutate and write runtime under the store lock.
 
-        Reading outside ``write_runtime``'s lock loses concurrent heartbeat/stall
-        updates written between our read and write. Holding ``_runtime_lock``
-        across read-modify-write closes that window; ``write_runtime`` is told
-        the lock is already held so it does not re-acquire non-reentrant flock.
+        Delegates to ``BackgroundTaskStore.update_runtime`` so the read and the
+        write happen in one locked section; reading outside the lock loses
+        concurrent heartbeat/stall updates written between read and write.
+        Returns the written state, or ``None`` when the task was terminal (or
+        unreadable) and nothing was written.
         """
-        with self._store._runtime_lock(task_id):
-            runtime = self._store.read_runtime(task_id)
-            if is_terminal_status(runtime.status):
-                return None
+
+        def _apply(runtime: TaskRuntime) -> TaskRuntime:
             mutator(runtime)
-            self._store.write_runtime(task_id, runtime, _lock_held=True)
             return runtime
+
+        return self._store.update_runtime(task_id, _apply)
 
     def _mark_task_running(self, task_id: str) -> None:
         def _apply(runtime: TaskRuntime) -> None:

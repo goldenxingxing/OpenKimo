@@ -370,7 +370,7 @@ async def test_heartbeat_failure_immediately_cleans_process_tree(
     pid_file = tmp_path / "heartbeat-failure-child.pid"
     spec = _worker_spec_with_sigterm_ignoring_child(runtime, "b-helperfail", pid_file)
     store.create_task(spec)
-    original_write_runtime = BackgroundTaskStore.write_runtime
+    original_write_under_lock = BackgroundTaskStore._write_runtime_under_lock
     failed = False
 
     def fail_first_heartbeat(self, task_id, task_runtime, *, fsync=True):
@@ -381,9 +381,9 @@ async def test_heartbeat_failure_immediately_cleans_process_tree(
         if not fsync and task_runtime.status == "running" and not failed and pid_file.exists():
             failed = True
             raise OSError("heartbeat disk failed")
-        original_write_runtime(self, task_id, task_runtime, fsync=fsync)
+        original_write_under_lock(self, task_id, task_runtime, fsync=fsync)
 
-    monkeypatch.setattr(BackgroundTaskStore, "write_runtime", fail_first_heartbeat)
+    monkeypatch.setattr(BackgroundTaskStore, "_write_runtime_under_lock", fail_first_heartbeat)
     child_pid: int | None = None
     try:
         await asyncio.wait_for(
