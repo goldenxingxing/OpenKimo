@@ -55,7 +55,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 
 from kimo_cli import logger
 from kimo_cli.analytics.wire_scan import WIRE_FILENAME, iter_session_dirs, iter_wire_events
@@ -260,10 +260,20 @@ def _classify_source(roots: set[tuple[str, ...]], known: _KnownRoots) -> str:
 # --------------------------------------------------------------------------
 
 _COUNTERS = ("read", "slash", "flow", "error", "resource")
+_BILLABLE_COUNTERS = ("read", "slash")
+"""Counters that make up the headline count. Errors and resource reads are
+facets of one invocation, never an invocation of their own."""
+
+_Val = TypeVar("_Val")
 
 
 def _new_day() -> dict[str, int]:
     return dict.fromkeys(_COUNTERS, 0)
+
+
+def _union_by_day(target: dict[str, set[_Val]], source: dict[str, set[_Val]]) -> None:
+    for day, items in source.items():
+        target.setdefault(day, set()).update(items)
 
 
 @dataclass
@@ -271,7 +281,10 @@ class _Agg:
     """Per-skill accumulator.
 
     Every counter lives in ``daily`` keyed by ``YYYY-MM-DD`` so that windowing
-    is an exact sum over in-window days, never a rescale.
+    is an exact sum over in-window days, never a rescale. The metadata the
+    report renders — first/last use, sessions, users, paths and roots — is kept
+    per day for the same reason: a window must not inherit a timestamp, a path
+    or a session from a day it excludes.
     """
 
     daily: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -280,14 +293,48 @@ class _Agg:
 
     Kept per-day for the same reason as ``daily``: windowing stays an exact sum.
     """
-    first_used: float | None = None
-    last_used: float | None = None
-    sessions: set[str] = field(default_factory=set)
-    users: set[str] = field(default_factory=set)
-    paths: set[str] = field(default_factory=set)
-    roots: set[tuple[str, ...]] = field(default_factory=set)
+    first_by_day: dict[str, float] = field(default_factory=dict)
+    last_by_day: dict[str, float] = field(default_factory=dict)
+    sessions_by_day: dict[str, set[str]] = field(default_factory=dict)
+    users_by_day: dict[str, set[str]] = field(default_factory=dict)
+    paths_by_day: dict[str, set[str]] = field(default_factory=dict)
+    roots_by_day: dict[str, set[tuple[str, ...]]] = field(default_factory=dict)
 
-    def bump(self, counter: str, ts: float, *, day: str, origin: str | None = None) -> None:
+    # ---- metadata views, folded over the days this aggregate holds --------
+
+    @property
+    def first_used(self) -> float | None:
+        return min(self.first_by_day.values(), default=None)
+
+    @property
+    def last_used(self) -> float | None:
+        return max(self.last_by_day.values(), default=None)
+
+    @property
+    def sessions(self) -> set[str]:
+        return set().union(*self.sessions_by_day.values())
+
+    @property
+    def users(self) -> set[str]:
+        return set().union(*self.users_by_day.values())
+
+    @property
+    def paths(self) -> set[str]:
+        return set().union(*self.paths_by_day.values())
+
+    @property
+    def roots(self) -> set[tuple[str, ...]]:
+        return set().union(*self.roots_by_day.values())
+
+    def bump(
+        self,
+        counter: str,
+        ts: float,
+        *,
+        day: str,
+        origin: str | None = None,
+        session: str | None = None,
+    ) -> None:
         bucket = self.daily.get(day)
         if bucket is None:
             bucket = _new_day()
@@ -295,14 +342,33 @@ class _Agg:
         bucket[counter] += 1
         # Only the two counters that make up the headline count are attributed;
         # errors and resource reads would double-count the same invocation.
-        if origin is not None and counter in ("read", "slash"):
+        if counter not in _BILLABLE_COUNTERS:
+            return
+        if origin is not None:
             by_origin = self.origins.setdefault(day, {})
             by_origin[origin] = by_origin.get(origin, 0) + 1
+        if session is not None:
+            self.sessions_by_day.setdefault(day, set()).add(session)
+        # Only invocations carry the time range: an error or a resource read is
+        # a facet of an invocation and must not stretch first/last use past it.
         if ts > 0:
-            if self.first_used is None or ts < self.first_used:
-                self.first_used = ts
-            if self.last_used is None or ts > self.last_used:
-                self.last_used = ts
+            first = self.first_by_day.get(day)
+            if first is None or ts < first:
+                self.first_by_day[day] = ts
+            last = self.last_by_day.get(day)
+            if last is None or ts > last:
+                self.last_by_day[day] = ts
+
+    def note_path(self, day: str, path: str, root: tuple[str, ...] | None) -> None:
+        """Record the file read that day and the skills root it sits under."""
+        self.paths_by_day.setdefault(day, set()).add(path)
+        if root is not None:
+            self.roots_by_day.setdefault(day, set()).add(root)
+
+    def add_user(self, user: str) -> None:
+        """Attribute every day this (already windowed) aggregate holds to *user*."""
+        for day in self.daily:
+            self.users_by_day.setdefault(day, set()).add(user)
 
     def total(self, counter: str) -> int:
         return sum(d[counter] for d in self.daily.values())
@@ -326,20 +392,27 @@ class _Agg:
             target = self.origins.setdefault(day, {})
             for origin, count in by_origin.items():
                 target[origin] = target.get(origin, 0) + count
-        self.sessions |= other.sessions
-        self.users |= other.users
-        self.paths |= other.paths
-        self.roots |= other.roots
-        for ts in (other.first_used, other.last_used):
-            if ts is None:
-                continue
-            if self.first_used is None or ts < self.first_used:
-                self.first_used = ts
-            if self.last_used is None or ts > self.last_used:
-                self.last_used = ts
+        for day, ts in other.first_by_day.items():
+            mine = self.first_by_day.get(day)
+            if mine is None or ts < mine:
+                self.first_by_day[day] = ts
+        for day, ts in other.last_by_day.items():
+            mine = self.last_by_day.get(day)
+            if mine is None or ts > mine:
+                self.last_by_day[day] = ts
+        _union_by_day(self.sessions_by_day, other.sessions_by_day)
+        _union_by_day(self.users_by_day, other.users_by_day)
+        _union_by_day(self.paths_by_day, other.paths_by_day)
+        _union_by_day(self.roots_by_day, other.roots_by_day)
 
     def clipped(self, keep_days: set[str]) -> _Agg | None:
-        """Return a copy restricted to *keep_days*, or ``None`` if empty."""
+        """Return a copy restricted to *keep_days*, or ``None`` if empty.
+
+        Metadata is clipped with the counters: first/last use, sessions, users,
+        paths and roots from an excluded day would otherwise report use outside
+        the dates the dashboard shows, or a session/path that never touched the
+        skill inside the window.
+        """
         kept = {d: dict(b) for d, b in self.daily.items() if d in keep_days}
         # Only invocations (reads + slash commands) justify a row: a day whose
         # only hits are error/resource counts would render a 0-invocation skill.
@@ -348,12 +421,12 @@ class _Agg:
         return _Agg(
             daily=kept,
             origins={d: dict(o) for d, o in self.origins.items() if d in keep_days},
-            first_used=self.first_used,
-            last_used=self.last_used,
-            sessions=set(self.sessions),
-            users=set(self.users),
-            paths=set(self.paths),
-            roots=set(self.roots),
+            first_by_day={d: ts for d, ts in self.first_by_day.items() if d in keep_days},
+            last_by_day={d: ts for d, ts in self.last_by_day.items() if d in keep_days},
+            sessions_by_day={d: set(s) for d, s in self.sessions_by_day.items() if d in keep_days},
+            users_by_day={d: set(u) for d, u in self.users_by_day.items() if d in keep_days},
+            paths_by_day={d: set(p) for d, p in self.paths_by_day.items() if d in keep_days},
+            roots_by_day={d: set(r) for d, r in self.roots_by_day.items() if d in keep_days},
         )
 
 
@@ -431,15 +504,15 @@ def _scan_session(session_dir: Path, *, static_roots: set[tuple[str, ...]]) -> d
             if hit is not None:
                 key, kind = hit
                 agg = per_skill[key]
-                agg.bump("read", ts, day=day, origin=origin)
-                agg.sessions.add(session_id)
-                agg.paths.add(raw_path)
+                agg.bump("read", ts, day=day, origin=origin, session=session_id)
                 parts = _norm_parts(raw_path)
+                root: tuple[str, ...] | None = None
                 if kind == "skill_md" and len(parts) >= 2:
-                    agg.roots.add(parts[:-2])
+                    root = parts[:-2]
                     skill_dirs[parts[:-1]] = key
                 elif len(parts) >= 1:
-                    agg.roots.add(parts[:-1])
+                    root = parts[:-1]
+                agg.note_path(day, raw_path, root)
                 call_id = payload.get("id")
                 if isinstance(call_id, str) and call_id:
                     pending[call_id] = key
@@ -478,10 +551,9 @@ def _scan_session(session_dir: Path, *, static_roots: set[tuple[str, ...]]) -> d
             kind, name = m.group(1), m.group(2)
             agg = per_skill[name.casefold()]
             day = _date_key(ts)
-            agg.bump("slash", ts, day=day, origin=origin)
+            agg.bump("slash", ts, day=day, origin=origin, session=session_id)
             if kind == "flow":
                 agg.bump("flow", ts, day=day)
-            agg.sessions.add(session_id)
 
     return dict(per_skill)
 
@@ -651,7 +723,7 @@ def _build_skill_usage(
                 owner = _owner_id(session_dir)
                 owner_looked_up = True
             if owner:
-                windowed.users.add(owner)
+                windowed.add_user(owner)
                 user_counts[owner] += windowed.total("read") + windowed.total("slash")
             totals_by_skill[key].merge(windowed)
 

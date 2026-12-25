@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from uuid import uuid4
@@ -664,6 +665,20 @@ def _reap_orphan_listener(port: int) -> None:
             time.sleep(0.2)
 
 
+@dataclass(frozen=True)
+class _SpawnPlan:
+    """What ``_prepare_spawn`` resolved before the supervisor lock is taken.
+
+    ``refusal`` is set when preparation already concluded that no child should
+    be spawned; its keys are the extra fields published with CRASHED.
+    """
+
+    env: dict[str, str]
+    port: int
+    host: str
+    refusal: dict[str, object] | None = None
+
+
 class UvicornSupervisor:
     """Owns the uvicorn child process; thread-safe controls."""
 
@@ -675,6 +690,13 @@ class UvicornSupervisor:
         self.paths = paths
         self.on_state_change = on_state_change or (lambda *_: None)
         self._lock = threading.Lock()
+        # Serialises the lock-free part of a spawn (orphan reaping, port probe)
+        # plus the spawn that follows it. Without it two concurrent start() /
+        # respawn() calls would reap and probe over each other, and one would
+        # see the other's freshly spawned child on the port and mark the healthy
+        # server CRASHED with reason port_in_use.
+        self._spawn_serial = threading.Lock()
+        self._pending_plan: _SpawnPlan | None = None
         self._state_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._state = ServerState.STOPPED
@@ -697,18 +719,31 @@ class UvicornSupervisor:
         return self._port
 
     def start(self) -> None:
-        with self._lock:
-            if self._proc and self._proc.poll() is None:
-                return
-            # The handle is a child that has already exited (or there never
-            # was one). Keep it and `_watch_forever` judges liveness by `poll()`
-            # alone: a dead Popen looked like a live server that never became
-            # healthy, and the supervisor reported CRASHED / health timeout
-            # over the fresh child it had just started.
-            self._proc = None
-            self._explicit_stop = False
-            self._restart_attempts = 0
-            self._spawn_locked()
+        with self._spawn_serial:
+            with self._lock:
+                if self._proc and self._proc.poll() is None:
+                    return
+                # The handle is a child that has already exited (or there never
+                # was one). Keep it and `_watch_forever` judges liveness by
+                # `poll()` alone: a dead Popen looked like a live server that
+                # never became healthy, and the supervisor reported CRASHED /
+                # health timeout over the fresh child it had just started.
+                self._proc = None
+                self._explicit_stop = False
+                self._restart_attempts = 0
+            # Reaping an orphan and probing the port can take seconds; doing it
+            # without self._lock keeps stop()/restart() responsive. _spawn_serial
+            # is held, so no other start()/respawn() can interleave here.
+            plan = self._prepare_spawn()
+            with self._lock:
+                if self._explicit_stop:
+                    # stop() ran while the port was being probed: honour it
+                    # rather than starting a server behind the user's back.
+                    log.info("start cancelled; a stop was requested while preparing")
+                    return
+                if self._proc is not None and self._proc.poll() is None:
+                    return
+                self._run_spawn_locked(plan)
 
     def stop(self) -> None:
         with self._lock:
@@ -754,9 +789,15 @@ class UvicornSupervisor:
         except Exception:
             log.exception("on_state_change handler raised")
 
-    def _spawn_locked(self) -> None:
+    def _prepare_spawn(self) -> _SpawnPlan:
+        """Resolve everything a spawn needs except the spawn itself.
+
+        Runs without ``self._lock`` (the caller holds ``_spawn_serial``): reaping
+        an orphan listener and probing the port take seconds, and holding the
+        lock across them blocked stop()/restart() for that whole time.
+        """
         env = _build_env(self.paths)
-        self._port = _resolve_port(env)
+        port = _resolve_port(env)
         host = env.get("KIMO_WEB_HOST", "127.0.0.1")
         # Defense in depth: _build_env already forces loopback for a local-owner
         # desktop environment, but a bypass (or a future caller assembling env
@@ -769,31 +810,66 @@ class UvicornSupervisor:
                 "loopback unless a session token is set",
                 bad_host,
             )
-            self._set_state(
-                ServerState.CRASHED,
-                exit_code=None,
-                reason="non_loopback_host",
-                host=bad_host,
+            return _SpawnPlan(
+                env=env,
+                port=port,
+                host=host,
+                refusal={
+                    "exit_code": None,
+                    "reason": "non_loopback_host",
+                    "host": bad_host,
+                },
             )
-            return
 
-        _reap_orphan_listener(self._port)
+        _reap_orphan_listener(port)
 
         # If the port is still taken after reaping, spawning is pointless: the
         # child would die on a bind error and be restarted forever, with the
         # UI showing nothing but lost sockets. Stop and say what is wrong.
         # Asked as "is anything listening", not "is a healthy server there" —
         # an unrelated program on the port blocks the bind just as effectively.
-        if _port_is_listening(self._port):
-            owner = _port_owner_pid(self._port)
-            log.error("port %s is already taken (owner pid %s); not spawning", self._port, owner)
-            self._set_state(
-                ServerState.CRASHED,
-                exit_code=None,
-                reason="port_in_use",
-                port_owner_pid=owner,
+        if _port_is_listening(port):
+            owner = _port_owner_pid(port)
+            log.error("port %s is already taken (owner pid %s); not spawning", port, owner)
+            return _SpawnPlan(
+                env=env,
+                port=port,
+                host=host,
+                refusal={
+                    "exit_code": None,
+                    "reason": "port_in_use",
+                    "port_owner_pid": owner,
+                },
             )
+
+        return _SpawnPlan(env=env, port=port, host=host)
+
+    def _run_spawn_locked(self, plan: _SpawnPlan | None) -> None:
+        """Call ``_spawn_locked()`` with *plan* staged for it.
+
+        ``_spawn_locked`` keeps its no-argument signature (tests stub it on a
+        bare instance), so the plan prepared outside the lock travels through an
+        instance attribute instead of an argument.
+        """
+        self._pending_plan = plan
+        try:
+            self._spawn_locked()
+        finally:
+            self._pending_plan = None
+
+    def _spawn_locked(self) -> None:
+        plan = getattr(self, "_pending_plan", None)
+        if plan is None:
+            # Called directly without start()/respawn() staging a plan: do the
+            # preparation here, as those callers do outside the lock.
+            plan = self._prepare_spawn()
+        self._pending_plan = None
+        self._port = plan.port
+        if plan.refusal is not None:
+            self._set_state(ServerState.CRASHED, **plan.refusal)
             return
+        env = plan.env
+        host = plan.host
 
         self.paths.logs.mkdir(parents=True, exist_ok=True)
         _rotate_server_log(self.paths.server_log)
@@ -984,17 +1060,36 @@ class UvicornSupervisor:
         shutdown() path it left an orphaned start_new_session child holding
         the port after the app had quit.
         """
-        with self._lock:
-            if self._explicit_stop or self._stop_supervisor.is_set():
-                log.info("respawn cancelled; a stop was requested while backing off")
+        with self._spawn_serial:
+            with self._lock:
+                cancelled = self._respawn_cancelled_locked()
+            if cancelled is not None:
+                log.info("respawn cancelled; %s", cancelled)
                 return
-            if self._proc is not None and self._proc.poll() is None:
-                # start() ran during the crash backoff and already launched a
-                # fresh child; spawning again would race the bind and mark the
-                # healthy server CRASHED with reason port_in_use.
-                log.info("respawn cancelled; a start was requested while backing off")
-                return
-            self._spawn_locked()
+            # Preparation is I/O heavy and runs without self._lock; the flag
+            # checks are repeated afterwards because stop()/start() may have run
+            # meanwhile.
+            plan = self._prepare_spawn()
+            with self._lock:
+                cancelled = self._respawn_cancelled_locked()
+                if cancelled is not None:
+                    log.info("respawn cancelled; %s", cancelled)
+                    return
+                self._run_spawn_locked(plan)
+
+    def _respawn_cancelled_locked(self) -> str | None:
+        """Reason to skip a respawn, or ``None`` when it may go ahead.
+
+        Called with ``self._lock`` held, both before and after preparation.
+        """
+        if self._explicit_stop or self._stop_supervisor.is_set():
+            return "a stop was requested while backing off"
+        if self._proc is not None and self._proc.poll() is None:
+            # start() ran during the crash backoff and already launched a fresh
+            # child; spawning again would race the bind and mark the healthy
+            # server CRASHED with reason port_in_use.
+            return "a start was requested while backing off"
+        return None
 
     def _handle_exit(self, rc: int, proc: subprocess.Popen | None = None) -> None:
         with self._lock:

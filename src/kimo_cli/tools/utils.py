@@ -61,6 +61,11 @@ def _truncate_line(line: str, max_length: int, marker: str = "...") -> tuple[str
 DEFAULT_MAX_CHARS = 50_000
 DEFAULT_MAX_LINE_LENGTH = 2000
 
+# Line boundaries ``str.splitlines`` splits on; a chunk ending with one of these
+# completes its logical line.
+_LINE_BOUNDARIES = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_TRAILING_LINEBREAK_RE = re.compile(r"[\r\n]+$")
+
 
 class ToolResultBuilder:
     """
@@ -91,6 +96,12 @@ class ToolResultBuilder:
         self._n_chars = 0
         self._n_lines = 0
         self._truncation_happened = False
+        # Progress inside the logical line currently being written: how many of
+        # its content characters were emitted, and whether its truncation
+        # marker is already in the buffer. Both carry over between write() calls
+        # so a long line split across writes is cut once, as one line.
+        self._line_col = 0
+        self._line_marked = False
         self._display: list[DisplayBlock] = []
         self._extras: dict[str, JsonType] | None = None
         # An explicit offloader wins; otherwise fall back to the one the
@@ -133,42 +144,124 @@ class ToolResultBuilder:
 
         chars_written = 0
 
-        for line in lines:
+        for idx, line in enumerate(lines):
             if self.is_full:
                 self._offload(line)
                 continue
 
-            original_line = line
-            remaining_chars = self.max_chars - self._n_chars
-            limit = (
-                min(remaining_chars, self.max_line_length)
-                if self.max_line_length is not None
-                else remaining_chars
-            )
-            line, kept = _truncate_line(line, limit, self._marker)
-            truncated = kept < len(original_line)
-            if truncated:
-                self._truncation_happened = True
+            # ``splitlines`` hands back whole logical lines except possibly the
+            # last one, which only ends the line if the text ended with a break.
+            complete = idx < len(lines) - 1 or line[-1] in _LINE_BOUNDARIES
+            m = _TRAILING_LINEBREAK_RE.search(line)
+            linebreak = m.group(0) if m else ""
+            body = line[: len(line) - len(linebreak)] if linebreak else line
 
-            if self._sink is not None:
-                # Once the sink exists it is the single ordered destination;
-                # feeding _offload_seed again would drop lines from the file.
-                self._offload(original_line)
-            else:
-                self._offload_seed.append(original_line[:kept])
-                if truncated and self._offloader is not None:
-                    # The seed ends with original_line[:kept] and the tail starts
-                    # with original_line[kept:], so the on-disk copy keeps both
-                    # line breaks and original order.
-                    self._offload(original_line[kept:])
-
-            self._buffer.append(line)
-            chars_written += len(line)
-            self._n_chars += len(line)
-            if line.endswith("\n"):
-                self._n_lines += 1
+            written, truncated = self._write_line(body, linebreak, complete=complete)
+            chars_written += written
+            self._track_offload(line, truncated=truncated)
 
         return chars_written
+
+    def _write_line(self, body: str, linebreak: str, *, complete: bool) -> tuple[int, bool]:
+        """Emit one chunk of the logical line currently being written.
+
+        Truncation is decided against the whole logical line, but a prefix that
+        was already emitted is never rewritten: the column reached so far and
+        whether this line already carries its marker both carry over to the
+        next write(). Returns ``(chars emitted, truncated)``.
+        """
+        marker = self._marker
+        marker_len = len(marker)
+        remaining = self.max_chars - self._n_chars
+        col = self._line_col
+        term_len = len(linebreak)
+        total = col + len(body) + term_len
+
+        if self._line_marked:
+            # Cut in an earlier write: drop the rest of the content, keep only
+            # the line break so the following lines still start on a new line.
+            self._truncation_happened = True
+            emitted = self._append(linebreak) if complete and linebreak else 0
+            if complete:
+                self._line_col = 0
+                self._line_marked = False
+            return emitted, True
+
+        line_capped = self.max_line_length is not None and total > self.max_line_length
+        budget_capped = len(body) + term_len > remaining
+        if not line_capped and not budget_capped:
+            emitted = self._append(body + linebreak)
+            self._line_col = 0 if complete else total
+            return emitted, False
+
+        self._truncation_happened = True
+        budget_cap = col + remaining - marker_len - term_len
+        if budget_capped and budget_cap < col:
+            # The character budget runs out before the marker could fit: fill
+            # it with content, the marker-less cut _truncate_line performs.
+            keep = max(0, min(len(body), remaining))
+            emitted = self._append(body[:keep])
+            if complete:
+                self._line_col = 0
+                self._line_marked = False
+            else:
+                self._line_col = col + keep
+            return emitted, True
+
+        cap = total
+        if line_capped:
+            cap = min(cap, self.max_line_length - marker_len - term_len)
+        if budget_capped:
+            cap = min(cap, budget_cap)
+
+        emitted = 0
+        if cap >= col:
+            # There is still room for the cut point: keep what the limit
+            # allows, then mark the line once.
+            keep = max(0, min(len(body), cap - col))
+            emitted += self._append(body[:keep])
+            self._line_col = col + keep
+        else:
+            # This line's prefix was emitted by an earlier write and is already
+            # longer than the line allows. Prefixes are not rewritten, so mark
+            # the line here and drop the rest of its content.
+            keep = 0
+        if self._n_chars + marker_len <= self.max_chars:
+            emitted += self._append(marker)
+        if complete:
+            emitted += self._append(linebreak)
+            self._line_col = 0
+            self._line_marked = False
+        else:
+            self._line_marked = True
+        return emitted, True
+
+    def _append(self, text: str) -> int:
+        """Append to the visible buffer without ever exceeding the char budget."""
+        room = self.max_chars - self._n_chars
+        if room <= 0 or not text:
+            return 0
+        chunk = text if len(text) <= room else text[:room]
+        self._buffer.append(chunk)
+        self._n_chars += len(chunk)
+        if chunk.endswith("\n"):
+            self._n_lines += 1
+        return len(chunk)
+
+    def _track_offload(self, original: str, *, truncated: bool) -> None:
+        """Keep the on-disk copy in original order and verbatim.
+
+        The visible buffer may hold a marker instead of dropped text, so it is
+        never used as the seed: the file is fed the text as it was written.
+        """
+        if self._sink is not None:
+            # Once the sink exists it is the single ordered destination;
+            # feeding _offload_seed again would drop lines from the file.
+            self._offload(original)
+            return
+        self._offload_seed.append(original)
+        if truncated and self._offloader is not None:
+            self._ensure_sink()
 
     def _offload(self, text: str) -> None:
         """Stream overflow to disk: the sink is seeded with the buffered part
@@ -176,13 +269,17 @@ class ToolResultBuilder:
         if not text:
             return
         self._truncation_happened = True
-        if self._offloader is None:
-            return
-        if self._sink is None:
+        sink = self._ensure_sink()
+        if sink is not None:
+            sink.write(text)
+
+    def _ensure_sink(self) -> OffloadSink | None:
+        """Create the offload sink on first use, seeded with the text so far."""
+        if self._sink is None and self._offloader is not None:
             self._sink = self._offloader.new_sink(tool_name=self._tool_name)
             self._sink.write("".join(self._offload_seed))
             self._offload_seed.clear()
-        self._sink.write(text)
+        return self._sink
 
     def _close_sink(self) -> None:
         if self._sink is not None:

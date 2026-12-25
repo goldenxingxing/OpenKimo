@@ -206,12 +206,45 @@ def _resolve_safe_addresses(
         return None
 
 
+_PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "all_proxy")
+
+
+def _proxy_hostnames_from_env() -> set[str]:
+    """Hostnames of the proxies configured through the environment.
+
+    ``trust_env=True`` makes aiohttp send the request through the proxy named by
+    ``http_proxy`` / ``https_proxy`` / ``all_proxy`` (both variable-name cases
+    are read). The connector then resolves the *proxy's* hostname, which is not
+    the URL's host, so the pinned resolver has to let it through to ordinary DNS
+    resolution or every proxied request fails.
+    """
+    hosts: set[str] = set()
+    for key in _PROXY_ENV_KEYS:
+        for name in (key, key.upper()):
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                continue
+            try:
+                parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+                host = parsed.hostname
+            except ValueError:
+                continue
+            if host:
+                hosts.add(host.lower())
+    return hosts
+
+
 class _PinnedResolver(aiohttp.abc.AbstractResolver):
     """Resolver that only ever returns addresses validated before the request.
 
     Without it, ``_is_safe_url`` and the TLS connection each perform their own
     ``getaddrinfo``: an attacker-controlled name with a short TTL can answer
     "public IP" to the check and "127.0.0.1" to the connect.
+
+    The one exception is the proxy hostname from the environment (see
+    ``_proxy_hostnames_from_env``): it is resolved normally, because it is not
+    the name the SSRF check validated. Only an exact match against that
+    hostname is let through.
     """
 
     def __init__(self, host: str, addresses: list[str]) -> None:
@@ -222,8 +255,16 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
     async def resolve(
         self, host: str, port: int = 0, family: int = socket.AF_INET
     ) -> list[aiohttp.abc.ResolveResult]:
-        if host.lower() != self._host or not self._addresses:
-            raise OSError(f"Refusing to resolve unexpected host: {host}")
+        name = host.lower()
+        if name == self._host:
+            if not self._addresses:
+                raise OSError(f"Refusing to resolve unexpected host: {host}")
+            return self._pinned(host, port, family)
+        if name in _proxy_hostnames_from_env():
+            return await self._resolve_proxy(host, port, family)
+        raise OSError(f"Refusing to resolve unexpected host: {host}")
+
+    def _pinned(self, host: str, port: int, family: int) -> list[aiohttp.abc.ResolveResult]:
         results: list[aiohttp.abc.ResolveResult] = []
         for address in self._addresses:
             ip = ipaddress.ip_address(address)
@@ -243,6 +284,37 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
             )
         if not results:
             raise OSError(f"No address of the requested family for {host}: {self._addresses}")
+        return results
+
+    @staticmethod
+    async def _resolve_proxy(host: str, port: int, family: int) -> list[aiohttp.abc.ResolveResult]:
+        """Resolve a proxy hostname with the system resolver.
+
+        No public-IP filtering on purpose: a corporate proxy is routinely an
+        RFC1918 or loopback address. The SSRF check belongs to the URL being
+        fetched, not to the proxy that carries the request.
+        """
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM)
+        results: list[aiohttp.abc.ResolveResult] = []
+        seen: set[tuple[int, str]] = set()
+        for fam, _type, _proto, _canonname, sockaddr in infos:
+            address = str(sockaddr[0])
+            if (fam, address) in seen:
+                continue
+            seen.add((fam, address))
+            results.append(
+                {
+                    "hostname": host,
+                    "host": address,
+                    "port": port,
+                    "family": fam,
+                    "proto": 0,
+                    "flags": 0,
+                }
+            )
+        if not results:
+            raise OSError(f"No address of the requested family for proxy {host}")
         return results
 
     @override

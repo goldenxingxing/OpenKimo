@@ -25,6 +25,8 @@ class FakeProc:
 def _supervisor() -> srv.UvicornSupervisor:
     s = object.__new__(srv.UvicornSupervisor)
     s._lock = threading.Lock()
+    s._spawn_serial = threading.Lock()
+    s._pending_plan = None
     s._proc = None
     s._explicit_stop = False
     s._restart_requested = False
@@ -34,6 +36,8 @@ def _supervisor() -> srv.UvicornSupervisor:
     s._port = 5494
     s.spawns: list[int] = []
     s.states: list[srv.ServerState] = []
+    # start() prepares outside _lock; the stub has no paths to build env from.
+    s._prepare_spawn = lambda: None
     s._spawn_locked = lambda: s.spawns.append(1)
     s._set_state = lambda st, **kw: s.states.append(st)
     return s

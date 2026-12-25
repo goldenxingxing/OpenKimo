@@ -35,6 +35,8 @@ def _supervisor() -> srv.UvicornSupervisor:
     """A supervisor with its collaborators stubbed, built without __init__."""
     s = object.__new__(srv.UvicornSupervisor)
     s._lock = threading.RLock()
+    s._spawn_serial = threading.RLock()
+    s._pending_plan = None
     s._proc = None
     s._explicit_stop = False
     s._stop_supervisor = threading.Event()
@@ -42,6 +44,9 @@ def _supervisor() -> srv.UvicornSupervisor:
     s._state = srv.ServerState.RUNNING
     s.spawns: list[int] = []
     s.states: list[srv.ServerState] = []
+    # _prepare_spawn does the lock-free I/O (orphan reaping, port probe); the
+    # stubbed supervisor has no paths to build an env from, so it is a no-op.
+    s._prepare_spawn = lambda: None
     s._spawn_locked = lambda: s.spawns.append(1)
     s._set_state = lambda st, **kw: s.states.append(st)
     return s
