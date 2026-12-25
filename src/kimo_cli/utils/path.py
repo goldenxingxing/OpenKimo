@@ -140,11 +140,15 @@ def shorten_home(path: KaosPath) -> KaosPath:
     """
     Convert absolute path to use `~` for home directory.
     """
+    if not isinstance(path, KaosPath):
+        # A plain pathlib.Path would make relative_to() raise TypeError; accept
+        # it so home shortening works there too.
+        path = KaosPath(str(path))
     try:
         home = KaosPath.home()
         p = path.relative_to(home)
         return KaosPath("~") / p
-    except Exception:
+    except (ValueError, RuntimeError, OSError):
         return path
 
 

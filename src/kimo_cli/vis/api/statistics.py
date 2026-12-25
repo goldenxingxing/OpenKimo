@@ -74,6 +74,11 @@ def get_statistics() -> dict[str, Any]:
 
         # Track pending tool calls for error attribution
         pending_tools: dict[str, str] = {}  # tool_call_id -> tool_name
+        # Per-session tool counts: merged into the module-wide tool_stats only
+        # after the file was read successfully, like the other aggregates.
+        session_tool_stats: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"count": 0, "error_count": 0}
+        )
 
         try:
             with wire_path.open(encoding="utf-8") as f:
@@ -117,19 +122,26 @@ def get_statistics() -> dict[str, Any]:
                                 session_turns += 1
                             elif ev_type == "ToolCall":
                                 fn: dict[str, Any] | None = ev_payload.get("function")
-                                tool_id: str = ev_payload.get("id", "")
+                                raw_id: Any = ev_payload.get("id", "")
+                                tool_id = raw_id if isinstance(raw_id, str) else ""
                                 if isinstance(fn, dict):
-                                    name: str = fn.get("name", "unknown")
-                                    tool_stats[name]["count"] += 1
+                                    raw_name: Any = fn.get("name")
+                                    name = (
+                                        raw_name
+                                        if isinstance(raw_name, str) and raw_name
+                                        else "unknown"
+                                    )
+                                    session_tool_stats[name]["count"] += 1
                                     if tool_id:
                                         pending_tools[tool_id] = name
                             elif ev_type == "ToolResult":
-                                tool_call_id: str = ev_payload.get("tool_call_id", "")
+                                raw_call_id: Any = ev_payload.get("tool_call_id", "")
+                                tool_call_id = raw_call_id if isinstance(raw_call_id, str) else ""
                                 rv: dict[str, Any] | None = ev_payload.get("return_value")
                                 if isinstance(rv, dict) and rv.get("is_error"):
                                     tool_name = pending_tools.get(tool_call_id)
                                     if tool_name:
-                                        tool_stats[tool_name]["error_count"] += 1
+                                        session_tool_stats[tool_name]["error_count"] += 1
                                 pending_tools.pop(tool_call_id, None)
                             elif ev_type == "StatusUpdate":
                                 tu: dict[str, Any] | None = ev_payload.get("token_usage")
@@ -156,6 +168,10 @@ def get_statistics() -> dict[str, Any]:
         total_turns += session_turns
         total_input_tokens += session_input_tokens
         total_output_tokens += session_output_tokens
+
+        for name, stats in session_tool_stats.items():
+            tool_stats[name]["count"] += stats["count"]
+            tool_stats[name]["error_count"] += stats["error_count"]
 
         duration = last_ts - first_ts if last_ts > first_ts else 0
         total_duration_sec += duration

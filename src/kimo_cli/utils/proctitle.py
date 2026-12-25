@@ -18,12 +18,16 @@ def set_terminal_title(title: str) -> None:
 
     Only writes when stderr is a TTY to avoid polluting piped output.
     """
-    if not sys.stderr.isatty():
+    stderr = sys.stderr
+    if stderr is None:
         return
     try:
-        sys.stderr.write(f"\033]0;{title}\007")
-        sys.stderr.flush()
-    except OSError:
+        if not stderr.isatty():
+            return
+        stderr.write(f"\033]0;{title}\007")
+        stderr.flush()
+    except (OSError, ValueError):
+        # Closed streams raise ValueError; both are cosmetic-only failures.
         pass
 
 

@@ -303,7 +303,7 @@ class ComputerObserve(CallableTool2[Params]):
             text, images = self._with_frame(
                 f"zoom:{pid}:{window_id}:{x1},{y1},{x2},{y2}",
                 shared.result_text(result),
-                list(getattr(result, "images", None) or []),
+                list(getattr(result, "images", None) or []) if params.screenshot else [],
             )
             return shared.ok(
                 text=text,

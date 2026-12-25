@@ -7,6 +7,7 @@ Git Bash is available on Windows (required by kimo-cli's Shell tool).
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from typing import Literal
@@ -15,6 +16,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from kimo_cli.utils.environment import (
+    SHELL_PATH_ENV,
     GitBashNotFoundError,
     find_bundled_shell,
     find_git_bash_path,
@@ -107,6 +109,16 @@ async def _get_git_bash_cached() -> bool:
         return value
 
 
+def _shell_override_configured() -> bool:
+    """Whether ``KIMO_CLI_SHELL_PATH`` points at an existing file.
+
+    Environment.detect() uses that override as the shell on every platform, so
+    the capabilities endpoint has to count it too.
+    """
+    configured = os.environ.get(SHELL_PATH_ENV)
+    return bool(configured) and os.path.isfile(configured)
+
+
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
@@ -121,7 +133,9 @@ capabilities_router = APIRouter(prefix="/api/system", tags=["system"])
 async def get_system_capabilities() -> SystemCapabilities:
     """Report platform-level capabilities for UI banners/feature toggles."""
     git_bash = await _get_git_bash_cached()
-    shell_available = git_bash or (await find_bundled_shell() is not None)
+    shell_available = (
+        git_bash or _shell_override_configured() or (await find_bundled_shell() is not None)
+    )
     return SystemCapabilities(
         platform=_normalized_platform(),
         git_bash=git_bash,

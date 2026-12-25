@@ -71,12 +71,12 @@ def shorten_middle(text: str, width: int, remove_newline: bool = True) -> str:
     ``text[-0:]`` is the whole string, so a one-character budget produced the
     entire text with an ellipsis in front of it.
     """
+    if remove_newline:
+        # Normalize before the early return, so short multi-line text becomes a
+        # single line too.
+        text = _NEWLINE_RE.sub(" ", text)
     if len(text) <= width:
         return text
-    if remove_newline:
-        text = _NEWLINE_RE.sub(" ", text)
-        if len(text) <= width:
-            return text
     if width <= 3:
         # No room for content next to the ellipsis.
         return text[:width]

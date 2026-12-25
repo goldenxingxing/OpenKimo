@@ -258,8 +258,13 @@ def get_or_create_slug(session_id: str) -> str:
     """Get or create a plan file slug for the given session.
 
     ``_slug_cache`` is only a stability preference, never sole proof of
-    uniqueness: cache hits and fresh draws are both checked for cross-session
-    handout and on-disk conflicts, re-rolling and updating the cache on conflict.
+    uniqueness. Within this process a cache hit is re-rolled when another
+    session already claims the slug, and a fresh draw checks both claimed slugs
+    and on-disk files. Cache hits deliberately do not re-check ``exists()``: a
+    resumed session's own persisted plan file already exists and must be
+    reused. Ownership across time therefore rests on ``plan_slug`` being
+    persisted per session in ``state.json`` plus this in-process arbitration;
+    files created externally under the same name after seeding are not detected.
     """
     PLANS_DIR.mkdir(parents=True, exist_ok=True)
     if session_id in _slug_cache:

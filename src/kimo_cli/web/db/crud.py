@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging as _logging
 import os
 import secrets
 import sqlite3
@@ -153,6 +154,11 @@ def verify_password(plain: str, hashed: str) -> bool:
     try:
         return _pwd_context.verify(plain, hashed)  # type: ignore[no-any-return]
     except Exception:
+        # Log the failure without the password or hash: a backend error must
+        # not look like an ordinary wrong password in the logs.
+        _logging.getLogger(__name__).exception(
+            "Password verification failed in the passlib backend"
+        )
         return False
 
 

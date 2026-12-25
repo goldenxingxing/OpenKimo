@@ -243,7 +243,13 @@ async def apply_reload(app, runner) -> None:  # noqa: ANN001 - see above
         logger.info(f"Config reload refreshed: {', '.join(sorted(changed))}")
         # Same story: given the snapshot this is pure attribute writes, no I/O.
         _refresh_app_state(app, snapshot)
-    summary = await runner.restart_running_workers(reason="config_reload", force=False)
+    try:
+        summary = await runner.restart_running_workers(reason="config_reload", force=False)
+    except Exception:
+        # The environment reload above already took effect; a failing restart
+        # must not reject the config write that triggered the reload.
+        logger.exception("Config reload could not restart sessions")
+        return
     logger.info(
         f"Config reload restarted {len(summary.restarted_session_ids)} idle session(s); "
         f"{len(summary.skipped_busy_session_ids)} busy session(s) will pick it up when idle"

@@ -22,6 +22,7 @@ from kimo_cli.wiki.initialize import CATEGORY_DIRS
 from kimo_cli.wiki.locking import WikiBusyError
 from kimo_cli.wiki.manager import WikiManager, WikiRevisionMismatch, parse_log
 from kimo_cli.wiki.models import SourceRef, UnsafeWikiPage, UnsafeWikiPath
+from kimo_cli.wiki.schema import validate_logical_page
 from kimo_cli.wiki.transaction import WikiConflictError, WikiRecoveryRequired
 from kimo_cli.wiki.value_gate import contains_sensitive_text
 
@@ -267,7 +268,24 @@ async def get_wiki_page(
     path: str,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> WikiPageDetail:
-    result = await _call(lambda manager: manager.read(path))
+    # Validate the request path up front: a 422 from `_call` afterwards can
+    # only come from the stored page itself (bad frontmatter, escaping
+    # symlink, ...), which list_pages() deliberately lists with `error` for
+    # the admin to repair and is therefore a server-side fault, not a bad
+    # request.
+    try:
+        validate_logical_page(path)
+    except UnsafeWikiPath as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    try:
+        result = await _call(lambda manager: manager.read(path))
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_422_UNPROCESSABLE_CONTENT:
+            raise
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Stored page failed validation: {exc.detail}",
+        ) from exc
     page = result.page
     return WikiPageDetail(
         path=page.logical_path,

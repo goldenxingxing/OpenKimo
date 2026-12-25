@@ -14,6 +14,7 @@ code block (plus a hint). The experimental gate is enforced by the caller (the
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -56,6 +57,8 @@ def render_mermaid_to_png(
     """Render Mermaid ``code`` to a PNG file and return its path.
 
     Raises :class:`MermaidRenderError` when ``mmdc`` is unavailable or fails.
+    When ``out_path`` is omitted a standalone temp file is created; the caller
+    owns deleting the returned PNG, and the temp file is removed on failure.
     """
     if not code.strip():
         raise MermaidRenderError("Empty Mermaid source")
@@ -63,8 +66,11 @@ def render_mermaid_to_png(
     if mmdc is None:
         raise MermaidRenderError(MMDC_INSTALL_HINT)
 
+    owns_temp_file = out_path is None
     if out_path is None:
-        out_path = Path(tempfile.mkdtemp(prefix="kimo-mermaid-")) / "diagram.png"
+        fd, temp_name = tempfile.mkstemp(prefix="kimo-mermaid-", suffix=".png")
+        os.close(fd)
+        out_path = Path(temp_name)
 
     with tempfile.NamedTemporaryFile(
         "w", suffix=".mmd", prefix="kimo-mermaid-", delete=False, encoding="utf-8"
@@ -73,32 +79,38 @@ def render_mermaid_to_png(
         src_path = Path(src.name)
 
     try:
-        proc = subprocess.run(
-            [
-                mmdc,
-                "-i",
-                str(src_path),
-                "-o",
-                str(out_path),
-                "-t",
-                theme,
-                "-b",
-                "transparent",
-                "--quiet",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MermaidRenderError(f"mmdc failed to run: {exc}") from exc
-    finally:
-        src_path.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(
+                [
+                    mmdc,
+                    "-i",
+                    str(src_path),
+                    "-o",
+                    str(out_path),
+                    "-t",
+                    theme,
+                    "-b",
+                    "transparent",
+                    "--quiet",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MermaidRenderError(f"mmdc failed to run: {exc}") from exc
+        finally:
+            src_path.unlink(missing_ok=True)
 
-    if proc.returncode != 0 or not out_path.exists():
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise MermaidRenderError(f"mmdc exited {proc.returncode}: {detail}")
+        if proc.returncode != 0 or not out_path.exists():
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise MermaidRenderError(f"mmdc exited {proc.returncode}: {detail}")
+    except BaseException:
+        # Never leave the temp file behind when rendering failed.
+        if owns_temp_file:
+            out_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 

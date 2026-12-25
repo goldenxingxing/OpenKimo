@@ -31,7 +31,7 @@ POLLING_TOOLS = frozenset({"TaskOutput", "TaskList"})
 
 def _canonical_arguments(arguments: str | None) -> str:
     try:
-        return json.dumps(json.loads(arguments or "{}"), sort_keys=True, ensure_ascii=False)
+        return json.dumps(json.loads(arguments or "{}"), sort_keys=True)
     except json.JSONDecodeError:
         return arguments or ""
 
@@ -51,8 +51,9 @@ def call_signature(tool_call: ToolCall, result: ToolResult) -> str:
             value.message,
             output,
         ],
-        ensure_ascii=False,
     )
+    # ASCII-only serialization escapes lone surrogates that JSON decoding of
+    # tool arguments can produce, so UTF-8 encoding below never raises.
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

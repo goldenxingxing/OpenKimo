@@ -26,16 +26,20 @@ class SessionMemoryInjectionProvider(DynamicInjectionProvider):
 
     def __init__(self) -> None:
         self._last_signature: str | None = None
+        # The rendered reminder last handed to history, so a context clear or
+        # rewind (which drops it without notifying providers) re-injects.
+        self._last_rendered: str | None = None
 
     async def on_context_compacted(self) -> None:
         self._last_signature = None
+        self._last_rendered = None
 
     async def get_injections(
         self,
         history: Sequence[Message],
         soul: KimoSoul,
     ) -> list[DynamicInjection]:
-        _ = history  # part of the DynamicInjection signature; unused here
+        _ = history  # kept: the signature still carries the unused-parameter marker
         entries: list[MemoryEntry] = list(soul.runtime.session.state.session_memory)
         signature = _signature(entries)
 
@@ -43,13 +47,29 @@ class SessionMemoryInjectionProvider(DynamicInjectionProvider):
         # signature so the agent isn't reminded "memory is empty" each step.
         if not entries:
             self._last_signature = signature
+            self._last_rendered = None
             return []
 
-        if signature == self._last_signature:
+        if signature == self._last_signature and (
+            not history or _history_contains(history, self._last_rendered)
+        ):
             return []
         content = _render(entries)
         self._last_signature = signature
+        self._last_rendered = content
         return [DynamicInjection(type=_INJECTION_TYPE, content=content)]
+
+
+def _history_contains(history: Sequence[Message], marker: str | None) -> bool:
+    """Whether the previously injected reminder is still literally in context."""
+    if not marker:
+        return True
+    for message in history:
+        for part in message.content:
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and marker in text:
+                return True
+    return False
 
 
 def _signature(entries: Sequence[MemoryEntry]) -> str:

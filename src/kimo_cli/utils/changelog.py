@@ -45,6 +45,15 @@ def parse_changelog(md_text: str) -> dict[str, ReleaseEntry]:
 
     for raw in lines:
         line = raw.rstrip()
+        # Fence state must be updated before any heading is matched, so a
+        # ``## `` line inside a fenced code block is not taken for a release.
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+
         # Format: `## 0.75 (2026-01-09)` or `## Unreleased`
         if line.startswith("## "):
             commit()
@@ -68,13 +77,6 @@ def parse_changelog(md_text: str) -> dict[str, ReleaseEntry]:
 
         if current_ver is None:
             # Skip until first version section
-            continue
-
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_code_fence = not in_code_fence
-            continue
-        if in_code_fence:
             continue
 
         if not line.strip():

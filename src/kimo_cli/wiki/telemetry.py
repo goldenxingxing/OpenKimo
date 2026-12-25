@@ -11,6 +11,7 @@ retrieval, the value gate, Approval, or a commit.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Literal
 
 from kimo_cli.telemetry import track
@@ -54,7 +55,11 @@ def track_wiki_event(event: WikiEventName, **fields: SafeScalar) -> None:
     try:
         track(event, **safe)
     except Exception:
-        logger.debug("Wiki telemetry failed", exc_info=True)
+        # Logging stays inside the best-effort contract: a failing sink must
+        # not escape into retrieval, Approval or commit. loguru needs
+        # opt(exception=True) to print the traceback (exc_info is just extra).
+        with contextlib.suppress(Exception):
+            logger.opt(exception=True).debug("Wiki telemetry failed")
 
 
 def allowed_fields(event: WikiEventName) -> frozenset[str]:

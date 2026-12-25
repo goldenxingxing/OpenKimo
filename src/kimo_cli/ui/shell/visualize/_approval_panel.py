@@ -36,6 +36,19 @@ from kimo_cli.wire.types import (
 MAX_PREVIEW_LINES = 4
 
 
+def _unknown_block_text(block: object) -> str:
+    """Plain text for a display block the panel has no dedicated branch for."""
+    text = getattr(block, "text", None)
+    if isinstance(text, str):
+        return text.rstrip("\n")
+    summary = getattr(block, "summary", None)
+    pages = getattr(block, "pages", None)
+    if isinstance(summary, str) and isinstance(pages, list):
+        lines = [summary, *(f"- {page}" for page in pages if isinstance(page, str))]
+        return "\n".join(lines).rstrip("\n")
+    return str(block).rstrip("\n")
+
+
 class ApprovalContentBlock(NamedTuple):
     """A pre-rendered content block for approval request with line count."""
 
@@ -158,14 +171,17 @@ class ApprovalRequestPanel:
                 # place the user sees what they are approving. A caller that
                 # passes a custom block (e.g. WikiApprovalBlock with a summary
                 # and page list) must still have its text shown.
-                text = str(getattr(block, "text", None) or block).rstrip("\n")
+                text = _unknown_block_text(block)
                 if text:
                     line_count = text.count("\n") + 1
                     self._content_blocks.append(
                         ApprovalContentBlock(text=text, lines=line_count, style="grey50")
                     )
                     if non_diff_budget > 0:
-                        truncated = "\n".join(text.split("\n")[:non_diff_budget])
+                        truncated = text
+                        if line_count > non_diff_budget:
+                            truncated = "\n".join(text.split("\n")[:non_diff_budget])
+                            self._non_diff_truncated = True
                         self._preview_renderables.append(Text(truncated, style="grey50"))
                         non_diff_budget -= min(line_count, non_diff_budget)
                     else:
@@ -339,7 +355,7 @@ def show_approval_in_pager(panel: ApprovalRequestPanel) -> None:
                 rendered_any = True
                 idx += 1
             else:
-                text = str(getattr(block, "text", None) or block).rstrip("\n")
+                text = _unknown_block_text(block)
                 if text:
                     console.print(Text(text, style="grey50"))
                     rendered_any = True

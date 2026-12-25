@@ -95,7 +95,11 @@ def encode_kitty(data: bytes, *, chunk_size: int = 4096) -> str:
         last = index == len(chunks) - 1
         # kitty splits the escape sequence at the first ';'. Everything after
         # it is payload, so m= must stay in the control part on every chunk.
-        control = f"a=T,f=100,t=d,m={0 if last else 1}" if index == 0 else f"m={0 if last else 1}"
+        # q=3 suppresses both OK and error responses: unread \x1b_G replies
+        # would otherwise sit in stdin and be consumed as key input.
+        control = (
+            f"a=T,f=100,t=d,q=3,m={0 if last else 1}" if index == 0 else f"m={0 if last else 1}"
+        )
         parts.append(f"\x1b_G{control};{chunk}\x1b\\")
     return "".join(parts)
 

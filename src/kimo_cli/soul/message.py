@@ -8,6 +8,7 @@ from kosong.message import Message
 from kosong.tooling.error import ToolRuntimeError
 
 from kimo_cli.llm import ModelCapability
+from kimo_cli.notifications import is_notification_message
 from kimo_cli.utils.logging import logger
 from kimo_cli.wire.types import (
     ContentPart,
@@ -214,9 +215,16 @@ def strip_image_parts(
     last_user_index = -1
     if keep_last_user_message:
         for index in range(len(messages) - 1, -1, -1):
-            if messages[index].role == "user":
-                last_user_index = index
-                break
+            message = messages[index]
+            if message.role != "user":
+                continue
+            # Notifications and dynamic-injection reminders are internal
+            # user-role messages, not the user's own input: skipping them keeps
+            # the images in the real latest user message.
+            if is_notification_message(message) or is_system_reminder_message(message):
+                continue
+            last_user_index = index
+            break
 
     stripped_count = 0
     stripped: list[Message] = []

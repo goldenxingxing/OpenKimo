@@ -65,32 +65,50 @@ class TodoSyncInjectionProvider(DynamicInjectionProvider):
         if not todos or all(t.status == "done" for t in todos):
             return []
 
-        turns_since_last = _steps_since_last_todo_reminder(history)
+        turns_since_last, full_in_context = _last_todo_reminder(history)
+        if not full_in_context:
+            # Never injected, or compaction kept a sparse reminder in the
+            # preserved tail while summarizing the full list away: the model
+            # no longer has the item list, so re-ground it with the full version
+            # rather than repeating a sparse reminder that points at nothing.
+            return [DynamicInjection(type="todo_sync", content=_full_reminder(todos))]
         if turns_since_last is not None and turns_since_last < _TURN_INTERVAL:
             return []
 
-        content = _full_reminder(todos) if turns_since_last is None else _sparse_reminder(todos)
-        return [DynamicInjection(type="todo_sync", content=content)]
+        return [DynamicInjection(type="todo_sync", content=_sparse_reminder(todos))]
 
 
-def _steps_since_last_todo_reminder(history: Sequence[Message]) -> int | None:
-    """Assistant steps since the last todo reminder, or None if none found."""
+def _last_todo_reminder(history: Sequence[Message]) -> tuple[int | None, bool]:
+    """Assistant steps since the last todo reminder, and whether a full reminder
+    (the one carrying the item list) is still in the scanned history window."""
     assistant_steps = 0
+    steps_since_last: int | None = None
+    full_in_context = False
     for msg in reversed(history[-_SCAN_WINDOW:]):
-        if msg.role == "user" and _has_todo_reminder(msg):
-            return assistant_steps
         if msg.role == "assistant":
             assistant_steps += 1
-    return None
+            continue
+        if msg.role != "user":
+            continue
+        kind = _todo_reminder_kind(msg)
+        if kind is None:
+            continue
+        if steps_since_last is None:
+            steps_since_last = assistant_steps
+        if kind == "full":
+            full_in_context = True
+            break
+    return steps_since_last, full_in_context
 
 
-def _has_todo_reminder(msg: Message) -> bool:
-    """Detect a todo sync reminder by matching stable prefixes of the actual
-    reminder texts, so wording changes stay automatically in sync."""
+def _todo_reminder_kind(msg: Message) -> str | None:
+    """Return "full" or "sparse" when the message carries a todo reminder."""
     for part in msg.content:
-        if isinstance(part, TextPart) and (_FULL_KEY in part.text or _SPARSE_KEY in part.text):
-            return True
-    return False
+        if isinstance(part, TextPart) and _FULL_KEY in part.text:
+            return "full"
+        if isinstance(part, TextPart) and _SPARSE_KEY in part.text:
+            return "sparse"
+    return None
 
 
 def _format_list(todos: list[TodoItemState]) -> str:

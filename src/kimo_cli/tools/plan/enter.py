@@ -23,6 +23,8 @@ NAME = "EnterPlanMode"
 
 _DESCRIPTION = load_desc(Path(__file__).parent / "enter_description.md")
 
+_QUESTION_KEY = "Enter plan mode?"
+
 _PLAN_MODE_INSTRUCTIONS = (
     "You MUST NOT edit code files — only read and plan.\n"
     "Plan file: {plan_path}\n"
@@ -143,7 +145,7 @@ class EnterPlanMode(CallableTool2[Params]):
             tool_call_id=tool_call.id,
             questions=[
                 QuestionItem(
-                    question="Enter plan mode?",
+                    question=_QUESTION_KEY,
                     header="Plan Mode",
                     options=[
                         QuestionOption(
@@ -187,9 +189,11 @@ class EnterPlanMode(CallableTool2[Params]):
                 display=[BriefDisplayBlock(text="Dismissed")],
             )
 
-        # Parse user choice — exact match on option label
-        chose_yes = any(v == "Yes" for v in answers.values())
-        if chose_yes:
+        # Parse the answer to this prompt's own question. A free-text "Other"
+        # reply is the user's feedback, not a plain decline: hand it back to the
+        # model instead of telling it the user declined and discarding the text.
+        answer = _answer_for_question(answers).strip()
+        if answer.lower() == "yes":
             from kimo_cli.telemetry import track
 
             track("plan_enter_resolved", outcome="accepted")
@@ -203,16 +207,43 @@ class EnterPlanMode(CallableTool2[Params]):
                 message="Plan mode on",
                 display=[BriefDisplayBlock(text="Plan mode on")],
             )
-        else:
+        if answer and answer.lower() != "no":
             from kimo_cli.telemetry import track
 
             track("plan_enter_resolved", outcome="declined")
             return ToolReturnValue(
                 is_error=False,
                 output=(
-                    "User declined to enter plan mode. Please check with user whether "
-                    "to proceed with implementation directly."
+                    "User did not approve entering plan mode; they replied: "
+                    f"{answer}\n"
+                    "Do not enter plan mode. Address the user's feedback and check with "
+                    "the user whether to proceed with implementation directly."
                 ),
-                message="Declined",
-                display=[BriefDisplayBlock(text="Declined")],
+                message="Feedback",
+                display=[BriefDisplayBlock(text="Feedback")],
             )
+        from kimo_cli.telemetry import track
+
+        track("plan_enter_resolved", outcome="declined")
+        return ToolReturnValue(
+            is_error=False,
+            output=(
+                "User declined to enter plan mode. Please check with user whether "
+                "to proceed with implementation directly."
+            ),
+            message="Declined",
+            display=[BriefDisplayBlock(text="Declined")],
+        )
+
+
+def _answer_for_question(answers: dict[str, str]) -> str:
+    """The answer given to this prompt's single question, if any.
+
+    Wire clients key answers by question text. A client that answers under a
+    synthetic key is still unambiguous when the mapping holds exactly one entry.
+    """
+    if _QUESTION_KEY in answers:
+        return answers[_QUESTION_KEY] or ""
+    if len(answers) == 1:
+        return next(iter(answers.values())) or ""
+    return ""

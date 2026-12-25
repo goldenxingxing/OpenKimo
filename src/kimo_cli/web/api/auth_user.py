@@ -83,10 +83,28 @@ def _verify_password_with_dummy(plain: str, stored_hash: str | None) -> bool:
 
     Routing both through one helper against same-backend hash formats means
     the 72-byte length pre-check and the KDF work match for every input
-    length, including >72-byte passwords on the bcrypt path.
+    length, including >72-byte passwords on the bcrypt path. Stored hashes
+    whose own verification returns without real KDF work (legacy ``sha256$``
+    rows, bcrypt rows without passlib) get the dummy verification as well, so
+    the clock does not single them out either.
     """
-    target_hash = stored_hash if stored_hash is not None else _dummy_password_hash()
-    return verify_password(plain, target_hash)
+    if stored_hash is None:
+        return verify_password(plain, _dummy_password_hash())
+    result = verify_password(plain, stored_hash)
+    if _needs_dummy_kdf(stored_hash):
+        verify_password(plain, _dummy_password_hash())
+    return result
+
+
+def _needs_dummy_kdf(stored_hash: str) -> bool:
+    """Whether verifying ``stored_hash`` skips the dummy scheme's KDF work."""
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        # The stdlib KDF already ran a PBKDF2 of the same shape as the dummy.
+        return False
+    if stored_hash.startswith("sha256$"):
+        return True
+    # bcrypt row: only an active passlib backend runs a KDF for it.
+    return _crud._pwd_context is None
 
 
 @router.post("/login", summary="Log in and obtain a session cookie")

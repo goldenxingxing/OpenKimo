@@ -319,23 +319,28 @@ class _PromptLiveView(_LiveView):
             case _:
                 pass  # SEND and unknown actions are no-ops during streaming
 
-    def handle_immediate_steer(self, user_input: UserInput) -> None:
-        """Ctrl+S: inject immediately into the running turn's context."""
+    def handle_immediate_steer(self, user_input: UserInput) -> bool:
+        """Ctrl+S: inject immediately into the running turn's context.
+
+        Returns whether the input was consumed, so the caller keeps the text in
+        the buffer (or in the queue) when steering is refused.
+        """
         if not user_input or self._turn_ended:
-            return
+            return False
         # Intercept /btw and IGNORED (e.g. /btw without args) on Ctrl+S
         action = classify_input(user_input.resolved_command, is_streaming=True)
         if action.kind == InputAction.BTW:
             if self._btw_runner is not None and not self._btw_active:
                 self._start_btw(action.args)
-            return
+                return True
+            return False
         if action.kind == InputAction.IGNORED:
             from kimo_cli.ui.shell.prompt import toast
 
             toast(action.args, topic="input-ignored", duration=3.0)
-            return
+            return False
         if self._reject_shell_command(user_input):
-            return
+            return False
         # Print permanently in conversation flow (shows placeholder for pasted text)
         console.print(render_user_echo_text(user_input.command))
         console.print()
@@ -346,6 +351,7 @@ class _PromptLiveView(_LiveView):
         self._pending_local_steer_count += 1
         self._steer(user_input.content)
         self._flush_prompt_refresh()
+        return True
 
     # -- Wire event dispatch -------------------------------------------------
 
@@ -456,11 +462,14 @@ class _PromptLiveView(_LiveView):
             text = buf.text.strip()
             if text:
                 steer_input = self._prompt_session._build_user_input(text)  # pyright: ignore[reportPrivateUsage]
-                self._clear_buffer(buf)
-                self.handle_immediate_steer(steer_input)
+                # Only clear once the steer was accepted: a refused steer (e.g.
+                # /help, or a bare /btw) would otherwise swallow the typed text.
+                if self.handle_immediate_steer(steer_input):
+                    self._clear_buffer(buf)
             elif self._queued_messages:
-                queued = self._queued_messages.pop(0)  # FIFO: oldest first
-                self.handle_immediate_steer(queued)
+                queued = self._queued_messages[0]  # FIFO: oldest first
+                if self.handle_immediate_steer(queued):
+                    self._queued_messages.pop(0)
                 self._flush_prompt_refresh()
             return
 

@@ -147,12 +147,18 @@ def update_channel(
     enabled: bool | None = None,
     config: dict[str, Any] | None = None,
 ) -> ImChannelRow | None:
-    existing = get_channel(channel_id)
-    if existing is None:
-        return None
-    merged = {**existing.config, **(config or {})}
+    # Read, merge and write inside one connection and one immediate transaction.
+    # Three separate sessions let two concurrent PATCHes read the same snapshot
+    # and overwrite each other's unrelated fields.
     with db_session() as conn:
         _ensure_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM im_channels WHERE id = ?", (channel_id,)).fetchone()
+        if row is None:
+            conn.rollback()
+            return None
+        existing = ImChannelRow.from_row(row)
+        merged = {**existing.config, **(config or {})}
         conn.execute(
             "UPDATE im_channels SET name = ?, app_id = ?, app_secret = ?,"
             " enabled = ?, config = ?, updated_at = ? WHERE id = ?",
@@ -166,7 +172,10 @@ def update_channel(
                 channel_id,
             ),
         )
-    return get_channel(channel_id)
+        # Re-read in the same transaction: after commit, another writer may
+        # already have changed (or deleted) the row.
+        updated = conn.execute("SELECT * FROM im_channels WHERE id = ?", (channel_id,)).fetchone()
+        return ImChannelRow.from_row(updated) if updated else None
 
 
 def delete_channel(channel_id: int) -> None:

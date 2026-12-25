@@ -55,10 +55,14 @@ class CrossSessionMemoryInjectionProvider(DynamicInjectionProvider):
 
     def __init__(self) -> None:
         self._injected: bool = False
+        # The text handed to history last time, used to tell whether the
+        # snapshot is still literally in context.
+        self._marker: str | None = None
 
     def invalidate(self) -> None:
         """Force a re-read on the next ``get_injections`` call."""
         self._injected = False
+        self._marker = None
 
     @override
     async def on_context_compacted(self) -> None:
@@ -86,7 +90,14 @@ class CrossSessionMemoryInjectionProvider(DynamicInjectionProvider):
         # cached copy re-injected the whole snapshot each time — tens of
         # thousands of tokens per step, duplicated verbatim.
         if self._injected:
-            return []
+            # An empty history carries no evidence either way, so keep the
+            # one-shot guard there; a non-empty history without the snapshot
+            # means it was dropped without a compaction notification (``/clear``
+            # and checkpoint rewinds drop messages silently).
+            if not history or _history_contains(history, self._marker):
+                return []
+            self._injected = False
+            self._marker = None
 
         try:
             user_memory_dir = soul.runtime.user_memory_dir
@@ -108,7 +119,20 @@ class CrossSessionMemoryInjectionProvider(DynamicInjectionProvider):
             return []
         rendered = render(persistent, recent, pending, actions=_ACTIONS)
         self._injected = True
+        self._marker = rendered or None
         if not rendered:
             return []
 
         return [DynamicInjection(type=_INJECTION_TYPE, content=rendered)]
+
+
+def _history_contains(history: Sequence[Message], marker: str | None) -> bool:
+    """Whether any history message still carries the injected snapshot."""
+    if not marker:
+        return True
+    for message in history:
+        for part in message.content:
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and marker in text:
+                return True
+    return False

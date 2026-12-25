@@ -144,8 +144,11 @@ class WikiSearchIndex:
                 additions = tuple(
                     page
                     for page in materialized
-                    if existing.get(page.logical_path) != _page_hash(page)
+                    if existing.get(page.logical_path) != incoming[page.logical_path]
                 )
+                added_hashes = {
+                    page.logical_path: incoming[page.logical_path] for page in additions
+                }
                 for logical_path in sorted(removed_or_changed):
                     if self._fts_available:
                         self._connection.execute(
@@ -154,7 +157,7 @@ class WikiSearchIndex:
                     self._connection.execute(
                         "DELETE FROM pages WHERE logical_path = ?", (logical_path,)
                     )
-                self._insert_pages(additions)
+                self._insert_pages(additions, added_hashes)
                 applied_revision = (
                     current_revision if normalized_revision is None else normalized_revision
                 )
@@ -209,9 +212,14 @@ class WikiSearchIndex:
             self._markdown_pages = pages
             self._markdown_revision = effective_revision
 
-    def _insert_pages(self, pages: Iterable[WikiPage]) -> None:
+    def _insert_pages(
+        self, pages: Iterable[WikiPage], hashes: dict[str, str] | None = None
+    ) -> None:
         for page in pages:
-            page_hash = _page_hash(page)
+            # Reuse the hash sync() already computed when it is available.
+            page_hash = hashes.get(page.logical_path) if hashes is not None else None
+            if page_hash is None:
+                page_hash = _page_hash(page)
             summary = _summary(page.body)
             self._connection.execute(
                 """
