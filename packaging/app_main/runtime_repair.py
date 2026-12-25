@@ -54,6 +54,32 @@ def _write_atomic(target: Path, contents: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _home_is_current(home: Path, layer: Path, runtimes: Path) -> bool:
+    """是否指向当前 runtimes 树内仍存在的目录。
+
+    build.py 会把 `home` 改写为相对层目录的路径（如 ``../cpython-3.12/bin``）：
+    相对 Path 的 is_dir() 会按进程 CWD（启动器会 chdir 到 Contents/Resources）
+    解析而非按层目录解析，直接用会把每个正常安装包误判为损坏并改写签名
+    bundle 内文件。所以相对路径先对层目录解析，并要求结果落在当前
+    ``runtimes`` 树内；绝对路径也只接受仍指向该树内存在目录的情况。
+    """
+    if home.is_absolute():
+        target = home
+    else:
+        try:
+            target = (layer / home).resolve()
+        except OSError:
+            return False
+    try:
+        target.relative_to(runtimes.resolve())
+    except (ValueError, OSError):
+        return False
+    try:
+        return target.is_dir()
+    except OSError:
+        return False
+
+
 def _regenerate_layer(layer: Path, script: Path) -> None:
     spec = importlib.util.spec_from_file_location(f"_venvstacks_postinstall_{layer.name}", script)
     if spec is None or spec.loader is None:
@@ -70,9 +96,13 @@ def _regenerate_layer(layer: Path, script: Path) -> None:
     venv_config = module.generate_pyvenv_cfg(config["base_python_path"], config["py_version"])
     sc_contents = module.generate_sitecustomize(config["pylib_paths"], config["dynlib_paths"])
 
-    _write_atomic(layer / "pyvenv.cfg", venv_config)
+    # Write sitecustomize.py first and pyvenv.cfg last: pyvenv.cfg is the
+    # repair's completion marker (a valid `home` makes later runs skip this
+    # layer), so a failure between the two must leave the stale `home` behind
+    # instead of pairing a fresh pyvenv.cfg with the old sitecustomize.py.
     if sc_contents is not None:
         _write_atomic(config["site_path"] / "sitecustomize.py", sc_contents)
+    _write_atomic(layer / "pyvenv.cfg", venv_config)
 
 
 def repair_layer_configs(runtimes: Path) -> None:
@@ -100,7 +130,9 @@ def repair_layer_configs(runtimes: Path) -> None:
             if not pyvenv_cfg.is_file() or not script.is_file():
                 continue
             home = _pyvenv_home(pyvenv_cfg)
-            if home is None or home.is_dir():
+            if home is None:
+                continue
+            if _home_is_current(home, layer, runtimes):
                 continue
             _regenerate_layer(layer, script)
             log.info("repaired relocated venvstacks layer: %s", layer.name)

@@ -52,6 +52,17 @@ class DiffLine:
 # ---------------------------------------------------------------------------
 
 
+def _split_block_lines(text: str) -> list[str]:
+    """Split a block's "\n".join(lines) text back into the original lines.
+
+    Empty text means an empty slice (0 lines), matching the previous
+    ``"".splitlines() == []`` behaviour.
+    """
+    if text == "":
+        return []
+    return text.split("\n")
+
+
 def _build_diff_lines(
     old_text: str,
     new_text: str,
@@ -64,8 +75,12 @@ def _build_diff_lines(
     Returns a list of hunks, where each hunk is a list of DiffLine objects.
     This replaces the format_unified_diff → parse roundtrip.
     """
-    old_lines = old_text.splitlines()
-    new_lines = new_text.splitlines()
+    # Blocks from utils/diff.py are built with "\n".join(lines), so splitting
+    # on "\n" restores the exact line list — including trailing blank lines,
+    # which splitlines() silently drops ("a\n" would become ["a"]). Without
+    # this, appending a blank line at EOF rendered as an empty diff.
+    old_lines = _split_block_lines(old_text)
+    new_lines = _split_block_lines(new_text)
     matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
 
     hunks: list[list[DiffLine]] = []
@@ -244,6 +259,48 @@ def _highlight_hunk(highlighter: KimoSyntax, hunk: list[DiffLine]) -> None:
             dl.content = _highlight(highlighter, dl.code)
 
 
+def _highlight_for_preview(
+    highlighter: KimoSyntax, hunks: list[list[DiffLine]], shown_ids: set[int]
+) -> None:
+    """Highlight/inline-pair only the lines that will actually be rendered.
+
+    ``render_diff_preview`` shows at most ``max_lines`` changed lines, so
+    highlighting context lines or pairing every line of a large diff is wasted
+    work on the approval panel's synchronous UI path. Pairing is index-based
+    within a block, so truncating both sides to the longest needed index keeps
+    the shown lines' pairing identical to a full pass.
+    """
+    for hunk in hunks:
+        i = 0
+        while i < len(hunk):
+            if hunk[i].kind != DiffLineKind.DELETE:
+                i += 1
+                continue
+            del_start = i
+            while i < len(hunk) and hunk[i].kind == DiffLineKind.DELETE:
+                i += 1
+            add_start = i
+            while i < len(hunk) and hunk[i].kind == DiffLineKind.ADD:
+                i += 1
+            del_lines = hunk[del_start:add_start]
+            add_lines = hunk[add_start:i]
+            needed = -1
+            for k, dl in enumerate(del_lines):
+                if id(dl) in shown_ids:
+                    needed = k
+            for k, dl in enumerate(add_lines):
+                if id(dl) in shown_ids:
+                    needed = max(needed, k)
+            if needed >= 0:
+                limit = needed + 1
+                _apply_inline_diff(highlighter, del_lines[:limit], add_lines[:limit])
+
+    for hunk in hunks:
+        for dl in hunk:
+            if id(dl) in shown_ids and dl.content is None:
+                dl.content = _highlight(highlighter, dl.code)
+
+
 # ---------------------------------------------------------------------------
 # Shared header builder
 # ---------------------------------------------------------------------------
@@ -389,8 +446,6 @@ def render_diff_preview(
         changed lines not shown.
     """
     highlighter = _make_highlighter(path)
-    for hunk in hunks:
-        _highlight_hunk(highlighter, hunk)
 
     # Collect only changed lines across all hunks
     changed: list[DiffLine] = []
@@ -402,6 +457,11 @@ def render_diff_preview(
     total = len(changed)
     shown = changed[:max_lines]
     remaining = total - len(shown)
+
+    # Highlight only what is shown: this runs synchronously while the approval
+    # panel is constructed, and diffs may span thousands of lines.
+    if shown:
+        _highlight_for_preview(highlighter, hunks, {id(dl) for dl in shown})
 
     # Compute line number width from shown lines
     max_ln = max(

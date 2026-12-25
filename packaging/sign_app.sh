@@ -44,6 +44,14 @@ else
     exit 1
 fi
 
+# Same rule as packaging/build.py's sign_app: hardened runtime + secure timestamp
+# only for a notarized Developer ID build. Re-signing without `--options runtime`
+# strips the hardened-runtime flag from the bundle (codesign does not carry it
+# over), and a local self-signed identity has no timestamp server to talk to.
+if [ "${IDENTITY#Developer ID}" != "$IDENTITY" ]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
 if [ "$VERIFY_ONLY" = 0 ] && ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$IDENTITY\""; then
     echo "✘ no code-signing identity named '$IDENTITY'"
     echo "  Create it once: packaging/make_local_signing_identity.sh"
@@ -59,7 +67,16 @@ echo "==> verify"
 codesign --verify "${VERIFY_ARGS[@]}" "$TARGET"
 
 echo "==> identity"
-codesign -dvv "$TARGET" 2>&1 | grep -E "Authority=|Signature=adhoc" || true
+identity_info="$(codesign -dvv "$TARGET" 2>&1)"
+printf '%s\n' "$identity_info" | grep -E "Authority=|Signature=adhoc" || true
+if printf '%s\n' "$identity_info" | grep -qF "Signature=adhoc"; then
+    echo "✘ $TARGET is ad-hoc signed, not signed with '$IDENTITY'"
+    exit 1
+fi
+if ! printf '%s\n' "$identity_info" | grep -qF "Authority=$IDENTITY"; then
+    echo "✘ $TARGET is not signed with '$IDENTITY' (no 'Authority=$IDENTITY' in codesign -dvv)"
+    exit 1
+fi
 
 requirement="$(codesign -d --requirements - "$TARGET" 2>&1 | grep designated || true)"
 echo "==> $requirement"

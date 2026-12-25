@@ -186,10 +186,13 @@ import { endThinking } from "./thinking-done";
 const DATA_URL_MEDIA_TYPE_REGEX = /^data:([^;,]+)[;,]/;
 const NUMBERED_LIST_ITEM_REGEX = /^\d+\.\s+(.+)$/;
 // `inline="1"` marks a file the person placed in their text; it goes back there.
-const IMAGE_TAG_REGEX = /<image\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
-const VIDEO_TAG_REGEX = /<video\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
+// Anchored at the start of the trimmed part: a prose part that merely quotes
+// a literal tag (pasted XML/HTML) must not be swallowed as upload metadata.
+// Not anchored at the end because one part may carry several tags back to back.
+const IMAGE_TAG_REGEX = /^<image\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
+const VIDEO_TAG_REGEX = /^<video\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
 const DOCUMENT_TAG_REGEX =
-  /<document\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
+  /^<document\s+path="([^"]+)"\s+content_type="([^"]+)"(\s+inline="1")?>/i;
 /** The `_1a2b3c` the upload endpoint adds before the extension to keep names unique. */
 const UPLOAD_SUFFIX_REGEX = /_[0-9a-f]{6}(\.[^./]*)?$/;
 
@@ -663,7 +666,6 @@ export function useSessionStream(
 
   // Plugin bridge ref — avoids stale closure in WebSocket handler chain
   const pluginBridgeRef = useRef(onWireEventForPlugin);
-  const usingCachedCommandsRef = useRef(false); // Track if using cached slash commands
 
   // Latest committed props/state for the async WebSocket handler chain.
   // Synced in a layout effect rather than during render, so a render React
@@ -676,8 +678,6 @@ export function useSessionStream(
     sessionIdRef.current = sessionId;
     pluginBridgeRef.current = onWireEventForPlugin;
   });
-  const slashCommandsLenRef = useRef(0); // Track slashCommands length without state dependency
-
   // Current state accumulators
   const currentThinkingRef = useRef("");
   const currentTextRef = useRef("");
@@ -1170,7 +1170,7 @@ export function useSessionStream(
           const text = part.text;
 
           // New format: <image path="/path/to/uploads/file.name" content_type="image/png">
-          const imageTagMatch = IMAGE_TAG_REGEX.exec(text);
+          const imageTagMatch = IMAGE_TAG_REGEX.exec(text.trim());
           if (imageTagMatch) {
             // Extract filename from path
             const fullPath = imageTagMatch[1];
@@ -1223,7 +1223,7 @@ export function useSessionStream(
           }
 
           // New format: <video path="/path/to/uploads/file.name" content_type="video/mp4">
-          const videoTagMatch = VIDEO_TAG_REGEX.exec(text);
+          const videoTagMatch = VIDEO_TAG_REGEX.exec(text.trim());
           if (videoTagMatch) {
             // Extract filename from path
             const fullPath = videoTagMatch[1];
@@ -1262,7 +1262,7 @@ export function useSessionStream(
           }
 
           // New format: <document path="/path/to/uploads/..." content_type="..."> - start collecting
-          const documentTagMatch = DOCUMENT_TAG_REGEX.exec(text);
+          const documentTagMatch = DOCUMENT_TAG_REGEX.exec(text.trim());
           if (documentTagMatch) {
             inDocument = true;
             documentInline = Boolean(documentTagMatch[3]);
@@ -1314,11 +1314,11 @@ export function useSessionStream(
           const filteredLines: string[] = [];
 
           for (const line of lines) {
-            if (line.includes("<uploaded_files>")) {
+            if (line.trim() === "<uploaded_files>") {
               inUploadedFilesBlock = true;
               continue;
             }
-            if (line.includes("</uploaded_files>")) {
+            if (line.trim() === "</uploaded_files>") {
               inUploadedFilesBlock = false;
               continue;
             }
@@ -1568,6 +1568,10 @@ export function useSessionStream(
   const resetState = useCallback((preserveSlashCommands = false, resetReplayState = true) => {
     resetStepState();
     stepRetryStatusMessageIdRef.current = null;
+    // clearStepRetryStatus() resets both halves; the direct reset below must
+    // too, or the next session's first StepRetry reuses a stale start time
+    // (downtime / previous session's runtime inflating the elapsed display).
+    stepRetryStartedAtRef.current = null;
     currentToolCallsRef.current?.clear();
     currentToolCallIdRef.current = null;
     pendingApprovalRequestsRef.current?.clear();
@@ -1607,10 +1611,6 @@ export function useSessionStream(
     // Handle slashCommands: preserve or clear
     if (!preserveSlashCommands) {
       setSlashCommands([]);
-      slashCommandsLenRef.current = 0;
-      usingCachedCommandsRef.current = false;
-    } else if (slashCommandsLenRef.current > 0) {
-      usingCachedCommandsRef.current = true;
     }
   }, [resetStepState, setAwaitingFirstResponse]);
 
@@ -1624,6 +1624,7 @@ export function useSessionStream(
   const resetTurnAccumulators = useCallback(() => {
     resetStepState();
     stepRetryStatusMessageIdRef.current = null;
+    stepRetryStartedAtRef.current = null;
     compactionMessageIdRef.current = null;
     openCompactionIdsRef.current.clear();
     mcpLoadingMessageIdRef.current = null;
@@ -1995,9 +1996,14 @@ export function useSessionStream(
           // the turn is over, so recover a stuck busy state right here.
           // Gated on the current status so an "error" status broadcast just
           // before the TurnEnd (worker process_exit) is not clobbered.
+          // During replay `statusRef` is "submitted"/"streaming" for the whole
+          // replay phase, so this would flip status to "ready" on every
+          // historical TurnEnd and history_complete would keep that "ready"
+          // (input enabled) instead of holding "submitted" until session_status.
           if (
-            statusRef.current === "streaming" ||
-            statusRef.current === "submitted"
+            !isReplay &&
+            (statusRef.current === "streaming" ||
+              statusRef.current === "submitted")
           ) {
             setStatus("ready");
             setAwaitingFirstResponse(false);
@@ -2221,11 +2227,17 @@ export function useSessionStream(
                     // Never downgrade a pending interaction or terminal state
                     // back to "input-available" — a late/duplicate arguments
                     // part must not dismiss a question/approval or rewrite a
-                    // denied/interrupted result.
+                    // finished/failed/yielded/denied/interrupted result: it
+                    // would otherwise be flipped back and then marked
+                    // output-denied by the next interruptStaleToolCalls pass.
                     if (
                       (msg.toolCall.state === "approval-requested" &&
                         !msg.toolCall.approval?.submitted) ||
                       msg.toolCall.state === "question-requested" ||
+                      msg.toolCall.state === "question-responded" ||
+                      msg.toolCall.state === "output-available" ||
+                      msg.toolCall.state === "output-error" ||
+                      msg.toolCall.state === "output-yielded" ||
                       msg.toolCall.state === "output-denied" ||
                       msg.toolCall.state === "output-interrupted"
                     ) {
@@ -2365,6 +2377,24 @@ export function useSessionStream(
             currentToolCallIdRef.current = null;
           }
 
+          // The tool finished, so any approval/question entry for it is over —
+          // whether answered here (submitted: true) or elsewhere (a question
+          // answered from another tab, an approval resolved without an
+          // ApprovalRequestResolved frame). Leftovers keep
+          // hasUnsubmittedApproval/hasUnsubmittedQuestion true and disable the
+          // stale-connection watchdog, and they get classified as stale on the
+          // next reconnect's initialize.
+          for (const [requestId, request] of pendingApprovalRequestsRef.current) {
+            if (request.toolCallId === tool_call_id) {
+              pendingApprovalRequestsRef.current.delete(requestId);
+            }
+          }
+          for (const [requestId, request] of pendingQuestionRequestsRef.current) {
+            if (request.toolCallId === tool_call_id) {
+              pendingQuestionRequestsRef.current.delete(requestId);
+            }
+          }
+
           // Handle tool-specific events (e.g., WriteFile → new files notification)
           if (tc) {
             handleToolResult(
@@ -2431,7 +2461,10 @@ export function useSessionStream(
             sender: payload.sender,
             toolCallId: payload.tool_call_id,
             rpcMessageId,
-            submitted: false,
+            // A replayed request is history: render it non-actionable (the
+            // question path does the same via classifyQuestion) instead of a
+            // clickable dialog whose bogus answer the server would drop.
+            submitted: isReplay,
             resolved: false,
             sourceKind: payload.source_kind ?? null,
             sourceDescription: payload.source_description ?? null,
@@ -2514,6 +2547,12 @@ export function useSessionStream(
             messageId = fallbackMessageId;
           }
 
+          if (isReplay) {
+            // Only initialize.approval_requests and post-replay live pushes
+            // may register a pending approval; a replayed one must not keep
+            // hasUnsubmittedApproval true (that disables the watchdog).
+            break;
+          }
           pendingApprovalRequestsRef.current.set(payload.id, {
             requestId: payload.id,
             toolCallId: payload.tool_call_id,
@@ -2617,7 +2656,10 @@ export function useSessionStream(
                 currentState === "output-denied" ||
                 currentState === "output-interrupted" ||
                 currentState === "output-available" ||
-                currentState === "output-error"
+                currentState === "output-error" ||
+                // Set when a background wait is yielded: the card is finished.
+                currentState === "output-yielded" ||
+                currentState === "question-responded"
               ) {
                 return {
                   ...message,
@@ -2895,9 +2937,12 @@ export function useSessionStream(
 
         case "StepInterrupted": {
           clearStepRetryStatus();
-          // Clear pending approval and question requests
-          pendingApprovalRequestsRef.current.clear();
-          pendingQuestionRequestsRef.current.clear();
+          // Clear pending approval and question requests. Replayed interrupts
+          // are history: the live pending maps belong to the current turn.
+          if (!isReplay) {
+            pendingApprovalRequestsRef.current.clear();
+            pendingQuestionRequestsRef.current.clear();
+          }
 
           setMessages((prev) =>
             // The cancel transitions (pending approvals denied, pending
@@ -2923,11 +2968,13 @@ export function useSessionStream(
               return updated;
             }),
           );
-          setAwaitingFirstResponse(false);
-          if (awaitingIdleRef.current) {
-            setStatus("submitted");
-          } else {
-            setStatus("ready");
+          if (!isReplay) {
+            setAwaitingFirstResponse(false);
+            if (awaitingIdleRef.current) {
+              setStatus("submitted");
+            } else {
+              setStatus("ready");
+            }
           }
           break;
         }
@@ -3412,6 +3459,24 @@ export function useSessionStream(
                 if (!(approval && stale.has(approval.id))) {
                   return message;
                 }
+                // Only a card still waiting on this approval may be closed
+                // here. A card that already finished (output-available/-error/
+                // -yielded/-denied/-interrupted) must keep its terminal state;
+                // reviving it to "input-available" with submitted:false was an
+                // inconsistent state the user could click again.
+                if (toolCall?.state !== "approval-requested") {
+                  return {
+                    ...message,
+                    toolCall: {
+                      ...toolCall,
+                      approval: {
+                        ...approval,
+                        submitted: true,
+                        resolved: true,
+                      },
+                    },
+                  };
+                }
                 return {
                   ...message,
                   isStreaming: false,
@@ -3420,6 +3485,7 @@ export function useSessionStream(
                     state: "input-available",
                     approval: {
                       ...approval,
+                      submitted: true,
                       resolved: true,
                     },
                   },
@@ -3465,6 +3531,22 @@ export function useSessionStream(
                 if (!(question && staleQuestions.has(question.id))) {
                   return message;
                 }
+                // Same guard as the approval branch: only a card still waiting
+                // on this question is closed; a terminal card (output-*) keeps
+                // its result instead of being rewritten to question-responded.
+                if (message.toolCall?.state !== "question-requested") {
+                  return {
+                    ...message,
+                    toolCall: {
+                      ...message.toolCall!,
+                      question: {
+                        ...question,
+                        submitted: true,
+                        resolved: true,
+                      },
+                    },
+                  };
+                }
                 return {
                   ...message,
                   isStreaming: false,
@@ -3484,8 +3566,6 @@ export function useSessionStream(
 
           if (slash_commands && slash_commands.length > 0) {
             setSlashCommands(slash_commands);
-            slashCommandsLenRef.current = slash_commands.length;
-            usingCachedCommandsRef.current = false;
           }
           return;
         }
@@ -4192,6 +4272,12 @@ export function useSessionStream(
       window.clearTimeout(reconnectTimeoutRef.current);
       reconnectTimeoutRef.current = null;
     }
+    // Reset the attempt budget even when there is no live socket: a socket
+    // that already closed (wsRef.current === null) may have left a reconnect
+    // timer and attempt count behind, and the next session must not inherit
+    // that budget (it would report a fatal "Lost connection" on its first drop
+    // without retrying).
+    reconnectAttemptRef.current = 0;
 
     if (watchdogIntervalRef.current !== null) {
       window.clearInterval(watchdogIntervalRef.current);
@@ -4200,7 +4286,6 @@ export function useSessionStream(
 
     if (wsRef.current) {
       intentionalCloseRef.current = true;
-      reconnectAttemptRef.current = 0;
       wsRef.current.close();
       wsRef.current = null;
     }
@@ -4496,7 +4581,13 @@ export function useSessionStream(
       pendingSettingRpcsRef.current.delete(id);
       planModeRef.current = previousValue;
       setPlanMode(previousValue);
-      throw err;
+      // Declared void and called fire-and-forget (e.g. handlePlanModeChange),
+      // so a synchronous rethrow escapes as an uncaught exception in a React
+      // event handler. Report it through the hook's error channel like
+      // sendSetYolo does; the rollback above already restored the toggle.
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error("[SessionStream] Failed to send set_plan_mode:", error);
+      setError(error);
     }
   }, []);
 
@@ -4518,7 +4609,15 @@ export function useSessionStream(
      * We access connect/disconnect via refs to avoid re-running this effect when their
      * callback identity changes (which would cause disconnect→connect cycles).
      */
-    // When sessionId changes, disconnect from previous session
+    // When sessionId changes, disconnect from previous session. Also clear any
+    // reconnect timer/attempt budget left by a socket that already closed
+    // (wsRef.current === null then, so disconnectRef would not run) — the new
+    // session must not inherit the old backoff.
+    if (reconnectTimeoutRef.current !== null) {
+      window.clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+    reconnectAttemptRef.current = 0;
     if (wsRef.current) {
       disconnectRef.current();
     }

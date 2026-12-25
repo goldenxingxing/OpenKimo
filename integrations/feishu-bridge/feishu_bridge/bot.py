@@ -4,6 +4,7 @@
 - lark SDK 在自己的线程跑 ws 长连接（client.start() 阻塞），事件回调同步触发；
 - 回调里把协程提交到主 asyncio loop（run_coroutine_threadsafe）统一处理。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -24,6 +25,15 @@ RESET_CMDS = ("/ok_reset", "/reset")
 _DEDUP_TTL = 600.0
 
 
+# 服务端会话已不存在的提示：缓存映射已失效，应换新会话重试（而非报错后继续复用）
+_STALE_SESSION_HINTS = ("close_code=4004", "session not found", "会话不存在")
+
+
+def _is_stale_session_error(err: Exception) -> bool:
+    text = str(err).lower()
+    return any(hint in text for hint in _STALE_SESSION_HINTS)
+
+
 class FeishuOpenKimoBridge:
     def __init__(self, cfg: dict, base_dir: Path) -> None:
         self.cfg = cfg
@@ -33,7 +43,8 @@ class FeishuOpenKimoBridge:
         self.api = FeishuAPI(cfg["feishu_app_id"], cfg["feishu_app_secret"])
         self.parser = MessageParser(self.api, data_dir)
         self.ok = OpenKimoClient(
-            cfg["openkimo_base_url"], cfg["openkimo_token"],
+            cfg["openkimo_base_url"],
+            cfg["openkimo_token"],
             timeout=float(cfg["timeout_seconds"]),
         )
         self.sessions = SessionMap(data_dir / "session_map.json")
@@ -63,6 +74,11 @@ class FeishuOpenKimoBridge:
             chat_type = message.chat_type or "p2p"
             if chat_type != "p2p" and not self.cfg["group_chat_enabled"]:
                 return
+            # 会话以 yolo=True 创建（工具调用免审批），因此发送者白名单是信任边界：
+            # 未列入 allowed_open_ids 的发送者在解析/转发前直接拒绝。
+            if not self._is_sender_allowed(open_id):
+                print(f"[bridge] rejected message from unauthorized open_id={open_id[:12]}")
+                return
 
             print(f"[feishu] recv type={message.message_type} id={message_id}")
             coro = self._handle(open_id, message_id, message)
@@ -81,6 +97,13 @@ class FeishuOpenKimoBridge:
         except Exception:
             traceback.print_exc()
             print("[bridge] message handler crashed (see traceback above)", flush=True)
+
+    def _is_sender_allowed(self, open_id: str) -> bool:
+        """发送者白名单校验；未配置 allowed_open_ids 时默认拒绝（fail-closed）。"""
+        allowed = self.cfg.get("allowed_open_ids")
+        if not allowed or isinstance(allowed, str):
+            return False
+        return open_id in {str(item) for item in allowed}
 
     def _is_duplicate(self, message_id: str) -> bool:
         now = time.time()
@@ -129,7 +152,11 @@ class FeishuOpenKimoBridge:
             with contextlib.suppress(Exception):
                 await self.api.reply_text(message_id, "🤔 正在思考中…")
 
-        session_id = self.sessions.get(open_id) or await self._create_and_map(open_id)
+        # 区分“复用缓存映射”与“新建会话”：缓存映射可能指向已被 OpenKimo 侧删除/
+        # 不可达的旧会话（服务端以 4004 "Session not found" 关闭 WS），此时丢弃映射
+        # 并用新会话重试一次，避免用户后续每条消息都复用同一个死会话。
+        cached = self.sessions.get(open_id)
+        session_id = cached or await self._create_and_map(open_id)
         if not session_id:
             await self.api.reply_text(
                 message_id, "❌ 无法创建 OpenKimo 会话，请确认 OpenKimo 正在运行。"
@@ -139,9 +166,30 @@ class FeishuOpenKimoBridge:
         try:
             reply = await self.ok.prompt(session_id, user_input)
         except Exception as e:
-            print(f"[bridge] prompt failed for {open_id}: {e}")
-            await self.api.reply_text(message_id, f"❌ OpenKimo 调用失败: {e}")
-            return
+            if cached and _is_stale_session_error(e):
+                # 缓存映射指向的服务端会话已被删除/不可达（WS 4004 / Session
+                # not found）：丢弃映射、新建会话重试一次，而不是让用户之后的每条
+                # 消息都继续复用这个死会话（直到手动 /new）。
+                print(
+                    f"[bridge] cached session for {open_id} is gone: {e}; "
+                    "dropping mapping and retrying with a fresh session"
+                )
+                self.sessions.drop(open_id)
+                session_id = await self._create_and_map(open_id)
+                if session_id:
+                    try:
+                        reply = await self.ok.prompt(session_id, user_input)
+                    except Exception as retry_err:
+                        print(f"[bridge] prompt failed for {open_id}: {retry_err}")
+                        await self.api.reply_text(message_id, f"❌ OpenKimo 调用失败: {retry_err}")
+                        return
+                else:
+                    await self.api.reply_text(message_id, f"❌ OpenKimo 调用失败: {e}")
+                    return
+            else:
+                print(f"[bridge] prompt failed for {open_id}: {e}")
+                await self.api.reply_text(message_id, f"❌ OpenKimo 调用失败: {e}")
+                return
 
         if not reply:
             reply = "（OpenKimo 未返回文本内容）"
@@ -157,8 +205,7 @@ class FeishuOpenKimoBridge:
     @staticmethod
     def _plain_text(user_input: list) -> str:
         return "\n".join(
-            p["text"] for p in user_input
-            if isinstance(p, dict) and p.get("type") == "text"
+            p["text"] for p in user_input if isinstance(p, dict) and p.get("type") == "text"
         ).strip()
 
     # ------------------------------------------------------------------ #

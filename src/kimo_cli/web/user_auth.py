@@ -27,6 +27,31 @@ def session_token_from_connection(connection: HTTPConnection) -> str | None:
     )
 
 
+def _sse_query_token(connection: HTTPConnection) -> str | None:
+    """Resolve ``?token=`` for the GET paths that may carry one.
+
+    Mirrors ``AuthMiddleware``'s query-token whitelist (SSE endpoints and file
+    downloads) so a token in the URL is only honoured where an ``EventSource``
+    or a plain ``<a href>`` cannot send a header. The middleware calls this
+    module's :func:`user_from_connection` as its user-session fallback, so
+    without this a cookie-less SSE client presenting a valid user session
+    token via ``?token=`` was rejected at the middleware and never reached
+    :func:`get_current_user_sse`.
+    """
+    scope = getattr(connection, "scope", None)
+    if not isinstance(scope, dict):
+        return None
+    if str(scope.get("method", "GET")).upper() != "GET":
+        return None
+    path = str(scope.get("path", "")).rstrip("/")
+    if not (path.endswith(("/events", "/activity")) or "/files/" in path):
+        return None
+    query_params = getattr(connection, "query_params", None)
+    if query_params is None:
+        return None
+    return query_params.get("token") or None
+
+
 def user_from_connection(connection: HTTPConnection) -> dict[str, Any] | None:
     """Resolve the authenticated user behind any connection, or ``None``.
 
@@ -59,6 +84,8 @@ def user_from_connection(connection: HTTPConnection) -> dict[str, Any] | None:
             return {**local_owner, "auth_mode": "local"}
 
     token = session_token_from_connection(connection)
+    if not token:
+        token = _sse_query_token(connection)
     if not token:
         return None
 

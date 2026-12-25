@@ -535,25 +535,17 @@ class BackgroundTaskManager:
         Used when the agent receives task.stalled and judges the task is
         legitimately waiting/slow (e.g. a slow HTTP response) rather than hung.
         """
-        runtime = self._store.read_runtime(task_id)
-        if is_terminal_status(runtime.status):
-            return False
         now = time.time()
-        runtime.last_progress_at = now
-        runtime.stalled_at = None
-        runtime.stall_diagnostics = None
-        runtime.updated_at = now
-        # Re-read right before writing so a heartbeat written between our
-        # read and write is not clobbered by the stale snapshot.
-        latest = self._store.read_runtime(task_id)
-        if is_terminal_status(latest.status):
-            return False
-        if latest.heartbeat_at is not None and (
-            runtime.heartbeat_at is None or latest.heartbeat_at > runtime.heartbeat_at
-        ):
-            runtime.heartbeat_at = latest.heartbeat_at
-        self._store.write_runtime(task_id, runtime)
-        return True
+
+        def _apply(runtime: TaskRuntime) -> None:
+            runtime.last_progress_at = now
+            runtime.stalled_at = None
+            runtime.stall_diagnostics = None
+            runtime.updated_at = now
+
+        # 在 _runtime_lock 内基于最新 runtime 修改，避免用锁外快照覆盖 worker 已写入的
+        # status/child_pid/child_pgid；已是终态时 _update_runtime 不写入且返回 None。
+        return self._update_runtime(task_id, _apply) is not None
 
     def begin_tool_call(self) -> None:
         """Track a foreground tool call owned by this manager's agent."""

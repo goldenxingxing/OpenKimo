@@ -102,6 +102,19 @@ async function response<T>(value: Response): Promise<T> {
       const body = (await value.json()) as { detail?: unknown };
       if (typeof body.detail === "string" && body.detail) {
         message = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        // FastAPI 的 422 校验错误把 detail 作为 {loc, msg, type} 数组返回；
+        // 不提取就只剩通用的 "Request failed (422)"，用户看不出哪个字段不合法。
+        const details = body.detail
+          .map((item) =>
+            item && typeof item === "object" && "msg" in item
+              ? String((item as { msg: unknown }).msg)
+              : "",
+          )
+          .filter((text) => text.length > 0);
+        if (details.length > 0) {
+          message = details.join("; ");
+        }
       }
     } catch {
       // Keep the status-based fallback.
@@ -151,8 +164,15 @@ export async function deleteWikiPage(path: string, expectedRevision: number): Pr
   );
 }
 
-export async function searchWiki(query: string, limit = 30): Promise<WikiSearchHit[]> {
-  const params = new URLSearchParams({ q: query, limit: String(limit) });
+/** 后端 search_wiki 的 limit 约束为 1..20（超出会被 422 拒绝），这里夹紧。 */
+export const WIKI_SEARCH_MAX_LIMIT = 20;
+
+export async function searchWiki(
+  query: string,
+  limit = WIKI_SEARCH_MAX_LIMIT,
+): Promise<WikiSearchHit[]> {
+  const clamped = Math.min(Math.max(Math.trunc(limit) || 1, 1), WIKI_SEARCH_MAX_LIMIT);
+  const params = new URLSearchParams({ q: query, limit: String(clamped) });
   return response(await request(`/api/admin/wiki/search?${params}`));
 }
 

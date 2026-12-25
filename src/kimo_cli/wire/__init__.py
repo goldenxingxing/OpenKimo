@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import copy
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +15,13 @@ from kimo_cli.wire.file import WireFile
 from kimo_cli.wire.types import ContentPart, ToolCallPart, WireMessage, is_wire_message
 
 WireMessageQueue = BroadcastQueue[WireMessage]
+
+
+def _task_is_being_cancelled() -> bool:
+    """Whether *this* task has a pending cancellation request (py3.11+)."""
+    task = asyncio.current_task()
+    cancelling = getattr(task, "cancelling", None)
+    return bool(callable(cancelling) and cancelling() > 0)
 
 
 class Wire:
@@ -43,12 +49,21 @@ class Wire:
         )
 
         if file_backend is not None:
-            # record all complete Wire messages to the file backend
+            # Record all complete Wire messages to the file backend. The recorder
+            # owns its own subscription queue; it must be unsubscribed when the
+            # recorder exits (e.g. LeaseLostError), otherwise every later merged
+            # message piles up in an unbounded queue nobody reads.
+            recorder_queue = self._merged_queue.subscribe()
+
+            def _on_recorder_exit() -> None:
+                self._merged_queue.unsubscribe(recorder_queue)
+                self._resolve_record_waiters()
+
             self._recorder = _WireRecorder(
                 file_backend,
-                self._merged_queue.subscribe(),
+                recorder_queue,
                 on_recorded=self._note_merged_recorded,
-                on_exit=self._resolve_record_waiters,
+                on_exit=_on_recorder_exit,
             )
         else:
             self._recorder = None
@@ -228,8 +243,23 @@ class _WireRecorder:
         self._task = asyncio.create_task(self._consume_loop(queue))
 
     async def join(self) -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
+        """Wait for the recorder to drain its queue.
+
+        Shielded: cancelling whoever awaits this must not cancel the recorder
+        mid-drain, which dropped every message ``Wire.shutdown()`` had just
+        queued. A CancelledError is swallowed only when it came from the
+        recorder task itself (a genuine recorder shutdown); the caller's own
+        cancellation is re-raised so it propagates to ``run_soul``'s caller.
+        """
+        task = self._task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if _task_is_being_cancelled():
+                raise
+            if task.cancelled():
+                return
+            raise
 
     def _notify_recorded(self) -> None:
         if self._on_recorded is not None:

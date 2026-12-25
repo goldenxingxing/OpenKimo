@@ -25,9 +25,50 @@ import sys
 log = logging.getLogger(__name__)
 
 _ERROR_ALREADY_EXISTS = 183
+_ERROR_ACCESS_DENIED = 5
+
+# SDDL: DACL granting Everyone GENERIC_ALL. A Global\ mutex created with the
+# default DACL can only be opened by the user who created it, so a second user's
+# tray app would get ERROR_ACCESS_DENIED instead of "already exists" and the
+# guard would never see the first instance.
+_SDDL_EVERYONE_FULL = "D:(A;;GA;;;WD)"
+_SDDL_REVISION_1 = 1
 
 # Handle kept at module scope: the mutex lives exactly as long as this process.
 _handle: int | None = None
+
+
+def _security_attributes(ctypes, wintypes):  # noqa: ANN001, ANN202
+    """SECURITY_ATTRIBUTES granting Everyone access, or None on failure.
+
+    Returns ``(attributes, descriptor)`` — the caller must keep the descriptor
+    alive until CreateMutexW has copied it.
+    """
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPVOID),
+        wintypes.PULONG,
+    ]
+    convert.restype = wintypes.BOOL
+    descriptor = wintypes.LPVOID()
+    if not convert(_SDDL_EVERYONE_FULL, _SDDL_REVISION_1, ctypes.byref(descriptor), None):
+        return None, None
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    attributes = _SecurityAttributes()
+    attributes.nLength = ctypes.sizeof(_SecurityAttributes)
+    attributes.lpSecurityDescriptor = descriptor
+    attributes.bInheritHandle = False
+    return attributes, descriptor
 
 
 def acquire(app_name: str) -> bool:
@@ -48,14 +89,36 @@ def acquire(app_name: str) -> bool:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [wintypes.LPCVOID, wintypes.BOOL, wintypes.LPCWSTR]
         kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
 
-        # "Local\" scopes the name to this login session, so two different users
-        # on the same machine each get their own instance — they have separate
-        # app data and separate ports anyway.
-        name = f"Local\\{app_name}-tray-singleton"
-        handle = kernel32.CreateMutexW(None, False, name)
+        # "Global\" so the scope matches what the mutex guards: the web port
+        # (KIMO_WEB_PORT defaults to 5494 for every user, so a second logon
+        # session would otherwise start its own instance and fight over the
+        # same port — its supervisor even reaps the first one's uvicorn).
+        name = f"Global\\{app_name}-tray-singleton"
+        attributes = None
+        descriptor = None
+        try:
+            attributes, descriptor = _security_attributes(ctypes, wintypes)
+        except Exception:
+            log.exception("could not build the mutex security descriptor; using the default")
+        handle = kernel32.CreateMutexW(
+            ctypes.byref(attributes) if attributes is not None else None,
+            False,
+            name,
+        )
+        if descriptor is not None:
+            kernel32.LocalFree(descriptor)
         if not handle:
-            log.warning("CreateMutexW failed (err=%s); starting anyway", ctypes.get_last_error())
+            error = ctypes.get_last_error()
+            if error == _ERROR_ACCESS_DENIED:
+                # The global mutex exists but belongs to someone we cannot
+                # open: another instance is running. Refusing beats starting a
+                # second copy that would fight over port 5494.
+                log.warning("Global mutex exists but cannot be opened; another instance is running")
+                return False
+            log.warning("CreateMutexW failed (err=%s); starting anyway", error)
             return True
         if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
