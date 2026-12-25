@@ -17,13 +17,16 @@ dependencies = [
     # the two were byte-identical apart from import lines, and a hand-carried
     # copy had already lost two of fold_text's three normalisation axes once.
     #
-    # Upper bound is load-bearing: `carryover` on PyPI is an unrelated project
-    # (0.2.0, Claude workspace migration). The built wheel carries this line as
-    # `Requires-Dist`, and `--no-sources` releases do not include the workspace
-    # member, so an unbounded requirement silently installed the wrong package
-    # and crashed at `from carryover import fold_text`. Keep the bound until
-    # our own carryover is published under this name (or renamed).
-    "carryover>=0.1.0,<0.2",
+    # Exact pin is load-bearing: `carryover` on PyPI is an unrelated project
+    # (it publishes both 0.1.1 and 0.2.0, Claude workspace migration), so any
+    # range like `>=0.1.0,<0.2` can still resolve to the wrong package. The
+    # built wheel carries this line as `Requires-Dist`, and `--no-sources`
+    # releases do not include the workspace member, so an unpinned/wrong
+    # requirement silently installed it and crashed at `from carryover import
+    # fold_text`. Pin the workspace version exactly (PyPI has no 0.1.0, so a
+    # resolver that misses the workspace fails closed instead of installing
+    # the wrong project) until our carryover is renamed/vendored.
+    "carryover==0.1.0",
     # loguru stays >=0.6.0 because notify-py (via batrachian-toad) caps it at <=0.6.0 on 3.14+.
     "loguru>=0.6.0,<0.8",
     "prompt-toolkit==3.0.52",

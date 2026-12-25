@@ -51,6 +51,7 @@ def main() -> int:
     parser.add_argument("--root-pyproject", type=Path, required=True)
     parser.add_argument("--kosong-pyproject", type=Path, required=True)
     parser.add_argument("--pykaos-pyproject", type=Path, required=True)
+    parser.add_argument("--carryover-pyproject", type=Path, default=None)
     args = parser.parse_args()
 
     try:
@@ -74,10 +75,16 @@ def main() -> int:
         return 1
 
     errors: list[str] = []
-    for name, pyproject_path in (
+    checked = [
         ("kosong", args.kosong_pyproject),
         ("pykaos", args.pykaos_pyproject),
-    ):
+    ]
+    if args.carryover_pyproject is not None:
+        # `carryover` collides with an unrelated project on PyPI; keeping the
+        # exact pin in sync with the workspace version is what makes that pin
+        # fail closed instead of installing the wrong package.
+        checked.append(("carryover", args.carryover_pyproject))
+    for name, pyproject_path in checked:
         try:
             package_version = load_project_version(pyproject_path)
         except (OSError, ValueError) as exc:

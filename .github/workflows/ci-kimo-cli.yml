@@ -302,7 +302,8 @@ jobs:
           python scripts/check_kimo_dependency_versions.py \
             --root-pyproject pyproject.toml \
             --kosong-pyproject packages/kosong/pyproject.toml \
-            --pykaos-pyproject packages/kaos/pyproject.toml
+            --pykaos-pyproject packages/kaos/pyproject.toml \
+            --carryover-pyproject packages/carryover/pyproject.toml
 
   nix-test:
     # uv2nix fails to package the workspace since 'carryover' joined it
