@@ -25,8 +25,16 @@ class _NodeDef:
     explicit: bool
 
 
-_NODE_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
-_HEADER_RE = re.compile(r"^(flowchart|graph)\b", re.IGNORECASE)
+# Node ids may contain hyphens, but the id must not swallow the hyphens of an
+# adjacent connector: in `A-->B` the source id is `A`, not `A--`.
+_NODE_ID_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?")
+# A header is the whole statement: keyword plus optional direction. Matching
+# only `^(flowchart|graph)\b` would also match node statements such as
+# `graph[BEGIN] --> END` and silently drop them.
+_HEADER_RE = re.compile(
+    r"^(?:flowchart|graph)(?:\s+(?:TB|TD|BT|RL|LR))?\s*;?\s*$",
+    re.IGNORECASE,
+)
 
 _SHAPES = {
     "[": "]",
@@ -35,6 +43,9 @@ _SHAPES = {
 }
 _EDGE_LABEL_RE = re.compile(r"--\s*([^>-][^>]*)\s*-->")
 _ARROW_RE = re.compile(r"[-.=]+>")
+# `:::class` shorthand attached to a node token (consumed after the node's
+# closing shape delimiter, never inside its label).
+_STYLE_CLASS_RE = re.compile(r":::[A-Za-z0-9_-]+")
 
 
 def parse_mermaid_flowchart(text: str) -> Flow:
@@ -43,27 +54,32 @@ def parse_mermaid_flowchart(text: str) -> Flow:
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = _strip_comment(raw_line).strip()
-        if not line or line.startswith("%%"):
+        # `;` is an optional statement terminator in Mermaid.
+        while line.endswith(";"):
+            line = line[:-1].rstrip()
+        if not line:
             continue
         if _HEADER_RE.match(line):
             continue
         if _is_style_line(line):
             continue
-        line = _strip_style_tokens(line)
 
-        edge = _try_parse_edge_line(line, line_no)
-        if edge is not None:
-            src_spec, label, dst_spec = edge
-            src_node = _add_node(nodes, src_spec, line_no)
-            dst_node = _add_node(nodes, dst_spec, line_no)
-            flow_edge = FlowEdge(src=src_node.id, dst=dst_node.id, label=label)
-            outgoing.setdefault(flow_edge.src, []).append(flow_edge)
-            outgoing.setdefault(flow_edge.dst, [])
+        # Malformed tokens, labels and edges raise FlowParseError instead of
+        # being dropped or degraded into a partial graph that still validates.
+        src_spec, idx = _parse_node_token(line, 0, line_no)
+        chain = _parse_edge_chain(line, idx, line_no)
+        if not chain:
+            _add_node(nodes, src_spec, line_no)
             continue
 
-        node_spec = _try_parse_node_line(line, line_no)
-        if node_spec is not None:
-            _add_node(nodes, node_spec, line_no)
+        src_node = _add_node(nodes, src_spec, line_no)
+        previous = src_node
+        for label, dst_spec in chain:
+            dst_node = _add_node(nodes, dst_spec, line_no)
+            flow_edge = FlowEdge(src=previous.id, dst=dst_node.id, label=label)
+            outgoing.setdefault(flow_edge.src, []).append(flow_edge)
+            outgoing.setdefault(flow_edge.dst, [])
+            previous = dst_node
 
     flow_nodes = {node_id: node_def.node for node_id, node_def in nodes.items()}
     for node_id in flow_nodes:
@@ -74,42 +90,47 @@ def parse_mermaid_flowchart(text: str) -> Flow:
     return Flow(nodes=flow_nodes, outgoing=outgoing, begin_id=begin_id, end_id=end_id)
 
 
-def _try_parse_edge_line(line: str, line_no: int) -> tuple[_NodeSpec, str | None, _NodeSpec] | None:
-    try:
-        src_spec, idx = _parse_node_token(line, 0, line_no)
-    except FlowParseError:
-        return None
+def _parse_edge_chain(line: str, idx: int, line_no: int) -> list[tuple[str | None, _NodeSpec]]:
+    """Parse the connector/node segments following a source node token.
 
-    # Locate the connector right after the source node token (which is already
-    # outside any source label, quotes, or brackets). Never search from the end
-    # of the line: a destination label such as `B["count > 0"]` or `B[a > b]`
-    # contains `>` and would otherwise be mistaken for the arrow.
+    Chained edges (`A --> B --> C`) are parsed segment by segment; each pair of
+    adjacent nodes becomes one edge. Anything after the node token that is not
+    a connector (or trailing garbage after the last node) is an error: dropping
+    it silently would lose edges from the workflow graph.
+    """
+    chain: list[tuple[str | None, _NodeSpec]] = []
     pos = _skip_ws(line, idx)
-    label: str | None = None
-    arrow_match = _ARROW_RE.match(line, pos)
-    if arrow_match is not None:
-        dst_start = _skip_ws(line, arrow_match.end())
+    while pos < len(line):
+        label: str | None = None
+        # Locate the connector right after the previous node token (which is
+        # already outside any label, quotes or brackets). Never search from the
+        # end of the line: a destination label such as `B["count > 0"]` or
+        # `B[a > b]` contains `>` and would be mistaken for the arrow.
+        arrow_match = _ARROW_RE.match(line, pos)
+        if arrow_match is not None:
+            dst_start = arrow_match.end()
+        else:
+            edge_match = _EDGE_LABEL_RE.match(line, pos)
+            if edge_match is not None:
+                label = edge_match.group(1).strip() or None
+                dst_start = edge_match.end()
+            elif line.startswith("---", pos):
+                dst_start = pos + 3
+            else:
+                raise FlowParseError(_line_error(line_no, "Expected an edge connector"))
+
+        dst_start = _skip_ws(line, dst_start)
         if dst_start < len(line) and line[dst_start] == "|":
             pipe_end = line.find("|", dst_start + 1)
-            if pipe_end != -1:
-                label = line[dst_start + 1 : pipe_end].strip() or None
-                dst_start = _skip_ws(line, pipe_end + 1)
-    else:
-        edge_match = _EDGE_LABEL_RE.match(line, pos)
-        if edge_match is not None:
-            label = edge_match.group(1).strip() or None
-            dst_start = _skip_ws(line, edge_match.end())
-        elif line.startswith("---", pos):
-            dst_start = _skip_ws(line, pos + 3)
-        else:
-            return None
+            if pipe_end == -1:
+                raise FlowParseError(_line_error(line_no, "Unclosed edge label"))
+            label = line[dst_start + 1 : pipe_end].strip() or None
+            dst_start = _skip_ws(line, pipe_end + 1)
 
-    try:
-        dst_spec, _ = _parse_node_token(line, dst_start, line_no)
-    except FlowParseError:
-        return None
-
-    return src_spec, label, dst_spec
+        dst_spec, pos = _parse_node_token(line, dst_start, line_no)
+        chain.append((label, dst_spec))
+        pos = _skip_ws(line, pos)
+    return chain
 
 
 def _parse_node_token(line: str, idx: int, line_no: int) -> tuple[_NodeSpec, int]:
@@ -119,12 +140,19 @@ def _parse_node_token(line: str, idx: int, line_no: int) -> tuple[_NodeSpec, int
     node_id = match.group(0)
     idx = match.end()
 
-    if idx >= len(line) or line[idx] not in _SHAPES:
-        return _NodeSpec(node_id=node_id, label=None), idx
+    label: str | None = None
+    if idx < len(line) and line[idx] in _SHAPES:
+        close_char = _SHAPES[line[idx]]
+        idx += 1
+        label, idx = _parse_label(line, idx, close_char, line_no)
 
-    close_char = _SHAPES[line[idx]]
-    idx += 1
-    label, idx = _parse_label(line, idx, close_char, line_no)
+    # Consume an optional `:::class` shorthand here — outside any label —
+    # instead of stripping it from the whole line, which would also delete
+    # literal `:::` text inside node labels.
+    style_match = _STYLE_CLASS_RE.match(line, idx)
+    if style_match is not None:
+        idx = style_match.end()
+
     return _NodeSpec(node_id=node_id, label=label), idx
 
 
@@ -211,9 +239,24 @@ def _line_error(line_no: int, message: str) -> str:
 
 
 def _strip_comment(line: str) -> str:
+    """Cut a Mermaid `%%` comment, ignoring `%%` inside double-quoted labels."""
     if "%%" not in line:
         return line
-    return line.split("%%", 1)[0]
+    in_quote = False
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if ch == '"':
+            in_quote = not in_quote
+            idx += 1
+            continue
+        if in_quote and ch == "\\" and idx + 1 < len(line):
+            idx += 2
+            continue
+        if not in_quote and line.startswith("%%", idx):
+            return line[:idx]
+        idx += 1
+    return line
 
 
 def _is_style_line(line: str) -> bool:
@@ -231,18 +274,6 @@ def _is_style_line(line: str) -> bool:
             "direction ",
         )
     )
-
-
-def _strip_style_tokens(line: str) -> str:
-    return re.sub(r":::[A-Za-z0-9_-]+", "", line)
-
-
-def _try_parse_node_line(line: str, line_no: int) -> _NodeSpec | None:
-    try:
-        node_spec, _ = _parse_node_token(line, 0, line_no)
-    except FlowParseError:
-        return None
-    return node_spec
 
 
 def _infer_decision_nodes(

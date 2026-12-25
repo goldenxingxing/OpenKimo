@@ -72,14 +72,16 @@ function channelToForm(channel: ImChannel): ChannelFormState {
   };
 }
 
-function formToConfig(form: ChannelFormState) {
-  const timeout = Number.parseInt(form.timeout_seconds, 10);
+function formToConfig(form: ChannelFormState, timeoutSeconds: number) {
+  // The caller validates the number (Number + Number.isInteger); re-parsing the
+  // raw string with parseInt disagreed on `<input type="number">` inputs like
+  // "1e2" (accepted as 100, persisted as 1).
   return {
     show_thinking: form.show_thinking,
     group_chat_enabled: form.group_chat_enabled,
-    timeout_seconds: Number.isNaN(timeout)
-      ? DEFAULT_IM_CHANNEL_CONFIG.timeout_seconds
-      : timeout,
+    timeout_seconds: Number.isFinite(timeoutSeconds)
+      ? timeoutSeconds
+      : DEFAULT_IM_CHANNEL_CONFIG.timeout_seconds,
   };
 }
 
@@ -160,11 +162,16 @@ export function ImBridgePage({
     form: ChannelFormState;
     saving: boolean;
   } | null>(null);
+  // Identifies the active dialog instance so a save's async handlers only ever
+  // touch the dialog they started from (a late success must not close a newly
+  // opened dialog, a late failure must not clear `saving` on another save).
+  const dialogSaveRef = useRef(0);
 
   const [whitelistDialog, setWhitelistDialog] = useState<{
     channel: ImChannel;
     text: string;
     saving: boolean;
+    loading: boolean;
   } | null>(null);
 
   // Bindings region expanded inside a channel card.
@@ -177,11 +184,22 @@ export function ImBridgePage({
   const [pendingItems, setPendingItems] = useState<ImPendingUser[]>([]);
   const [pendingLoading, setPendingLoading] = useState(false);
   const [pendingBusy, setPendingBusy] = useState<string | null>(null);
+  // Staleness guard: every dialog open/close and every load bumps the counter,
+  // and pendingChannelRef names the channel whose data may be applied. Without
+  // it a late response for channel A could populate channel B's dialog, and
+  // Approve on those rows would submit B's channel id with A's externalId.
+  const pendingRequestRef = useRef(0);
+  const pendingChannelRef = useRef<number | null>(null);
 
   const loadPending = useCallback(
     async (channelId: number) => {
+      const requestId = ++pendingRequestRef.current;
       try {
-        setPendingItems(await getPending(channelId));
+        const items = await getPending(channelId);
+        if (requestId !== pendingRequestRef.current || pendingChannelRef.current !== channelId) {
+          return;
+        }
+        setPendingItems(items);
       } catch (err) {
         // Keep the previous items on a failed poll; the next tick retries.
         console.error("Failed to load pending users:", err);
@@ -192,20 +210,43 @@ export function ImBridgePage({
 
   const openPendingDialog = useCallback(
     async (channel: ImChannel) => {
+      const requestId = ++pendingRequestRef.current;
+      pendingChannelRef.current = channel.id;
       setPendingDialog({ channel });
       setPendingItems([]);
       setPendingLoading(true);
       try {
-        setPendingItems(await getPending(channel.id));
+        const items = await getPending(channel.id);
+        if (requestId !== pendingRequestRef.current || pendingChannelRef.current !== channel.id) {
+          return;
+        }
+        setPendingItems(items);
       } catch (err) {
+        if (requestId !== pendingRequestRef.current || pendingChannelRef.current !== channel.id) {
+          return;
+        }
         const message = err instanceof Error ? err.message : t("pending.loadFailed");
         toast.error(t("pending.loadFailed"), { description: message });
       } finally {
-        setPendingLoading(false);
+        if (
+          requestId === pendingRequestRef.current &&
+          pendingChannelRef.current === channel.id
+        ) {
+          setPendingLoading(false);
+        }
       }
     },
     [getPending, t],
   );
+
+  const closePendingDialog = useCallback(() => {
+    pendingRequestRef.current += 1;
+    pendingChannelRef.current = null;
+    setPendingDialog(null);
+    setPendingItems([]);
+    setPendingLoading(false);
+    setPendingBusy(null);
+  }, []);
 
   // Poll the pending list every 10s while the dialog is open.
   useEffect(() => {
@@ -224,16 +265,21 @@ export function ImBridgePage({
       if (!pendingDialog) {
         return;
       }
+      const channelId = pendingDialog.channel.id;
       setPendingBusy(externalId);
       try {
-        await approvePending(pendingDialog.channel.id, externalId);
+        await approvePending(channelId, externalId);
         toast.success(t("pending.approved"));
-        await loadPending(pendingDialog.channel.id);
+        if (pendingChannelRef.current === channelId) {
+          await loadPending(channelId);
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : t("pending.actionFailed");
         toast.error(t("pending.actionFailed"), { description: message });
       } finally {
-        setPendingBusy(null);
+        if (pendingChannelRef.current === channelId) {
+          setPendingBusy(null);
+        }
       }
     },
     [pendingDialog, approvePending, loadPending, t],
@@ -244,26 +290,33 @@ export function ImBridgePage({
       if (!pendingDialog) {
         return;
       }
+      const channelId = pendingDialog.channel.id;
       setPendingBusy(externalId);
       try {
-        await dismissPending(pendingDialog.channel.id, externalId);
+        await dismissPending(channelId, externalId);
         toast.success(t("pending.dismissed"));
-        await loadPending(pendingDialog.channel.id);
+        if (pendingChannelRef.current === channelId) {
+          await loadPending(channelId);
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : t("pending.actionFailed");
         toast.error(t("pending.actionFailed"), { description: message });
       } finally {
-        setPendingBusy(null);
+        if (pendingChannelRef.current === channelId) {
+          setPendingBusy(null);
+        }
       }
     },
     [pendingDialog, dismissPending, loadPending, t],
   );
 
   const openAddDialog = useCallback(() => {
+    dialogSaveRef.current += 1;
     setDialog({ mode: "add", channel: null, form: EMPTY_CHANNEL_FORM, saving: false });
   }, []);
 
   const openEditDialog = useCallback((channel: ImChannel) => {
+    dialogSaveRef.current += 1;
     setDialog({
       mode: "edit",
       channel,
@@ -271,6 +324,16 @@ export function ImBridgePage({
       saving: false,
     });
   }, []);
+
+  // Escape / outside click / the X button all land here, so the "saving" lock
+  // has to be enforced here too (a disabled Cancel button alone is bypassed).
+  const closeDialog = useCallback(() => {
+    if (dialog?.saving) {
+      return;
+    }
+    dialogSaveRef.current += 1;
+    setDialog(null);
+  }, [dialog]);
 
   const updateFormField = useCallback(
     <K extends keyof ChannelFormState>(field: K, value: ChannelFormState[K]) => {
@@ -304,6 +367,7 @@ export function ImBridgePage({
       toast.error(t("channel.fields.timeoutInvalid"));
       return;
     }
+    const saveId = ++dialogSaveRef.current;
     setDialog({ ...dialog, saving: true });
     try {
       if (mode === "add") {
@@ -312,7 +376,7 @@ export function ImBridgePage({
           name: form.name.trim(),
           app_id: form.app_id.trim(),
           app_secret: form.app_secret,
-          config: formToConfig(form),
+          config: formToConfig(form, parsedTimeout),
         });
         toast.success(t("toast.created"));
       } else if (channel) {
@@ -321,15 +385,19 @@ export function ImBridgePage({
           app_id: form.app_id.trim(),
           // Empty string means "leave unchanged" on the backend.
           app_secret: form.app_secret,
-          config: formToConfig(form),
+          config: formToConfig(form, parsedTimeout),
         });
         toast.success(t("toast.saved"));
       }
-      setDialog(null);
+      if (saveId === dialogSaveRef.current) {
+        setDialog(null);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : t("toast.error");
       toast.error(t("toast.error"), { description: message });
-      setDialog((prev) => (prev ? { ...prev, saving: false } : prev));
+      if (saveId === dialogSaveRef.current) {
+        setDialog((prev) => (prev ? { ...prev, saving: false } : prev));
+      }
     }
   }, [dialog, createChannel, updateChannel, t]);
 
@@ -364,51 +432,69 @@ export function ImBridgePage({
   );
 
   const whitelistRequestRef = useRef(0);
+  const whitelistSaveRef = useRef(0);
 
   const closeWhitelistDialog = useCallback(() => {
     whitelistRequestRef.current += 1;
+    whitelistSaveRef.current += 1;
     setWhitelistDialog(null);
   }, []);
 
   const openWhitelistDialog = useCallback(
     async (channel: ImChannel) => {
       const requestId = ++whitelistRequestRef.current;
-      setWhitelistDialog({ channel, text: "", saving: false });
+      setWhitelistDialog({ channel, text: "", saving: false, loading: true });
       try {
         const openIds = await getWhitelist(channel.id);
         if (requestId !== whitelistRequestRef.current) return;
         setWhitelistDialog((prev) =>
           prev && prev.channel.id === channel.id
-            ? { ...prev, text: openIds.join("\n") }
+            ? {
+                ...prev,
+                // Keep anything the user already typed (the textarea is
+                // disabled while loading, but never overwrite edits).
+                text: prev.text ? prev.text : openIds.join("\n"),
+                loading: false,
+              }
             : prev,
         );
       } catch (err) {
         if (requestId !== whitelistRequestRef.current) return;
         const message = err instanceof Error ? err.message : t("whitelist.loadFailed");
         toast.error(t("whitelist.loadFailed"), { description: message });
-        setWhitelistDialog(null);
+        setWhitelistDialog((prev) =>
+          prev && prev.channel.id === channel.id && !prev.saving ? null : prev,
+        );
       }
     },
     [getWhitelist, t],
   );
 
   const handleSaveWhitelist = useCallback(async () => {
-    if (!whitelistDialog) {
+    // Saving before the initial load resolved would PUT an empty/partial list
+    // and wipe the channel's existing whitelist.
+    if (!whitelistDialog || whitelistDialog.loading) {
       return;
     }
+    const channelId = whitelistDialog.channel.id;
+    const saveId = ++whitelistSaveRef.current;
     const openIds = whitelistDialog.text
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
-    setWhitelistDialog({ ...whitelistDialog, saving: true });
+    setWhitelistDialog((prev) => (prev ? { ...prev, saving: true } : prev));
     try {
-      await setWhitelist(whitelistDialog.channel.id, openIds);
+      await setWhitelist(channelId, openIds);
+      if (saveId !== whitelistSaveRef.current) return;
       toast.success(t("whitelist.saved"));
       closeWhitelistDialog();
     } catch (err) {
+      if (saveId !== whitelistSaveRef.current) return;
       const message = err instanceof Error ? err.message : t("whitelist.saveFailed");
       toast.error(t("whitelist.saveFailed"), { description: message });
-      setWhitelistDialog((prev) => (prev ? { ...prev, saving: false } : prev));
+      setWhitelistDialog((prev) =>
+        prev && prev.channel.id === channelId ? { ...prev, saving: false } : prev,
+      );
     }
   }, [whitelistDialog, setWhitelist, closeWhitelistDialog, t]);
 
@@ -626,7 +712,9 @@ export function ImBridgePage({
       {/* Add / Edit channel dialog */}
       <Dialog
         open={dialog !== null}
-        onOpenChange={(open) => !open && setDialog(null)}
+        onOpenChange={(open) => {
+          if (!open) closeDialog();
+        }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
@@ -769,11 +857,7 @@ export function ImBridgePage({
             </div>
           )}
           <DialogFooter className="gap-2">
-            <Button
-              variant="outline"
-              onClick={() => setDialog(null)}
-              disabled={dialog?.saving}
-            >
+            <Button variant="outline" onClick={closeDialog} disabled={dialog?.saving}>
               {t("actions.cancel")}
             </Button>
             <Button onClick={handleSaveDialog} disabled={dialog?.saving}>
@@ -797,7 +881,10 @@ export function ImBridgePage({
       {/* Whitelist dialog */}
       <Dialog
         open={whitelistDialog !== null}
-        onOpenChange={(open) => !open && closeWhitelistDialog()}
+        onOpenChange={(open) => {
+          if (open || whitelistDialog?.saving) return;
+          closeWhitelistDialog();
+        }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
@@ -813,6 +900,7 @@ export function ImBridgePage({
             rows={8}
             placeholder={t("whitelist.placeholder")}
             value={whitelistDialog?.text ?? ""}
+            disabled={whitelistDialog?.loading || whitelistDialog?.saving}
             onChange={(e) =>
               setWhitelistDialog((prev) =>
                 prev ? { ...prev, text: e.target.value } : prev,
@@ -829,7 +917,7 @@ export function ImBridgePage({
             </Button>
             <Button
               onClick={handleSaveWhitelist}
-              disabled={whitelistDialog?.saving}
+              disabled={whitelistDialog?.loading || whitelistDialog?.saving}
             >
               {whitelistDialog?.saving ? (
                 <>
@@ -847,7 +935,9 @@ export function ImBridgePage({
       {/* Pending authorization dialog */}
       <Dialog
         open={pendingDialog !== null}
-        onOpenChange={(open) => !open && setPendingDialog(null)}
+        onOpenChange={(open) => {
+          if (!open) closePendingDialog();
+        }}
       >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
@@ -917,7 +1007,7 @@ export function ImBridgePage({
             </div>
           )}
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setPendingDialog(null)}>
+            <Button variant="outline" onClick={closePendingDialog}>
               {t("actions.close")}
             </Button>
           </DialogFooter>

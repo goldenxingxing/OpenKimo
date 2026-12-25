@@ -147,14 +147,27 @@ def _coerce_env_str(value: Any, field: str, name: Any) -> str | None:
 #: ``_build_global_config`` (via ``get_effective_model_names``) while holding it.
 _config_file_lock = threading.RLock()
 
+#: Serializes "persist config.toml + push the new compaction ratio to live
+#: workers" as one critical section. ``_config_file_lock`` is thread-bound and
+#: must never be held across an ``await``; releasing it after the save lets two
+#: concurrent PATCHes push their ratios in the opposite order (leaving workers
+#: on the older value while the file holds the newer one). PATCH and PUT share
+#: this lock so a TOML write cannot be undone in running workers either.
+_config_update_async_lock = asyncio.Lock()
 
-def _build_global_config() -> GlobalConfig:
-    """Build GlobalConfig from kimo-cli config, serialized against other writers."""
+
+def _build_global_config(*, persist: bool = True) -> GlobalConfig:
+    """Build GlobalConfig from kimo-cli config, serialized against other writers.
+
+    ``persist=False`` returns the merged/filtered in-memory snapshot without
+    writing it back — used by the read endpoint in deployments that forbid
+    config writes (``restrict_sensitive_apis``).
+    """
     with _config_file_lock:
-        return _build_global_config_unlocked()
+        return _build_global_config_unlocked(persist=persist)
 
 
-def _build_global_config_unlocked() -> GlobalConfig:
+def _build_global_config_unlocked(*, persist: bool = True) -> GlobalConfig:
     """Build GlobalConfig from kimo-cli config.
 
     Environment variables (``LLM_PROVIDERS`` and legacy vendor-prefixed keys)
@@ -191,15 +204,12 @@ def _build_global_config_unlocked() -> GlobalConfig:
     # stale leftovers in config.toml (from a config migration, a non-Settings
     # writer, or a failed prune) and must not be served to the admin panel nor
     # written back. Empty set (no LLM_PROVIDERS) keeps legacy/plain-config mode.
-    env_provider_names: set[str] = (
-        {
-            cast("str", p.get("name"))
-            for p in providers_list
-            if isinstance(p.get("name"), str) and p.get("name")
-        }
-        if providers_list
-        else set()
-    )
+    #
+    # Built only from entries that pass every check below and are actually
+    # merged: an entry with a bad type / missing fields must not reserve its
+    # name (that would keep a stale same-named model, or — when it is the only
+    # entry — make the prune delete every working model and persist the wipe).
+    env_provider_names: set[str] = set()
     if providers_list:
         for p in providers_list:
             name = p.get("name")
@@ -242,7 +252,10 @@ def _build_global_config_unlocked() -> GlobalConfig:
 
             try:
                 max_ctx_int = int(max_ctx)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError: YAML `.inf` parses to float('inf') and
+                # int(inf) raises it — a subclass of neither TypeError nor
+                # ValueError, so it escaped and 500'd every config read.
                 max_ctx_int = 1000000
 
             if provider_type not in _VALID_PROVIDER_TYPES:
@@ -267,6 +280,9 @@ def _build_global_config_unlocked() -> GlobalConfig:
                 cap for cap in ALL_MODEL_CAPABILITIES if cap in caps_set
             }
 
+            # The entry is valid and is merged: its name becomes authoritative.
+            env_provider_names.add(name)
+
             # Add provider if not already present
             if name not in config.providers:
                 config.providers[name] = LLMProvider(
@@ -287,7 +303,7 @@ def _build_global_config_unlocked() -> GlobalConfig:
                 )
                 env_models_added = True
 
-        if not config.default_model:
+        if env_provider_names and not config.default_model:
             default_provider = os.environ.get("LLM_DEFAULT_PROVIDER", "").lower()
             if default_provider:
                 for model_name in config.models:
@@ -386,7 +402,7 @@ def _build_global_config_unlocked() -> GlobalConfig:
         if config.default_model and config.default_model not in config.models:
             config.default_model = next(iter(config.models), "")
             pruned_stale = True
-    if env_models_added or pruned_stale:
+    if (env_models_added or pruned_stale) and persist:
         save_config(config)
         logger.info("Merged environment LLM providers into config.toml")
 
@@ -542,7 +558,15 @@ def _apply_global_config_update(request: UpdateGlobalConfigRequest) -> bool:
 async def get_global_config(http_request: Request) -> GlobalConfig:
     """Get global (kimo-cli) config snapshot."""
     _ensure_config_access(http_request)
+    state = getattr(getattr(http_request, "app", None), "state", None)
+    restrict_writes = bool(getattr(state, "restrict_sensitive_apis", False))
     # File I/O (load, and possibly a merge-save) must not stall the event loop.
+    # When config writes are disabled this GET must not write either: the env
+    # merge/prune in the builder would otherwise save (and prune) config.toml
+    # from a read endpoint, bypassing the write restriction and tying read
+    # availability to disk write permissions. It still returns the merged view.
+    if restrict_writes:
+        return await asyncio.to_thread(_build_global_config, persist=False)
     return await asyncio.to_thread(_build_global_config)
 
 
@@ -556,18 +580,23 @@ async def update_global_config(
     _ensure_config_access(http_request)
     _ensure_sensitive_apis_allowed(http_request)
 
-    ratio_changed = await asyncio.to_thread(_apply_global_config_update, request)
+    # Persisting the ratio and pushing it to live workers is one critical
+    # section: if the lock were released after the save (the save runs in a
+    # thread), a second PATCH could save later but push earlier, leaving live
+    # workers on a ratio that no longer matches config.toml.
+    async with _config_update_async_lock:
+        ratio_changed = await asyncio.to_thread(_apply_global_config_update, request)
 
-    # The compaction ratio is read fresh on every step, so live workers can be
-    # retuned in place. Do it before any restart decision: a session that picks
-    # up the new value this way never needs to be interrupted for it.
-    retuned: list[str] = []
-    if ratio_changed:
-        assert request.compaction_trigger_ratio is not None
-        retuned = [
-            str(sid)
-            for sid in await runner.apply_compaction_ratio(request.compaction_trigger_ratio)
-        ]
+        # The compaction ratio is read fresh on every step, so live workers can
+        # be retuned in place. Do it before any restart decision: a session that
+        # picks up the new value this way never needs to be interrupted for it.
+        retuned: list[str] = []
+        if ratio_changed:
+            assert request.compaction_trigger_ratio is not None
+            retuned = [
+                str(sid)
+                for sid in await runner.apply_compaction_ratio(request.compaction_trigger_ratio)
+            ]
 
     # Restart running workers to apply config changes
     restarted: list[str] = []
@@ -677,13 +706,29 @@ async def update_config_toml(
             detail="Content-Type must be application/json",
         )
 
-    try:
-        await asyncio.to_thread(_write_config_toml, request.content)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.warning("Failed to update config.toml: {error}", error=e)
-        return UpdateConfigTomlResponse(success=False, error="Failed to save configuration")
+    # Same critical section as PATCH: the write and the live-worker push of
+    # the persisted ratio must not interleave with a concurrent PATCH, or the
+    # last writer to disk would not be the last value pushed to workers.
+    async with _config_update_async_lock:
+        try:
+            await asyncio.to_thread(_write_config_toml, request.content)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("Failed to update config.toml: {error}", error=e)
+            return UpdateConfigTomlResponse(success=False, error="Failed to save configuration")
+
+        # A PUT can change loop_control.compaction_trigger_ratio; the worker
+        # restart below skips busy sessions, so push the persisted value to
+        # live workers right away (the ratio is read fresh on each step).
+        try:
+            persisted_ratio = await asyncio.to_thread(
+                lambda: load_config().loop_control.compaction_trigger_ratio
+            )
+            if runner is not None:
+                await runner.apply_compaction_ratio(persisted_ratio)
+        except Exception as e:
+            logger.warning("Failed to push the compaction ratio to workers: {error}", error=e)
 
     # Config only reaches a session worker when it (re)starts; restart
     # idle workers so provider edits apply to live sessions instead of

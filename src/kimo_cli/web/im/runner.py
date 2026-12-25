@@ -29,7 +29,13 @@ from kimo_cli.session import Session as KimoCLISession
 from kimo_cli.session_state import load_session_state, save_session_state
 from kimo_cli.utils.logging import logger
 from kimo_cli.web.im import db
-from kimo_cli.wire.types import QuestionRequest, WireMessage
+from kimo_cli.wire.types import (
+    QuestionRequest,
+    StepBegin,
+    StepInterrupted,
+    StepRetry,
+    WireMessage,
+)
 
 # Auto-answer text for interactive questions (AskUserQuestion) in IM turns.
 # IM has no channel to carry the question out or an answer back, so the model
@@ -108,13 +114,34 @@ async def _load_or_create_session(
         if candidate is not None:
             session = candidate
         else:
-            logger.warning(
-                "IM binding {channel}/{external} points at a missing session"
-                " ({bound}); creating a fresh one",
-                channel=channel_id,
-                external=external_id,
-                bound=bound_id,
-            )
+            # The binding may point at a session created in the digest
+            # workspace while a pre-digest legacy directory still exists on
+            # disk (possibly another sender's). Looking only at the legacy dir
+            # would report the session missing and then create/bind a *new*
+            # session inside that shared legacy workspace — the approval gate
+            # is lifted for IM, so that hands the new sender read/write access
+            # to the other sender's files.
+            digest_dir = workspace_path(channel_id, external_id)
+            if digest_dir != work_dir_path:
+                digest = KaosPath.unsafe_from_local_path(digest_dir)
+                candidate = await KimoCLISession.find(digest, bound_id)
+                if candidate is not None:
+                    session = candidate
+                    work_dir_path = digest_dir
+                    work_dir = digest
+                else:
+                    # Never create a fresh session inside the legacy dir of a
+                    # binding whose session could not be found there.
+                    work_dir_path = digest_dir
+                    work_dir = digest
+            if session is None:
+                logger.warning(
+                    "IM binding {channel}/{external} points at a missing session"
+                    " ({bound}); creating a fresh one",
+                    channel=channel_id,
+                    external=external_id,
+                    bound=bound_id,
+                )
 
     if session is None:
         work_dir_path.mkdir(parents=True, exist_ok=True)
@@ -132,6 +159,15 @@ async def _load_or_create_session(
             sid=session.id,
         )
     return session
+
+
+# ``KimoCLI.run`` chdirs the *process* into the session workspace. IM turns
+# execute in-process inside the web server, so two senders' turns would
+# otherwise interleave their chdir intervals and run with each other's cwd.
+# Serialize that interval process-wide (the cross-sender corruption is what
+# this removes; a handler reading the cwd while a turn runs can still observe
+# it — fully removing that needs driving the soul directly instead of via cwd).
+_CHDIR_SERIALIZE_LOCK = asyncio.Lock()
 
 
 class ImTurnRunner:
@@ -159,7 +195,7 @@ class ImTurnRunner:
         timeout_seconds: float,
     ) -> str:
         """Run one turn; returns the assistant's reply text (may be empty)."""
-        async with self._lock_for(channel_id, external_id):
+        async with self._lock_for(channel_id, external_id), _CHDIR_SERIALIZE_LOCK:
             session = await _load_or_create_session(
                 channel_id, external_id, display_name, channel_label
             )
@@ -172,6 +208,13 @@ class ImTurnRunner:
         try:
             async for msg in kimo.run(cast("list[ContentPart]", user_input), cancel_event):
                 if _auto_answer_question(msg):
+                    continue
+                # Only the final step's assistant text is the reply. A
+                # multi-step turn (tool use, retries, interruptions) yields the
+                # text of every step; concatenating them returns intermediate
+                # "Let me check …" narration and repeated final answers.
+                if isinstance(msg, StepBegin | StepInterrupted | StepRetry):
+                    texts.clear()
                     continue
                 if isinstance(msg, TextPart):
                     texts.append(msg.text)
