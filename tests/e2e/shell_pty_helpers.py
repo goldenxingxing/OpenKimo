@@ -9,6 +9,7 @@ import os
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -45,7 +46,32 @@ def make_work_dir(tmp_path: Path) -> Path:
     return _make_work_dir(tmp_path)
 
 
+def _strip_incomplete_tail(text: str) -> str:
+    """Drop an unterminated escape sequence still being received at the end.
+
+    A half-arrived CSI/OSC sequence would otherwise leave a few payload bytes
+    in one snapshot that vanish from the next, shrinking the normalized text
+    under any offset a caller took with ``mark()`` in between.
+    """
+    index = len(text)
+    while True:
+        esc = text.rfind("\x1b", 0, index)
+        if esc == -1:
+            return text[:index]
+        tail = text[esc:]
+        if tail.startswith("\x1b["):
+            complete = CSI_RE.match(tail) is not None
+        elif tail.startswith("\x1b]"):
+            complete = OSC_RE.match(tail) is not None
+        else:
+            complete = OTHER_ESCAPE_RE.match(tail) is not None
+        if complete:
+            return text[:index]
+        index = esc
+
+
 def _normalize_terminal_text(text: str) -> str:
+    text = _strip_incomplete_tail(text)
     text = text.replace("\r\n", "\n")
     text = text.replace("\r", "\n")
     text = OSC_RE.sub("", text)
@@ -63,7 +89,8 @@ def _set_window_size(fd: int, *, columns: int, lines: int) -> None:
 
 def _preexec_for_tty(slave_fd: int):
     def _run() -> None:
-        os.setsid()
+        # ``start_new_session=True`` has already made this child a session
+        # leader; acquiring the controlling terminal is all that is left.
         fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
     return _run
@@ -78,6 +105,10 @@ class ShellPTYProcess:
     _data_condition: threading.Condition = field(default_factory=threading.Condition)
     _reader_stop: threading.Event = field(default_factory=threading.Event)
     _reader_thread: threading.Thread | None = None
+    _reader_done: bool = False
+    #: Process group to signal on teardown; ``None`` when the shell was not
+    #: started as its own session leader.
+    pgid: int | None = None
 
     def normalized_text(self) -> str:
         return _normalize_terminal_text(self.raw_text())
@@ -113,28 +144,37 @@ class ShellPTYProcess:
         self._reader_thread.start()
 
     def _read_loop(self) -> None:
-        while not self._reader_stop.is_set():
-            try:
-                ready, _, _ = select.select([self.master_fd], [], [], 0.05)
-            except (OSError, ValueError):
-                break
-            if not ready:
-                continue
-            try:
-                chunk = os.read(self.master_fd, 65536)
-            except OSError as exc:
-                if exc.errno == errno.EIO:
+        try:
+            while not self._reader_stop.is_set():
+                try:
+                    ready, _, _ = select.select([self.master_fd], [], [], 0.05)
+                except (OSError, ValueError):
                     break
-                continue
-            if not chunk:
-                break
-            self._append_output(chunk)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(self.master_fd, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    continue
+                if not chunk:
+                    break
+                self._append_output(chunk)
+        finally:
+            # Announce completion so drain loops can stop on that signal instead
+            # of guessing with a single short empty read.
+            with self._data_condition:
+                self._reader_done = True
+                self._data_condition.notify_all()
 
     def read_available(self, timeout: float = 0.1) -> bytes:
         """Return output buffered by the reader thread, waiting up to *timeout*."""
         deadline = time.monotonic() + timeout
         with self._data_condition:
             while not self._pending:
+                if self._reader_done:
+                    return b""
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return b""
@@ -142,6 +182,23 @@ class ShellPTYProcess:
             chunk = bytes(self._pending)
             self._pending.clear()
             return chunk
+
+    def _drain_until_quiet(self, deadline: float) -> None:
+        """Consume buffered output until the reader finishes or *deadline* passes.
+
+        Used after the process exits: the reader thread may still be appending
+        the last bytes sitting in the kernel buffer, while a surviving
+        descendant that keeps the slave pty open can keep writing forever. Both
+        cases are resolved by waiting for the reader's completion signal, bounded
+        by the caller's deadline.
+        """
+        while not self._reader_done:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.read_available(timeout=min(0.05, remaining))
+        while self.read_available(timeout=0):
+            pass
 
     def read_until_contains(
         self, text: str, *, timeout: float = DEFAULT_TIMEOUT, after: int = 0
@@ -152,11 +209,12 @@ class ShellPTYProcess:
             if text in normalized[after:]:
                 return normalized
             if self.process.poll() is not None:
-                # Drain any final PTY output before failing.
-                while self.read_available(timeout=0.01):
-                    normalized = self.normalized_text()
-                    if text in normalized[after:]:
-                        return normalized
+                # Drain any final PTY output before failing: the reader reports
+                # when it is done, and the wait is bounded by the deadline.
+                self._drain_until_quiet(deadline)
+                normalized = self.normalized_text()
+                if text in normalized[after:]:
+                    return normalized
                 raise AssertionError(
                     f"Missing {text!r} before process exit.\n"
                     f"Return code: {self.process.returncode}\n"
@@ -172,9 +230,8 @@ class ShellPTYProcess:
                 )
             self.read_available(timeout=min(0.2, remaining))
 
-    def send_text(self, text: str) -> None:
-        _print_trace("STDIN", text)
-        data = text.encode("utf-8")
+    def _write_all(self, data: bytes) -> None:
+        """Write *data* to the non-blocking master fd, retrying until drained."""
         while data:
             try:
                 written = os.write(self.master_fd, data)
@@ -184,6 +241,10 @@ class ShellPTYProcess:
             if written <= 0:
                 break
             data = data[written:]
+
+    def send_text(self, text: str) -> None:
+        _print_trace("STDIN", text)
+        self._write_all(text.encode("utf-8"))
 
     def send_key(self, key: str) -> None:
         key_map = {
@@ -205,7 +266,7 @@ class ShellPTYProcess:
                 raise ValueError(f"Unsupported key: {key}")
             payload = key.encode("utf-8")
         _print_trace("STDIN", repr(payload))
-        os.write(self.master_fd, payload)
+        self._write_all(payload)
 
     def send_line(self, text: str) -> None:
         if text:
@@ -217,8 +278,7 @@ class ShellPTYProcess:
         while True:
             result = self.process.poll()
             if result is not None:
-                while self.read_available(timeout=0.01):
-                    pass
+                self._drain_until_quiet(min(deadline, time.monotonic() + 2.0))
                 return result
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -250,15 +310,46 @@ class ShellPTYProcess:
         if reader is not None:
             reader.join(timeout=1)
             self._reader_thread = None
-        with contextlib.suppress(Exception):
-            os.close(self.master_fd)
-        if self.process.poll() is None:
+        master_fd = self.master_fd
+        self.master_fd = -1
+        if master_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(master_fd)
+        self._terminate()
+
+    def _terminate(self) -> None:
+        """Stop the shell and everything it started.
+
+        ``start_shell_pty`` runs the shell in its own session, so its pid is
+        also the id of the process group its tool subprocesses and background
+        jobs belong to. Signalling only the leader left those alive after
+        ``close()`` — and the leader may already have exited by then — so signal
+        the whole group, escalating to SIGKILL on timeout.
+        """
+        pgid = self.pgid
+        if pgid is not None:
+            self._signal_group(pgid, signal.SIGTERM)
+        elif self.process.poll() is None:
             self.process.terminate()
-            try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=2)
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            if pgid is not None:
+                self._signal_group(pgid, signal.SIGKILL)
+            self.process.kill()
+            self.process.wait(timeout=2)
+        if pgid is not None:
+            # Members that outlived the leader (or ignored SIGTERM) are still
+            # in the group, with no leader left to reap them.
+            self._signal_group(pgid, signal.SIGKILL)
+
+    @staticmethod
+    def _signal_group(pgid: int, sig: int) -> None:
+        if pgid == os.getpgid(0):
+            # Never signal the test runner's own group.
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, sig)
 
 
 def start_shell_pty(
@@ -272,39 +363,57 @@ def start_shell_pty(
     lines: int = 40,
 ) -> ShellPTYProcess:
     master_fd, slave_fd = pty.openpty()
-    _set_window_size(master_fd, columns=columns, lines=lines)
-    _set_window_size(slave_fd, columns=columns, lines=lines)
-    os.set_blocking(master_fd, False)
+    try:
+        _set_window_size(master_fd, columns=columns, lines=lines)
+        _set_window_size(slave_fd, columns=columns, lines=lines)
+        os.set_blocking(master_fd, False)
 
-    env = make_env(home_dir)
-    env["KIMO_CLI_NO_AUTO_UPDATE"] = "1"
-    env["COLUMNS"] = str(columns)
-    env["LINES"] = str(lines)
-    env["TERM"] = "xterm-256color"
-    env["PYTHONUTF8"] = "1"
-    env["PROMPT_TOOLKIT_NO_CPR"] = "1"
-    env.pop("NO_COLOR", None)
+        env = make_env(home_dir)
+        env["KIMO_CLI_NO_AUTO_UPDATE"] = "1"
+        env["COLUMNS"] = str(columns)
+        env["LINES"] = str(lines)
+        env["TERM"] = "xterm-256color"
+        env["PYTHONUTF8"] = "1"
+        env["PROMPT_TOOLKIT_NO_CPR"] = "1"
+        env.pop("NO_COLOR", None)
 
-    cmd = [sys.executable, "-m", "kimo_cli.cli"]
-    if yolo:
-        cmd.append("--yolo")
-    cmd.extend(["--config-file", str(config_path), "--work-dir", str(work_dir)])
-    if extra_args:
-        cmd.extend(extra_args)
+        cmd = [sys.executable, "-m", "kimo_cli.cli"]
+        if yolo:
+            cmd.append("--yolo")
+        cmd.extend(["--config-file", str(config_path), "--work-dir", str(work_dir)])
+        if extra_args:
+            cmd.extend(extra_args)
 
-    process = subprocess.Popen(
-        cmd,
-        cwd=repo_root(),
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        env=env,
-        preexec_fn=_preexec_for_tty(slave_fd),
-        close_fds=True,
-    )
+        process = subprocess.Popen(
+            cmd,
+            cwd=repo_root(),
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            start_new_session=True,
+            preexec_fn=_preexec_for_tty(slave_fd),
+            close_fds=True,
+        )
+    except BaseException:
+        # Nothing owns the descriptor pair yet, so nothing else would close it.
+        for fd in (slave_fd, master_fd):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
     os.close(slave_fd)
-    shell = ShellPTYProcess(process=process, master_fd=master_fd)
-    shell.start_reader()
+    shell = ShellPTYProcess(
+        process=process,
+        master_fd=master_fd,
+        # ``start_new_session=True`` made the child a session leader, so its pid
+        # is also the id of the group holding every tool subprocess it starts.
+        pgid=process.pid,
+    )
+    try:
+        shell.start_reader()
+    except BaseException:
+        shell.close()
+        raise
     return shell
 
 

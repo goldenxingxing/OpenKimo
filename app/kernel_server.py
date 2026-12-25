@@ -4,6 +4,7 @@ Jupyter Kernel Management Server
 提供 kernel 的 reset、interrupt 和 connectionFile 查询接口
 """
 
+import contextlib
 import logging
 import os
 import threading
@@ -12,7 +13,6 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from jupyter_kernel import JupyterKernel
 from pydantic import BaseModel
@@ -60,16 +60,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS 中间件。allow_credentials 关闭：浏览器本来就拒绝
-# "allow_origins=* + credentials" 这个组合，所以打开它从未生效过，只是让这个
-# 无鉴权 API 看起来比实际更开放。本服务只监听回环，也没有浏览器端调用方。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 不挂 CORS 中间件：本服务只监听回环、也没有浏览器端调用方。
+# 之前这里是 allow_origins=["*"]（allow_credentials=False 也只是阻止浏览器
+# 带 cookie，并不能阻止网页读取响应），任意网页都能跨源读走这些无鉴权的管理
+# 接口返回值。
 
 
 # 响应模型
@@ -147,6 +141,24 @@ def health_check():
 _kernel_mutation_lock = threading.Lock()
 
 
+@contextlib.contextmanager
+def _kernel_mutation_guard():
+    """Acquire the mutation lock or fail fast.
+
+    These handlers run in FastAPI's shared threadpool. A request that waits for
+    the lock holds one of those threads for the whole multi-minute reset, and a
+    client that timed out and retried leaves its old thread queued to run yet
+    another reset. Rejecting concurrent mutations with 409 keeps both in check so
+    ``/health`` keeps answering. Callers already pass HTTPException through.
+    """
+    if not _kernel_mutation_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="kernel mutation already in progress")
+    try:
+        yield
+    finally:
+        _kernel_mutation_lock.release()
+
+
 @app.post("/kernel/reset", response_model=ApiResponse)
 def reset_kernel():
     """重置 kernel"""
@@ -156,7 +168,7 @@ def reset_kernel():
 
     try:
         logger.info("收到 kernel 重置请求")
-        with _kernel_mutation_lock:
+        with _kernel_mutation_guard():
             result = kernel_instance.reset_kernel()
 
         if result.get("success"):
@@ -193,7 +205,7 @@ def interrupt_kernel():
 
     try:
         logger.info("收到 kernel 中断请求")
-        with _kernel_mutation_lock:
+        with _kernel_mutation_guard():
             result = kernel_instance.interrupt_kernel()
 
         if result.get("success"):
@@ -230,8 +242,7 @@ def _redact_connection_info(info: dict[str, Any]) -> dict[str, Any]:
     in this container.
     """
     return {
-        k: ("<redacted>" if k in _CONNECTION_SECRET_FIELDS else v)
-        for k, v in (info or {}).items()
+        k: ("<redacted>" if k in _CONNECTION_SECRET_FIELDS else v) for k, v in (info or {}).items()
     }
 
 
@@ -250,18 +261,18 @@ def get_connection_info():
             return ConnectionInfoResponse(
                 success=True,
                 connection_file=result.get("connection_file"),
-                connection_info=_redact_connection_info(
-                    result.get("connection_info", {})
-                ),
+                connection_info=_redact_connection_info(result.get("connection_info", {})),
                 kernel_alive=result.get("kernel_alive", False),
                 kernel_pid=result.get("kernel_pid"),
             )
         else:
             logger.error(f"获取连接信息失败: {result.get('message')}")
-            return ConnectionInfoResponse(
-                success=False,
-                message=result.get("message", "Failed to get connection info"),
-                kernel_alive=False,
+            # Match /kernel/status and /kernel/connection-file, which wrap the
+            # same call: a reported failure must not come back as HTTP 200 (and
+            # the failure payload carries no liveness information to report).
+            raise HTTPException(
+                status_code=500,
+                detail=result.get("message", "Failed to get connection info"),
             )
     except HTTPException:
         raise
@@ -352,6 +363,23 @@ def debug_kernel():
         raise HTTPException(status_code=500, detail=f"Debug error: {str(e)}")
 
 
+def _warn_if_non_loopback(host: str) -> None:
+    """Warn when binding to a host other than loopback.
+
+    Names the management routes that are actually registered here, including the
+    state-changing ones: a warning that points at a route which does not exist
+    sends whoever reads it looking in the wrong place and understates what the
+    network can reach.
+    """
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            f"Binding notebook kernel server to non-loopback host {host}; the "
+            "unauthenticated endpoints /kernel/connection, /kernel/connection-file, "
+            "/kernel/status, /kernel/reset and /kernel/interrupt are reachable from the "
+            "network."
+        )
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -366,11 +394,7 @@ if __name__ == "__main__":
     parser.add_argument("--log-level", default="info", help="Log level")
 
     args = parser.parse_args()
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        logger.warning(
-            f"Binding notebook kernel server to non-loopback host {args.host}; "
-            "the /connection-info endpoint is unauthenticated."
-        )
+    _warn_if_non_loopback(args.host)
 
     logger.info("启动 Jupyter Kernel Management Server...")
     logger.info(f"服务地址: http://{args.host}:{args.port}")

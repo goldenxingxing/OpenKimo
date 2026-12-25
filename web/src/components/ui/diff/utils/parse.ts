@@ -82,7 +82,16 @@ function diffCharsIfWithinEditLimit(
       exceededLimit: false;
       diffs: LineSegment[];
     } {
-  const diffs = diffChars(a, b);
+  // A length difference larger than the edit budget can never fit inside it.
+  if (Math.abs(a.length - b.length) > maxEdits) {
+    return { exceededLimit: true };
+  }
+
+  // Abort the diff itself as soon as it needs more edits than the budget.
+  const diffs = diffChars(a, b, { maxEditLength: maxEdits + 1 });
+  if (!diffs) {
+    return { exceededLimit: true };
+  }
 
   let edits = 0;
   for (const part of diffs) {
@@ -164,7 +173,6 @@ const mergeAdjacentLines = (
       isSimilarEnough(current.content, next.content, options.maxChangeRatio)
     ) {
       out.push({
-        ...current,
         type: "normal",
         isNormal: true,
         oldLineNumber: current.lineNumber,
@@ -195,7 +203,6 @@ function buildChangeIndices(changes: _Change[]) {
 }
 
 // TODO: slight penalty for distance?
-// TODO: improve performance w binary search?
 function findBestInsertForDelete(
   changes: _Change[],
   delIdx: number,
@@ -205,20 +212,31 @@ function findBestInsertForDelete(
 ): number {
   const del = changes[delIdx] as DeleteChange;
 
-  const lower = del.lineNumber - options.maxDiffDistance;
-  const upper = del.lineNumber + options.maxDiffDistance;
+  // Distance is in `changes` index space: `del.lineNumber` counts old-file lines
+  // and `add.lineNumber` counts new-file lines, so comparing the two mixes
+  // coordinate systems once earlier inserts or hunks have shifted the new lines
+  // and a nearby change can read as out of range.
+  const lower = delIdx - options.maxDiffDistance;
+  const upper = delIdx + options.maxDiffDistance;
+
+  // insertIdxs is sorted, so start the scan at the first candidate in range.
+  let low = 0;
+  let high = insertIdxs.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (insertIdxs[mid] < lower) low = mid + 1;
+    else high = mid;
+  }
 
   let bestAddIdx = UNPAIRED;
   let bestRatio = Infinity;
 
-  for (const addIdx of insertIdxs) {
-    const add = changes[addIdx] as InsertChange;
-
+  for (let k = low; k < insertIdxs.length; k++) {
+    const addIdx = insertIdxs[k];
+    if (addIdx > upper) break;
     if (pairOfAdd[addIdx] !== UNPAIRED) continue;
 
-    if (add.lineNumber < lower) continue;
-    if (add.lineNumber > upper) break;
-
+    const add = changes[addIdx] as InsertChange;
     const ratio = calculateChangeRatio(del.content, add.content);
 
     if (ratio > options.maxChangeRatio) continue;
@@ -325,7 +343,10 @@ function emitLines(
       if (pairedAddIdx === UNPAIRED) {
         processed[i] = 1;
         emitNormal(out, c);
-      } else if (pairedAddIdx > i) {
+      } else if (pairedAddIdx < i) {
+        // The insert that owns this pair came first and already emitted it.
+        processed[i] = 1;
+      } else {
         const shouldUnpair = hasUnpairedDeleteBetween(
           unpairedDelPrefix,
           i + 1,
@@ -337,14 +358,14 @@ function emitLines(
           processed[i] = 1;
           emitNormal(out, c);
         } else {
-          // Defer emission to paired insert
+          // Emit at the delete's position, the earlier of the two, so the
+          // output keeps hunk order. Deferring to the insert would place a
+          // merged line after any normal lines sitting between the pair.
+          const add = changes[pairedAddIdx] as InsertChange;
+          emitModified(out, c, add, options);
           processed[i] = 1;
+          processed[pairedAddIdx] = 1;
         }
-      } else {
-        const add = changes[pairedAddIdx] as InsertChange;
-        emitModified(out, c, add, options);
-        processed[i] = 1;
-        processed[pairedAddIdx] = 1;
       }
     } else {
       const pairedDelIdx = pairOfAdd[i];

@@ -15,7 +15,7 @@ import {
   BotIcon,
   WrenchIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { cn } from "@/lib/utils";
@@ -31,7 +31,7 @@ type MessageSearchDialogProps = {
 /**
  * Highlight text with the matching query
  */
-function HighlightedText({
+const HighlightedText = memo(function HighlightedText({
   text,
   query,
   className,
@@ -66,14 +66,16 @@ function HighlightedText({
     while (pos !== -1) {
       const matchStart = origStarts[pos];
       const matchEnd = origEnds[pos + lowerQuery.length - 1];
-      if (matchStart > lastIndex) {
-        parts.push({ text: text.slice(lastIndex, matchStart), isMatch: false });
+      // A lower-casing that expands a character can make this match overlap the
+      // previous one, so only emit the not-yet-consumed part of the range.
+      const from = Math.max(matchStart, lastIndex);
+      if (matchEnd > from) {
+        if (from > lastIndex) {
+          parts.push({ text: text.slice(lastIndex, from), isMatch: false });
+        }
+        parts.push({ text: text.slice(from, matchEnd), isMatch: true });
+        lastIndex = matchEnd;
       }
-      parts.push({
-        text: text.slice(matchStart, matchEnd),
-        isMatch: true,
-      });
-      lastIndex = matchEnd;
       pos = lowerText.indexOf(lowerQuery, pos + lowerQuery.length);
     }
   }
@@ -98,7 +100,7 @@ function HighlightedText({
       )}
     </span>
   );
-}
+});
 
 function getMessageIcon(message: LiveMessage) {
   if (message.role === "user") {
@@ -134,6 +136,7 @@ export function MessageSearchDialog({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
 
   const matches = useMemo(
     () => searchMessages(messages, query, 80),
@@ -159,12 +162,22 @@ export function MessageSearchDialog({
   // Scroll selected item into view
   useEffect(() => {
     if (resultsRef.current && matches.length > 0) {
+      // The selection resets in an effect, so it can still point past the end
+      // for one render after the query shrinks the list.
+      const visibleIndex = Math.min(selectedIndex, matches.length - 1);
       const selectedEl = resultsRef.current.querySelector(
-        `[data-index="${selectedIndex}"]`,
+        `[data-index="${visibleIndex}"]`,
       );
       selectedEl?.scrollIntoView({ block: "nearest" });
     }
   }, [selectedIndex, matches]);
+
+  const selectedMatch = matches[selectedIndex] ?? matches[0];
+  const activeIndex = selectedMatch
+    ? Math.min(selectedIndex, matches.length - 1)
+    : -1;
+  const activeOptionId =
+    activeIndex >= 0 ? `${listboxId}-option-${activeIndex}` : undefined;
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -174,16 +187,19 @@ export function MessageSearchDialog({
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((i) => Math.max(i - 1, 0));
-      } else if (e.key === "Enter" && matches.length > 0) {
-        e.preventDefault();
-        onJumpToMessage(matches[selectedIndex].messageIndex);
-        onOpenChange(false);
+      } else if (e.key === "Enter") {
+        // Same stale-selection window as `selectedMatch`: fall back to the
+        // first match instead of reading past the end of the list.
+        const target = matches[selectedIndex] ?? matches[0];
+        if (target) {
+          e.preventDefault();
+          onJumpToMessage(target.messageIndex);
+          onOpenChange(false);
+        }
       }
     },
     [matches, selectedIndex, onJumpToMessage, onOpenChange],
   );
-
-  const selectedMatch = matches[selectedIndex];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -196,6 +212,12 @@ export function MessageSearchDialog({
               ref={inputRef}
               className="h-8 flex-1 border-none bg-transparent shadow-none focus-visible:ring-0"
               placeholder={t("search.placeholder")}
+              role="combobox"
+              aria-label={t("search.title")}
+              aria-expanded={Boolean(query)}
+              aria-controls={listboxId}
+              aria-autocomplete="list"
+              aria-activedescendant={activeOptionId}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -214,7 +236,13 @@ export function MessageSearchDialog({
           {/* Results list */}
           <div className="w-full border-b sm:w-1/3 sm:border-b-0 sm:border-r">
             <ScrollArea className="h-[35vh] sm:h-full">
-              <div ref={resultsRef} className="p-2">
+              <div
+                ref={resultsRef}
+                className="p-2"
+                id={listboxId}
+                role="listbox"
+                aria-label={t("search.title")}
+              >
                 {matches.length === 0 && query ? (
                   <p className="px-2 py-4 text-center text-sm text-muted-foreground">
                     {t("search.noMessages")}
@@ -224,7 +252,11 @@ export function MessageSearchDialog({
                     <button
                       type="button"
                       key={match.message.id || `${match.messageIndex}-${index}`}
+                      id={`${listboxId}-option-${index}`}
+                      role="option"
+                      aria-selected={index === activeIndex}
                       data-index={index}
+                      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 72px" }}
                       className={cn(
                         "w-full rounded-md px-2 py-2 text-left transition-colors",
                         index === selectedIndex

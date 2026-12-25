@@ -76,6 +76,11 @@ def validate_relative_source_path(value: str) -> str:
     if (
         not value
         or "\\" in value
+        # Win32 normalization strips trailing spaces/dots per component, and
+        # `:` opens NTFS alternate data streams, so both let a value that is
+        # not literally sensitive resolve to one (e.g. ".env ", ".env::$DATA").
+        or ":" in value
+        or any(part.endswith((" ", ".")) for part in path.parts)
         or path.is_absolute()
         or windows_path.drive
         or windows_path.is_absolute()
@@ -107,12 +112,27 @@ def is_sensitive_url_parameter(value: str) -> bool:
     return "".join(components[2:]) in {"credential", "signature", "securitytoken"}
 
 
+def _raw_url_parameter_names(url: str) -> list[str]:
+    """Best-effort parameter names from a URL string that ``urlsplit`` rejects."""
+    without_fragment, _, fragment = url.partition("#")
+    _, _, query = without_fragment.partition("?")
+    names: list[str] = []
+    for component in (query, fragment):
+        # Accept legacy semicolon-delimited parameters as well as `&`.
+        for name, _ in parse_qsl(component.replace(";", "&"), keep_blank_values=True):
+            names.append(name)
+    return names
+
+
 def has_sensitive_url_parameters(url: str) -> bool:
     """Inspect both query and fragment parameters using the shared alias rules."""
     try:
         parts = urlsplit(url)
     except ValueError:
-        return False
+        # Fail closed: callers screen raw regex-extracted strings, so a URL that
+        # urlsplit rejects (e.g. a malformed IPv6 authority) must still have its
+        # query and fragment parameter names inspected rather than read as clean.
+        return any(is_sensitive_url_parameter(name) for name in _raw_url_parameter_names(url))
     return any(
         is_sensitive_url_parameter(name)
         for component in (parts.query, parts.fragment)
@@ -126,7 +146,9 @@ def has_url_credentials(url: str) -> bool:
     try:
         parts = urlsplit(url)
     except ValueError:
-        return False
+        # Fail closed: callers treat `False` as credential-free and do not
+        # re-validate the URL, so an unparseable URL counts as credential-bearing.
+        return True
     return (
         parts.username is not None
         or parts.password is not None
@@ -417,13 +439,13 @@ class WikiCandidate(BaseModel):
                 # the manager would stamp it to 1 anyway. Promoting it here
                 # keeps ``WikiPage`` strict for stored pages, where a 0 means
                 # corrupt frontmatter rather than "not born yet".
-                if page.get("revision") == 0:
+                if type(page.get("revision")) is int and page["revision"] == 0:
                     page["revision"] = 1
                 wrapped.append({"page": page, "expected_revision": revision})
                 changed = True
             elif isinstance(entry, dict) and isinstance(entry.get("page"), dict):
                 inner = cast(dict[str, Any], entry["page"])
-                if inner.get("revision") == 0:
+                if type(inner.get("revision")) is int and inner["revision"] == 0:
                     wrapped.append({**entry, "page": {**inner, "revision": 1}})
                     changed = True
                     continue

@@ -4,15 +4,24 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - ".github/workflows/**"
       - ".githooks/**"
+      - ".github/scripts/**"
+      - ".github/workflows/**"
       - "Makefile"
+      - "README.md"
+      - "app/**"
+      - "benchmarks/**"
+      - "flake.lock"
+      - "flake.nix"
+      - "kimo.spec"
       - "packaging/**"
       - "packages/**"
+      - "scripts/**"
       - "src/**"
       - "tests/**"
       - "tests_e2e/**"
       - "tests_ai/**"
+      - "vis/**"
       - "web/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -20,18 +29,33 @@ on:
     branches:
       - main
     paths:
-      - ".github/workflows/**"
       - ".githooks/**"
+      - ".github/scripts/**"
+      - ".github/workflows/**"
       - "Makefile"
+      - "README.md"
+      - "app/**"
+      - "benchmarks/**"
+      - "flake.lock"
+      - "flake.nix"
+      - "kimo.spec"
       - "packaging/**"
       - "packages/**"
+      - "scripts/**"
       - "src/**"
       - "tests/**"
       - "tests_e2e/**"
       - "tests_ai/**"
+      - "vis/**"
       - "web/**"
       - "pyproject.toml"
       - "uv.lock"
+
+# Least privilege: every job here only reads the repository. `GITHUB_TOKEN`
+# otherwise falls back to the repository default, which can include write
+# scopes; `actions/upload-artifact` uses its own runtime token and needs none.
+permissions:
+  contents: read
 
 env:
   NO_COLOR: "1"
@@ -192,7 +216,7 @@ jobs:
           name: kimo-${{ matrix.target }}
           path: ${{ matrix.binary_path }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   release-validate:
     if: github.event_name == 'pull_request'
@@ -216,6 +240,7 @@ jobs:
         shell: python
         run: |
           import os
+          import re
           import subprocess
           import tomllib
 
@@ -227,19 +252,42 @@ jobs:
                   output.write("bump=false\n")
               raise SystemExit(0)
 
+          def read_version(text: str, source: str) -> str:
+              version = tomllib.loads(text)["project"]["version"]
+              # A version is written into GITHUB_OUTPUT as a single line, and
+              # TOML allows multi-line strings: an embedded newline would inject
+              # extra `name=value` lines (e.g. a forged `bump=false`).
+              if not isinstance(version, str) or not re.fullmatch(
+                  r"[A-Za-z0-9][A-Za-z0-9.!+_-]*", version
+              ):
+                  raise SystemExit(f"Invalid project.version in {source}: {version!r}")
+              try:
+                  from packaging.version import InvalidVersion, Version
+              except ImportError:
+                  return version
+              try:
+                  Version(version)
+              except InvalidVersion as error:
+                  raise SystemExit(
+                      f"Invalid PEP 440 project.version in {source}: {version!r}"
+                  ) from error
+              return version
+
           subprocess.run(["git", "fetch", "origin", base_ref, "--depth=1"], check=True)
           base_blob = subprocess.check_output(
               ["git", "show", f"origin/{base_ref}:pyproject.toml"],
           )
-          base_version = tomllib.loads(base_blob.decode())["project"]["version"]
+          base_version = read_version(base_blob.decode(), f"origin/{base_ref}:pyproject.toml")
           with open("pyproject.toml", "rb") as handle:
-              head_version = tomllib.load(handle)["project"]["version"]
+              head_version = read_version(handle.read().decode(), "pyproject.toml")
           bumped = base_version != head_version
 
+          # Write `bump` last: in GITHUB_OUTPUT a later line overwrites an earlier
+          # key of the same name, so earlier content cannot override it.
           with open(output_path, "a", encoding="utf-8") as output:
-              output.write(f"bump={'true' if bumped else 'false'}\n")
               output.write(f"base_version={base_version}\n")
               output.write(f"head_version={head_version}\n")
+              output.write(f"bump={'true' if bumped else 'false'}\n")
 
       - name: Show version bump info
         if: steps.version.outputs.bump == 'true'
@@ -250,7 +298,6 @@ jobs:
           echo "version bump: $BASE_VERSION -> $HEAD_VERSION"
 
       - name: Check dependency versions
-        if: steps.version.outputs.bump == 'true'
         run: |
           python scripts/check_kimo_dependency_versions.py \
             --root-pyproject pyproject.toml \
