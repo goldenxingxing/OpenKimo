@@ -9,6 +9,7 @@ Rich renderable via ``compose()``.  The Rich ``Live`` context drives refresh.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -24,7 +25,7 @@ from rich.text import Text
 
 from kimo_cli.ui.shell.console import console
 from kimo_cli.ui.shell.echo import render_user_echo
-from kimo_cli.ui.shell.keyboard import KeyboardListener, KeyEvent
+from kimo_cli.ui.shell.keyboard import KeyboardListener, KeyboardListenerError, KeyEvent
 from kimo_cli.ui.shell.visualize._approval_panel import (
     ApprovalRequestPanel,
     show_approval_in_pager,
@@ -111,7 +112,16 @@ async def _keyboard_listener(
     handler: Callable[[KeyboardListener, KeyEvent], Awaitable[None]],
 ):
     listener = KeyboardListener()
-    await listener.start()
+    try:
+        await listener.start()
+    except KeyboardListenerError:
+        # Non-interactive runs (piped stdin, e.g. `kimo --prompt`) have no
+        # terminal for raw-mode keys; keep going without keyboard shortcuts.
+        if sys.stdin.isatty():
+            raise
+        logger.warning("Keyboard listener unavailable on non-TTY stdin; continuing")
+        yield
+        return
 
     async def _keyboard():
         while True:
