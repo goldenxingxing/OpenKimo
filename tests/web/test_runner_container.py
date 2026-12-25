@@ -12,6 +12,7 @@ import pytest
 from kimo_cli.memory import ANONYMOUS_USER_SENTINEL
 from kimo_cli.web.runner.container import ContainerSessionProcess
 from kimo_cli.web.runner.process import SessionProcess
+from kimo_cli.web.session_owner import write_session_owner
 
 
 class _FakeWorkerProcess:
@@ -78,6 +79,9 @@ def _write_session(
         state = json.dumps({"owner_id": owner_id})
     (session_dir / "state.json").write_text(state, encoding="utf-8")
     (host_share / relative / "state.json").write_text(state, encoding="utf-8")
+    # The gateway-side authoritative owner record (C2103); state.json alone is
+    # not trusted because the sandbox can rewrite it.
+    write_session_owner(share, session_id, owner_id)
     return session_dir
 
 

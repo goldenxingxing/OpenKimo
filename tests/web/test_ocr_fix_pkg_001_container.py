@@ -39,13 +39,15 @@ def test_c2224_session_in_work_dir_session_data_is_found(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from kimo_cli.web.runner.container import _read_session_security_context
+    from kimo_cli.web.session_owner import write_session_owner
 
     work_dir = tmp_path / "work"
     session_id = uuid4()
     session_dir = work_dir / "session-data" / str(session_id)
     session_dir.mkdir(parents=True)
     (session_dir / "state.json").write_text(json.dumps({"owner_id": "u1"}), encoding="utf-8")
-    _share(tmp_path, monkeypatch, work_dir=work_dir)
+    share = _share(tmp_path, monkeypatch, work_dir=work_dir)
+    write_session_owner(share, session_id, "u1")
 
     ctx = _read_session_security_context(session_id)
 

@@ -29,6 +29,7 @@ from kimo_cli.share import get_share_dir
 from kimo_cli.utils.subprocess_env import get_clean_env
 from kimo_cli.web.runner.activity import SessionActivity
 from kimo_cli.web.runner.process import KimoCLIRunner, SessionProcess
+from kimo_cli.web.session_owner import read_session_owner
 
 # Path the share directory is mounted at inside the sandbox when the gateway
 # does not set KIMO_SHARE_DIR explicitly.
@@ -99,13 +100,31 @@ def _read_session_security_context(session_id: UUID) -> _SessionSecurityContext:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid session state format: {session_id}")
 
-    owner_id = raw.get("owner_id")
-    if owner_id is None:
+    state_owner = raw.get("owner_id")
+    if state_owner is not None:
+        if not isinstance(state_owner, str) or not state_owner.strip():
+            raise ValueError(f"Invalid session owner format: {session_id}")
+        resolve_owner_id(state_owner)
+
+    # state.json sits in session_dir, which is bind-mounted read-write into
+    # the sandbox, so it is untrusted: ownership is decided by the gateway-only
+    # index, and a disagreement is reported, never obeyed. Legacy sessions
+    # without a record stay anonymous instead of trusting state.json.
+    record = read_session_owner(share_path, session_id)
+    if record is None:
+        if state_owner is not None:
+            logger.warning(
+                "Ignoring state.json owner for session {session_id}: no authoritative owner record",
+                session_id=session_id,
+            )
         return _SessionSecurityContext(session_dir=session_dir, owner_id=None)
-    if not isinstance(owner_id, str) or not owner_id.strip():
-        raise ValueError(f"Invalid session owner format: {session_id}")
-    resolve_owner_id(owner_id)
-    return _SessionSecurityContext(session_dir=session_dir, owner_id=owner_id)
+    if state_owner != record.owner_id:
+        logger.warning(
+            "state.json owner disagrees with authoritative owner for session {session_id}; "
+            "using authoritative owner",
+            session_id=session_id,
+        )
+    return _SessionSecurityContext(session_dir=session_dir, owner_id=record.owner_id)
 
 
 def _read_owner_id_from_disk(session_id: UUID) -> str | None:

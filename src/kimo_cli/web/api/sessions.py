@@ -52,6 +52,7 @@ from kimo_cli.web.models import (
 from kimo_cli.web.runner.container import ContainerRunner
 from kimo_cli.web.runner.messages import new_session_status_message, send_history_complete
 from kimo_cli.web.runner.process import KimoCLIRunner
+from kimo_cli.web.session_owner import read_session_owner, write_session_owner
 from kimo_cli.web.store.sessions import (
     JointSession,
     invalidate_sessions_cache,
@@ -817,12 +818,35 @@ async def create_session(
         )
 
     # Persist owner_id so session list filtering works correctly
-    if current_user is not None:
+    session_owner_id = current_user["id"] if current_user is not None else None
+    if session_owner_id is not None:
         from kimo_cli.session_state import load_session_state, save_session_state
 
         _state = await asyncio.to_thread(load_session_state, kimo_cli_session.dir)
-        _state.owner_id = current_user["id"]
+        _state.owner_id = session_owner_id
         await asyncio.to_thread(save_session_state, _state, kimo_cli_session.dir)
+
+    # The owner that decides the container's memory mount and KIMO_USER_ID is
+    # recorded in the gateway-only index (C2103): state.json lives in the
+    # session directory, which the sandbox mounts read-write and may rewrite.
+    try:
+        await asyncio.to_thread(
+            write_session_owner,
+            get_share_dir(),
+            UUID(kimo_cli_session.id),
+            session_owner_id,
+        )
+    except (OSError, ValueError) as exc:
+        if session_owner_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist session ownership",
+            ) from exc
+        logger.warning(
+            "Failed to record anonymous session owner for {session_id}: {err}",
+            session_id=kimo_cli_session.id,
+            err=exc,
+        )
 
     invalidate_sessions_cache()
     invalidate_work_dirs_cache()
@@ -1784,6 +1808,23 @@ async def fork_session_endpoint(
         return new_session_dir, new_state.custom_title or f"Fork: {source_title}"
 
     new_session_dir, fork_title = await asyncio.to_thread(_load_forked_session_info)
+
+    # The fork inherits only the source's gateway-side owner record; a legacy
+    # source without one keeps the fork anonymous, exactly like the container
+    # resolves both sessions (state.json is sandbox-writable and not trusted).
+    try:
+        source_owner = read_session_owner(get_share_dir(), source_session.session_id)
+        await asyncio.to_thread(
+            write_session_owner,
+            get_share_dir(),
+            UUID(new_session_id),
+            source_owner.owner_id if source_owner is not None else None,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist forked session ownership",
+        ) from exc
 
     context_file = new_session_dir / "context.jsonl"
     return Session(
