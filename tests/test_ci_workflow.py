@@ -27,19 +27,20 @@ def test_backend_ruff_checks_the_whole_repository() -> None:
     assert "exit-zero" not in workflow
 
 
-def test_kimo_clis_own_suite_runs() -> None:
-    """It did not, for long enough to reach forty-four failures.
-
-    The backend job runs this repository's tests; kimo-cli's own workflows are
-    not what gates work here. Two of those failures were real defects, so this
-    pins the job that would have caught them — including that it runs on the
-    version release.yml ships, not the one .python-version selects.
-    """
+def test_backend_runs_the_single_test_suite_on_the_shipped_interpreter() -> None:
+    """The duplicate kimo-cli-tests job ran the exact same `pytest tests` as
+    backend under the same UV_PYTHON=3.12 and PYTEST_ADDOPTS; it was removed so
+    a five-minute copy no longer delays or duplicates feedback. Keep the
+    interpreter assertion and the real suite inside backend."""
     workflow = _workflow_text()
 
-    assert "kimo-cli-tests:" in workflow
-    assert "run: uv run pytest tests -q --inline-snapshot=disable" in workflow
+    assert "kimo-cli-tests:" not in workflow
+    assert "needs: [frontend, backend]" in workflow
+    assert (
+        "run: .venv/bin/python -m pytest tests -v --tb=short --inline-snapshot=disable" in workflow
+    )
     assert 'UV_PYTHON: "3.12"' in workflow
+    assert "assert sys.version_info[:2] == (3, 12)" in workflow
 
 
 def test_outer_tests_run_from_the_outer_repository_root() -> None:

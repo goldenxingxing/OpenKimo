@@ -578,9 +578,11 @@ def summarize_messages(
 
 def _normalize_server_version(value: Any) -> Any:
     """Normalize the server version in initialize response to '<VERSION>'."""
+    from kimo_cli.constant import NAME
+
     if isinstance(value, dict):
         value = {k: _normalize_server_version(v) for k, v in value.items()}
-        if value.get("name") == "Kimo Code CLI" and "version" in value:
+        if value.get("name") == NAME and "version" in value:
             value = {**value, "version": "<VERSION>"}
     elif isinstance(value, list):
         value = [_normalize_server_version(v) for v in value]

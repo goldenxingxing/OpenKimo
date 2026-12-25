@@ -42,7 +42,7 @@ def test_initialize_handshake(tmp_path) -> None:
             {
                 "result": {
                     "protocol_version": "1.10",
-                    "server": {"name": "OpenKimo", "version": "1.49.0"},
+                    "server": {"name": "OpenKimo", "version": "<VERSION>"},
                     "slash_commands": [
                         {
                             "name": "init",
@@ -146,7 +146,7 @@ def test_initialize_external_tool_conflict(tmp_path) -> None:
             {
                 "result": {
                     "protocol_version": "1.10",
-                    "server": {"name": "OpenKimo", "version": "1.49.0"},
+                    "server": {"name": "OpenKimo", "version": "<VERSION>"},
                     "slash_commands": [
                         {
                             "name": "init",

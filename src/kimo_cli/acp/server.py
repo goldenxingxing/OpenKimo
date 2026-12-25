@@ -20,7 +20,7 @@ from kimo_cli.acp.version import ACPVersionSpec, negotiate_version
 from kimo_cli.app import KimoCLI
 from kimo_cli.auth.oauth import load_tokens
 from kimo_cli.config import LLMModel, load_config, save_config
-from kimo_cli.constant import NAME, VERSION
+from kimo_cli.constant import NAME, get_version
 from kimo_cli.llm import create_llm, derive_model_capabilities
 from kimo_cli.session import Session
 from kimo_cli.soul.slash import registry as soul_slash_registry
@@ -144,7 +144,7 @@ class ACPServer:
                 ),
             ),
             auth_methods=self._auth_methods,
-            agent_info=acp.schema.Implementation(name=NAME, version=VERSION),
+            agent_info=acp.schema.Implementation(name=NAME, version=get_version()),
         )
 
     @staticmethod

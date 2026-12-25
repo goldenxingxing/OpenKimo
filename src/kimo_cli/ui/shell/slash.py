@@ -177,9 +177,9 @@ async def btw(app: Shell, args: str):
 @shell_mode_registry.command
 def version(app: Shell, args: str):
     """Show version information"""
-    from kimo_cli.constant import VERSION
+    from kimo_cli.constant import get_version
 
-    console.print(f"kimo, version {VERSION}")
+    console.print(f"kimo, version {get_version()}")
 
 
 @registry.command

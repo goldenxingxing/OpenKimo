@@ -749,7 +749,7 @@ class WireServer:
                 )
             )
 
-        from kimo_cli.constant import NAME, VERSION
+        from kimo_cli.constant import NAME, get_version
         from kimo_cli.hooks.config import HOOK_EVENT_TYPES
         from kimo_cli.hooks.engine import WireHookHandle, WireHookSubscription
         from kimo_cli.soul import wire_send
@@ -837,7 +837,7 @@ class WireServer:
 
         result: dict[str, JsonType] = {
             "protocol_version": WIRE_PROTOCOL_VERSION,
-            "server": cast(JsonType, {"name": NAME, "version": VERSION}),
+            "server": cast(JsonType, {"name": NAME, "version": get_version()}),
             "slash_commands": cast(JsonType, slash_commands),
         }
         if isinstance(self._soul, KimoSoul):
