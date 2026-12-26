@@ -56,7 +56,8 @@ async def test_c1231_empty_path_does_not_resolve_to_work_dir(tmp_path: Path):
 
 
 @pytest.mark.anyio
-async def test_c1231_open_in_rejects_empty_path():
+async def test_c1231_open_in_rejects_empty_path(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
     with pytest.raises(HTTPException) as excinfo:
         await open_in_api.open_in(open_in_api.OpenInRequest(app="default", path="  "))
     assert excinfo.value.status_code == 400
@@ -142,6 +143,7 @@ def test_c1234_run_command_passes_a_timeout(monkeypatch: pytest.MonkeyPatch):
 async def test_c1234_open_in_maps_timeout_to_http_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
+    monkeypatch.setattr(open_in_api.sys, "platform", "darwin")
     target = tmp_path / "note.txt"
     target.write_text("hi", encoding="utf-8")
 

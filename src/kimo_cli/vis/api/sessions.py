@@ -599,7 +599,7 @@ def list_subagents(work_dir_hash: str, session_id: str) -> list[dict[str, Any]]:
 
     # created_at is normalized to a number above, so this sort cannot raise
     # TypeError on a null or string timestamp from an imported meta.json.
-    results.sort(key=lambda s: s.get("created_at", 0))
+    results.sort(key=lambda s: (s.get("created_at", 0), str(s.get("agent_id", ""))))
     return results
 
 
