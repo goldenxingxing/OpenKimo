@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.6.1] — 2026-12-26
+
+Security and correctness release from the 2026-12-25 OCR code-review audit (1,349 real issues fixed) and the follow-up review of deferred items.
+
+### Security
+
+- **Web authentication**: `local_owner` is only granted to loopback clients and the desktop binding is forced to loopback; the config API fails closed when no authenticated user, static token, or explicit auth-disabled mode is present (C2112/C2222).
+- **Session ownership**: the authoritative session-owner index now lives outside the sandbox-writable session directory; container mounts and user identity follow the gateway record (C2103).
+- **Wiki authorization**: ingest validates `params.source` against the expected and verified `SourceRef`; single-file trust entries match the exact relative path instead of granting the parent directory (C2052/C2123).
+- **Config & supply chain**: config read-modify-write paths share a cross-process file lock; `carryover` is pinned to exactly `0.1.0` and checked by CI (C0656/C1895/C1907).
+- **Release workflow**: releases are created as drafts and only promoted after Docker images and all three platform installers succeed; tag validation and peeled commit checkout are enforced (C1898/C1899/C0531/C0533).
+
+### Fixed
+
+- **Desktop launcher**: the SIGTERM self-pipe was read non-blocking, so the watchdog mistook an empty read for EOF and exited the app about 0.2 seconds after launch; the read now waits for a signal (the locally built DMG could not open).
+- **Background tasks**: worker cleanup and terminal runtime writes are protected, stall teardown is owned by the supervisor, and runtime updates go through `store.update_runtime` under the store lock.
+- **Session & tools**: telemetry uses a `ContextVar` scope per session, dynamic injections are consumed after commit, OAuth token refresh rebuilds the chat provider, ACP shell cwd capture is backfilled, and prompt/wiki/session/IM/browser fixes land across the stack.
+- **Frontend**: pre-init theme script avoids flash, lazy diff loading is retryable, todo state gains screen-reader text, approval descriptions are translated, the slash menu exposes combobox ARIA attributes, and failed prompt submission preserves the draft.
+- **CI & CLI**: display/protocol versions use the real package version, `wire_helpers` normalises server versions and UUIDs, `web` requires Node `>=22.6`, CLI workflows run Node 24, and the duplicate CI test job is removed.
+
 ## [v0.6.0] — 2026-12-20
 
 ### Added
