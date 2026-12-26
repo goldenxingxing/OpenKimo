@@ -7,7 +7,6 @@ import contextlib
 import json
 import os
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
@@ -25,6 +24,8 @@ from kimo_cli.ui.shell.keyboard import (
     _listen_for_keyboard_unix,
     _parse_escape_sequence,
 )
+
+termios = pytest.importorskip("termios", reason="Unix terminal keyboard tests")
 
 
 class _FakeStdin:

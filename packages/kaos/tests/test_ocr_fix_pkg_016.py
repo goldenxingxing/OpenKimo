@@ -205,7 +205,7 @@ async def test_glob_returns_lexical_matches_and_escapes_base() -> None:
     matches = [p async for p in _kaos(_SFTP()).glob("/tmp/work[1]", "*.txt")]
 
     assert seen == ["/tmp/work[[]1[]]/*.txt"]
-    assert [str(p) for p in matches] == ["/tmp/work[1]/a.txt"]
+    assert [str(p) for p in matches] == [str(KaosPath("/tmp/work[1]/a.txt"))]
 
 
 @pytest.mark.asyncio

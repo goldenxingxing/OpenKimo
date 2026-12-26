@@ -164,39 +164,43 @@ async def test_verify_evidence_read_and_log_action_offloaded(
 
 @pytest.mark.asyncio
 async def test_wiki_call_only_maps_client_value_errors_to_422() -> None:
-    factories = [
-        lambda: UnsafeWikiPath("bad path"),
-        lambda: UnsafeWikiPage("bad page"),
-        lambda: WikiRevisionMismatch("concepts/a.md", 1, 2),
-    ]
-    for make_exc in factories:
-
-        def _raise_client(_m: Any, make_exc: Any = make_exc) -> Any:
-            raise make_exc()
-
-        with pytest.raises(HTTPException) as info:
-            await admin_wiki._call(_raise_client)
-        assert info.value.status_code == 422
-
-    def _raise_plain(_m: Any) -> Any:
-        raise ValueError("Wiki revision must be a non-negative integer")
-
-    with pytest.raises(ValueError, match="non-negative integer"):
-        await admin_wiki._call(_raise_plain)
-
-    app = FastAPI()
-    app.include_router(admin_wiki.router)
-    app.dependency_overrides[require_admin] = lambda: {"id": "admin", "role": "admin"}
-    bad_manager = SimpleNamespace(
-        list_pages=lambda: (_ for _ in ()).throw(
-            ValueError("Wiki revision must be a non-negative integer")
-        )
-    )
     import unittest.mock
 
-    with unittest.mock.patch.object(admin_wiki, "_wiki_manager", return_value=bad_manager):
-        client = TestClient(app, raise_server_exceptions=False)
-        assert client.get("/api/admin/wiki").status_code == 500
+    # _call resolves the manager before invoking fn, so this test must not
+    # depend on a process-wide wiki root being configured (CI has no
+    # OPENKIMO_WIKI_ROOT).
+    with unittest.mock.patch.object(admin_wiki, "_wiki_manager", return_value=SimpleNamespace()):
+        factories = [
+            lambda: UnsafeWikiPath("bad path"),
+            lambda: UnsafeWikiPage("bad page"),
+            lambda: WikiRevisionMismatch("concepts/a.md", 1, 2),
+        ]
+        for make_exc in factories:
+
+            def _raise_client(_m: Any, make_exc: Any = make_exc) -> Any:
+                raise make_exc()
+
+            with pytest.raises(HTTPException) as info:
+                await admin_wiki._call(_raise_client)
+            assert info.value.status_code == 422
+
+        def _raise_plain(_m: Any) -> Any:
+            raise ValueError("Wiki revision must be a non-negative integer")
+
+        with pytest.raises(ValueError, match="non-negative integer"):
+            await admin_wiki._call(_raise_plain)
+
+        app = FastAPI()
+        app.include_router(admin_wiki.router)
+        app.dependency_overrides[require_admin] = lambda: {"id": "admin", "role": "admin"}
+        bad_manager = SimpleNamespace(
+            list_pages=lambda: (_ for _ in ()).throw(
+                ValueError("Wiki revision must be a non-negative integer")
+            )
+        )
+        with unittest.mock.patch.object(admin_wiki, "_wiki_manager", return_value=bad_manager):
+            client = TestClient(app, raise_server_exceptions=False)
+            assert client.get("/api/admin/wiki").status_code == 500
 
 
 def test_wiki_search_limit_cap_matches_manager(monkeypatch: pytest.MonkeyPatch) -> None:

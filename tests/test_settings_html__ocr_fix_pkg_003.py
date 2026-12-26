@@ -16,9 +16,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "tests" / "settings_html_harness__ocr_fix_pkg_003.mjs"
 NODE = shutil.which("node")
+JSDOM = ROOT / "web" / "node_modules" / "jsdom"
 
 pytestmark = pytest.mark.skipif(
-    NODE is None, reason="node is required for the settings.html harness"
+    NODE is None or not JSDOM.is_dir(),
+    reason="node + web/node_modules/jsdom are required for the settings.html harness",
 )
 
 

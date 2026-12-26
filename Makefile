@@ -219,7 +219,7 @@ build-bin: build-web build-vis ## Build the standalone executable with PyInstall
 		echo "==> Building PyInstaller binary (one-file)"; \
 		rm -rf dist/onefile build/onefile; \
 		$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
-			APPLE_SIGNING_IDENTITY="$$IDENT" uv run --frozen --no-sources pyinstaller \
+			APPLE_SIGNING_IDENTITY="$$IDENT" uv run --frozen --all-extras --all-packages pyinstaller \
 			--distpath dist/onefile --workpath build/onefile --noconfirm kimo.spec || exit 1; \
 		if [ -f dist/onefile/kimo.exe ] || [ -f dist/onefile/kimo ]; then :; \
 			else echo "!! PyInstaller produced no one-file executable in dist/onefile"; exit 1; fi; \
@@ -234,7 +234,7 @@ build-bin-onedir: build-web build-vis ## Build the standalone executable with Py
 		echo "==> Building PyInstaller binary (one-dir)"; \
 		rm -rf dist/onedir build/onedir; \
 		$(RESOLVE_IDENT) $(WARN_NO_IDENT) KIMO_BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null | cut -c1-12) \
-			APPLE_SIGNING_IDENTITY="$$IDENT" PYINSTALLER_ONEDIR=1 uv run --frozen --no-sources pyinstaller \
+			APPLE_SIGNING_IDENTITY="$$IDENT" PYINSTALLER_ONEDIR=1 uv run --frozen --all-extras --all-packages pyinstaller \
 			--distpath dist/onedir --workpath build/onedir --noconfirm kimo.spec || exit 1; \
 		if [ -f dist/onedir/kimo/kimo-exe.exe ]; then mv dist/onedir/kimo/kimo-exe.exe dist/onedir/kimo/kimo.exe; \
 			elif [ -f dist/onedir/kimo/kimo-exe ]; then mv dist/onedir/kimo/kimo-exe dist/onedir/kimo/kimo; \

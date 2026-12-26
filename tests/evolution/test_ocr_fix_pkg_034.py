@@ -5,6 +5,7 @@ Covers: C0091, C0092, C0093, C0094, C0832.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -58,13 +59,15 @@ def test_c0092_adopt_reports_permission_error_cleanly(
 def test_c0093_verify_limit_must_be_positive(share: Path, runner: CliRunner):
     result = runner.invoke(cli, ["verify", "--proposal", "prop1", "--limit", "0"])
     assert result.exit_code == 2
-    assert "--limit" in result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--limit" in plain
 
 
 def test_c0094_status_top_must_be_positive(share: Path, runner: CliRunner):
     result = runner.invoke(cli, ["status", "--top", "-5"])
     assert result.exit_code == 2
-    assert "--top" in result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--top" in plain
 
 
 @pytest.mark.parametrize("bad_id", [".", "..", "sub/dir", "a\\b", ""])

@@ -76,7 +76,9 @@ def test_c0543_prepare_build_and_pyinstaller_are_frozen():
     )
     for target in ("build-bin", "build-bin-onedir"):
         recipe = _recipe(target, "build-web", "build-vis")
-        assert "uv run --frozen --no-sources pyinstaller" in recipe, target
+        # `uv run` rejects --frozen together with --no-sources; stay frozen and
+        # install workspace extras/packages so PyInstaller sees the full env.
+        assert "uv run --frozen --all-extras --all-packages pyinstaller" in recipe, target
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +103,7 @@ FAKE_UV = """#!/bin/sh
 # Stands in for `uv` in the Makefile recipes.
 if [ "$1" = "run" ]; then
   shift
-  while [ "$1" = "--frozen" ] || [ "$1" = "--no-sources" ]; do shift; done
+  while [ "$1" = "--frozen" ] || [ "$1" = "--no-sources" ] || [ "$1" = "--all-extras" ] || [ "$1" = "--all-packages" ]; do shift; done
   cmd="$1"; shift
   case "$cmd" in
     scripts/inject_build_sha.py)

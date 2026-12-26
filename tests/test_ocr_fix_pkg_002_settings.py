@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 
 from app_main import configtoml  # noqa: E402
+
+pytest.importorskip("objc", reason="AppKit settings window requires macOS")
 from app_main import settings_window as sw  # noqa: E402
 
 

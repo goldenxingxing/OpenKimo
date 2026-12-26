@@ -33,7 +33,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     # The admin endpoints below rely on local-owner mode (the desktop env sets
     # KIMO_WEB_LOCAL_OWNER=1); that owner is only granted to a loopback peer,
     # and TestClient's default peer "testclient" is not one.
-    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
+    with TestClient(create_app(local_owner=True), client=("127.0.0.1", 50000)) as c:
         yield c
 
 
