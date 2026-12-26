@@ -510,3 +510,26 @@ def test_c1935_sigterm_handler_does_not_run_teardown_inline(monkeypatch):
     assert shutdown and shutdown[0][1] == "kimo-sigterm"
     assert shutdown[0][0] != threading.get_ident()
     assert shutdown[0][1] != "signal-sender"
+
+
+def test_c1935_sigterm_watchdog_waits_for_a_signal(monkeypatch):
+    old_handler = signal.getsignal(signal.SIGTERM)
+    exit_codes: list[int] = []
+    shutdown: list[tuple[int, str]] = []
+
+    def fake_exit(code: int) -> None:
+        exit_codes.append(code)
+
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    try:
+        app_mod._install_sigterm_backstop(
+            lambda: shutdown.append((threading.get_ident(), threading.current_thread().name))
+        )
+        # Give the watchdog time to run. It must stay blocked on the pipe,
+        # not treat an empty non-blocking read as a SIGTERM.
+        threading.Event().wait(0.3)
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+
+    assert shutdown == []
+    assert exit_codes == []

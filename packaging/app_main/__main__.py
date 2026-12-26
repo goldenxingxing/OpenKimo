@@ -743,14 +743,21 @@ def _install_sigterm_backstop(shutdown: Callable[[], None]) -> None:
     dedicated thread does the bounded teardown and exits.
     """
     read_fd, write_fd = os.pipe()
-    os.set_blocking(read_fd, False)
+    # Keep read_fd blocking: the watchdog must wait until a signal actually
+    # writes a byte. A non-blocking read raised BlockingIOError immediately,
+    # which the handler below mistook for EOF and turned into an instant
+    # "SIGTERM" teardown (os._exit(143)) right at app startup.
     os.set_blocking(write_fd, False)
 
     def watchdog() -> None:
-        try:
-            data = os.read(read_fd, 1)
-        except OSError:
-            data = b""
+        data = b""
+        while not data:
+            try:
+                data = os.read(read_fd, 1)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
         signum = data[0] if data else signal.SIGTERM
         try:
             shutdown()
