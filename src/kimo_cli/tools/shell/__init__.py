@@ -462,7 +462,7 @@ class Shell(CallableTool2[Params]):
             if process is None:
                 return
             pid = getattr(process, "pid", -1)
-            sig = signal.SIGKILL if force else signal.SIGTERM
+            sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
             if os.name != "nt":
                 if private_pgid:
                     with contextlib.suppress(ProcessLookupError):

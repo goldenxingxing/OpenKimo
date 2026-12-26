@@ -47,8 +47,7 @@ async def _cancel_and_wait(*tasks: asyncio.Task[Any] | None) -> None:
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     current = asyncio.current_task()
-    cancelling = getattr(current, "cancelling", None)
-    if callable(cancelling) and cancelling() > 0:
+    if current is not None and current.cancelling() > 0:
         raise asyncio.CancelledError
 
 

@@ -972,7 +972,7 @@ class BackgroundTaskManager:
         return published
 
     def _update_runtime(
-        self, task_id: str, mutator: Callable[[TaskRuntime], None]
+        self, task_id: str, mutator: Callable[[TaskRuntime], TaskRuntime | None]
     ) -> TaskRuntime | None:
         """Atomically re-read, mutate and write runtime under the store lock.
 
@@ -984,6 +984,8 @@ class BackgroundTaskManager:
         """
 
         def _apply(runtime: TaskRuntime) -> TaskRuntime:
+            # Callers may mutate in place or return the mutated runtime; both
+            # mean "write this runtime back".
             mutator(runtime)
             return runtime
 
