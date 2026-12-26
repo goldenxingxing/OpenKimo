@@ -286,11 +286,9 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload DMG to Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ inputs.tag }}
-          files: dist/*.dmg
-          fail_on_unmatched_files: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ inputs.tag }}" dist/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
 
   build-macos-intel:
     timeout-minutes: 60
@@ -397,11 +395,9 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload DMG to Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ inputs.tag }}
-          files: dist/*.dmg
-          fail_on_unmatched_files: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ inputs.tag }}" dist/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
 
   build-windows:
     timeout-minutes: 60
@@ -496,11 +492,12 @@ jobs:
           }
 
       - name: Upload installer to Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ inputs.tag }}
-          files: dist-win/*.exe
-          fail_on_unmatched_files: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = Get-ChildItem dist-win/*.exe | ForEach-Object { $_.FullName }
+          gh release upload "${{ inputs.tag }}" $files --clobber --repo "$GITHUB_REPOSITORY"
 
   promote:
     name: Promote GitHub Release

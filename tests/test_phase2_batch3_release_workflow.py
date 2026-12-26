@@ -32,6 +32,16 @@ def test_release_is_created_as_draft_and_promoted_after_all_builds() -> None:
     assert 'gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false' in run
     assert promote["permissions"]["contents"] == "write"
 
+    # Uploading via softprops/action-gh-release with its default draft=false
+    # republished the draft as soon as the first installer finished; use
+    # `gh release upload` instead so only the promote job flips draft=false.
+    for name in ("build-macos", "build-macos-intel", "build-windows"):
+        job = jobs[name]
+        uses = [str(step.get("uses", "")) for step in job["steps"]]
+        assert not any("action-gh-release" in u for u in uses), name
+        run = "\n".join(str(step.get("run", "")) for step in job["steps"])
+        assert "gh release upload" in run and "--clobber" in run, name
+
 
 def test_preflight_validates_tag_and_all_checkouts_use_its_commit_sha() -> None:
     jobs = _load()["jobs"]
