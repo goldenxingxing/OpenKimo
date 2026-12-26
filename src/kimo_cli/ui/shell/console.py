@@ -119,6 +119,10 @@ def render_to_ansi(renderable: RenderableType, *, columns: int) -> str:
         file=buf,
         force_terminal=True,
         width=width,
+        # Rich's Console.size ignores an explicit width on a "dumb" terminal
+        # (TERM=dumb, common in CI) unless height is also fixed; it otherwise
+        # falls back to 80 columns and breaks the panel layout.
+        height=25,
         theme=NEUTRAL_MARKDOWN_THEME,
         highlight=False,
         legacy_windows=False,

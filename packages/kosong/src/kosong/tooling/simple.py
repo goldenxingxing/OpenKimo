@@ -64,6 +64,37 @@ def _resolve_return_annotation(annotation: str, tool_call: Any) -> Any:
     return resolved if not isinstance(resolved, str) else None
 
 
+_MAX_JSON_NESTING = 200
+
+
+def _nesting_too_deep(text: str) -> bool:
+    """Return True when JSON bracket/brace nesting exceeds _MAX_JSON_NESTING.
+
+    Python 3.14 can parse inputs that previously raised RecursionError, so
+    relying on json.loads alone no longer bounds nesting depth.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > _MAX_JSON_NESTING:
+                return True
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+    return False
+
+
 class SimpleToolset:
     """A simple toolset that can handle tool calls concurrently."""
 
@@ -150,8 +181,14 @@ class SimpleToolset:
 
         tool = self._tool_dict[tool_call.function.name]
 
+        raw_arguments = tool_call.function.arguments or "{}"
+        if _nesting_too_deep(raw_arguments):
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                return_value=ToolParseError("JSON arguments are nested too deeply"),
+            )
         try:
-            arguments: JsonType = json.loads(tool_call.function.arguments or "{}", strict=False)
+            arguments: JsonType = json.loads(raw_arguments, strict=False)
         except (ValueError, RecursionError) as e:
             # json.JSONDecodeError is a ValueError; deeply nested arguments raise
             # RecursionError, which must not escape `handle()` either.

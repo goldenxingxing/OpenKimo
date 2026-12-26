@@ -33,7 +33,7 @@ def _phony_members() -> set[str]:
 
 
 def _recipe(target: str, *extra_old: str) -> str:
-    cmd = [MAKE, "-n"]
+    cmd = [MAKE, "-n", "--no-print-directory"]
     for name in extra_old:
         cmd += ["-o", name]
     cmd.append(target)
