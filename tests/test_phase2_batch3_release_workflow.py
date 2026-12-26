@@ -27,7 +27,9 @@ def test_release_is_created_as_draft_and_promoted_after_all_builds() -> None:
     assert set(promote["needs"]) == {"release", "build-macos", "build-macos-intel", "build-windows"}
     run = "\n".join(str(s.get("run", "")) for s in promote["steps"])
     assert ".dmg" in run and ".exe" in run
-    assert 'gh release edit "$TAG" --draft=false' in run
+    # promote runs without a checkout, so gh needs an explicit repo context.
+    assert 'gh release view "$TAG" --repo "$GITHUB_REPOSITORY"' in run
+    assert 'gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false' in run
     assert promote["permissions"]["contents"] == "write"
 
 

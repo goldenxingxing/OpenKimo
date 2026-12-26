@@ -518,7 +518,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
-          names=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
           printf '%s\n' "$names"
           dmg_count=$(printf '%s\n' "$names" | grep -c '\.dmg$' || true)
           if [ "$dmg_count" -lt 2 ]; then
@@ -527,5 +527,5 @@ jobs:
           if ! printf '%s\n' "$names" | grep -qi '\.exe$'; then
             echo "::error::Missing Windows installer asset"; exit 1
           fi
-          gh release edit "$TAG" --draft=false
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           echo "Published release $TAG"
